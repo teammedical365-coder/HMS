@@ -36,20 +36,39 @@ function parseJwksUrl(raw) {
     return { configured: true, valid: true, url: val };
 }
 
+const isAbdmProduction = env === 'production';
+const defaults = isAbdmProduction
+    ? {
+        xCmId: 'abdm',
+        gatewayBase: 'https://apis.abdm.gov.in/api/hiecm',
+        legacyGatewayBase: '',
+        abhaBase: 'https://abha.abdm.gov.in/api/abha',
+        servicesUrl: '',
+    }
+    : {
+        xCmId: 'sbx',
+        gatewayBase: 'https://dev.abdm.gov.in/api/hiecm',
+        legacyGatewayBase: 'https://dev.abdm.gov.in/gateway',
+        abhaBase: 'https://abhasbx.abdm.gov.in/abha/api',
+        servicesUrl: 'https://dev.abdm.gov.in/devservice/v1/bridges/addUpdateServices',
+    };
+
 const config = {
     env, // 'sandbox' | 'production'
     clientId: t(e.ABDM_CLIENT_ID),
     clientSecret: t(e.ABDM_CLIENT_SECRET),
-    xCmId: t(e.ABDM_X_CM_ID, env === 'production' ? 'abdm' : 'sbx'),
+    xCmId: t(e.ABDM_X_CM_ID, defaults.xCmId),
 
-    // V3 gateway root (sessions, bridge url, HIP calls)  prod: https://apis.abdm.gov.in/api/hiecm
-    gatewayBase: stripSlash(t(e.ABDM_GATEWAY_BASE, 'https://dev.abdm.gov.in/api/hiecm')),
-    // Legacy gateway root, only used as a fallback for the session token
-    legacyGatewayBase: stripSlash(t(e.ABDM_LEGACY_GATEWAY_BASE, 'https://dev.abdm.gov.in/gateway')),
-    // ABHA V3 root   prod: https://abha.abdm.gov.in/api/abha
-    abhaBase: stripSlash(t(e.ABDM_ABHA_BASE, 'https://abhasbx.abdm.gov.in/abha/api')),
+    // V3 gateway root (sessions, bridge url, HIP calls)
+    // sandbox: https://dev.abdm.gov.in/api/hiecm | prod: https://apis.abdm.gov.in/api/hiecm
+    gatewayBase: stripSlash(t(e.ABDM_GATEWAY_BASE, defaults.gatewayBase)),
+    // Legacy gateway root: sandbox fallback only if V3 /gateway/v3/sessions returns 404
+    legacyGatewayBase: stripSlash(t(e.ABDM_LEGACY_GATEWAY_BASE, defaults.legacyGatewayBase)),
+    // ABHA V3 root
+    // sandbox: https://abhasbx.abdm.gov.in/abha/api | prod: https://abha.abdm.gov.in/api/abha
+    abhaBase: stripSlash(t(e.ABDM_ABHA_BASE, defaults.abhaBase)),
     // Sandbox facility (HIP) registration. In production this is done through HFR, not by API.
-    servicesUrl: t(e.ABDM_SERVICES_URL, 'https://dev.abdm.gov.in/devservice/v1/bridges/addUpdateServices'),
+    servicesUrl: t(e.ABDM_SERVICES_URL, defaults.servicesUrl),
 
     // THE bridge URL: public HTTPS base of YOUR BACKEND (not the website). e.g. https://api.medical365.in
     bridgeUrl: stripSlash(t(e.ABDM_BRIDGE_URL)),
@@ -114,6 +133,31 @@ config.validateSecurityStartup = () => {
     }
     if (!config.jwksUrl && !config.callbackPublicKey) {
         warnings.push('ABDM_JWKS_URL is not set; inbound ABDM callbacks will fail closed unless explicitly isolated in sandbox.');
+    }
+
+    // 4. Enforce strict sandbox vs production configuration separation
+    if (!['sandbox', 'production'].includes(env)) {
+        throw new Error(`[ABDM Config Error] ABDM_ENV must be 'sandbox' or 'production' (got '${env}').`);
+    }
+    if (config.isConfigured()) {
+        if (isAbdmProduction) {
+            if (/^sbx/i.test(config.clientId)) {
+                throw new Error('[ABDM Config Error] Sandbox ABDM_CLIENT_ID cannot be used when ABDM_ENV=production.');
+            }
+            if (String(config.xCmId || '').toLowerCase() !== 'abdm') {
+                throw new Error(`[ABDM Config Error] ABDM_X_CM_ID must be 'abdm' when ABDM_ENV=production (got '${config.xCmId}').`);
+            }
+            if (/dev\.abdm\.gov\.in|abhasbx\.abdm\.gov\.in/i.test(`${config.gatewayBase} ${config.abhaBase}`)) {
+                throw new Error('[ABDM Config Error] Sandbox ABDM gateway/ABHA URLs cannot be used when ABDM_ENV=production.');
+            }
+            if (/abha\.abdm\.gov\.in\/abha\/api/i.test(config.abhaBase)) {
+                throw new Error('[ABDM Config Error] Production ABDM_ABHA_BASE must use /api/abha (https://abha.abdm.gov.in/api/abha), not /abha/api.');
+            }
+        } else {
+            if (/apis\.abdm\.gov\.in|abha\.abdm\.gov\.in/i.test(`${config.gatewayBase} ${config.abhaBase}`)) {
+                throw new Error('[ABDM Config Error] Production ABDM URLs cannot be used when ABDM_ENV=sandbox.');
+            }
+        }
     }
 
     return { ok: true, isProdOrStaging, encryption: encCheck, jwks: jwksCheck, warnings };

@@ -332,16 +332,31 @@ const HospitalAdminDashboard = () => {
 
     const fetchAIWallet = fetchAIDoctorTracking;
 
+    const resolvedRole = (currentUser?.roleName || currentUser?._roleData?.name || currentUser?.role || '').toLowerCase().trim();
+    const resolvedPerms = currentUser?.permissions || currentUser?._roleData?.permissions || [];
+    const isAuthorizedHospitalAdmin = (
+        ['hospitaladmin', 'hospital admin', 'centraladmin', 'superadmin'].includes(resolvedRole) ||
+        (resolvedRole === 'admin' && (resolvedPerms.includes('admin_manage_roles') || resolvedPerms.includes('admin_view_stats'))) ||
+        resolvedPerms.includes('*')
+    );
+
     // Auth check
     useEffect(() => {
-        const role = (currentUser?.role || '').toLowerCase();
-        const allowed = ['hospitaladmin', 'doctor', 'clinic doctor', 'reception', 'receptionist'];
-        if (role && !allowed.includes(role)) {
-            navigate('/hospitaladmin/login');
+        if (!isAuthorizedHospitalAdmin) {
+            if (resolvedRole.includes('doctor') && !resolvedRole.includes('assistant')) {
+                navigate('/doctor/dashboard', { replace: true });
+            } else if (resolvedRole.includes('reception')) {
+                navigate('/reception/dashboard', { replace: true });
+            } else if (resolvedRole) {
+                navigate('/my-dashboard', { replace: true });
+            } else {
+                navigate('/hospitaladmin/login', { replace: true });
+            }
         }
-    }, [navigate]);
+    }, [navigate, isAuthorizedHospitalAdmin, resolvedRole]);
 
     useEffect(() => {
+        if (!isAuthorizedHospitalAdmin) return;
         const initDashboard = async () => {
             try {
                 await Promise.all([
@@ -356,7 +371,7 @@ const HospitalAdminDashboard = () => {
             }
         };
         initDashboard();
-    }, []);
+    }, [isAuthorizedHospitalAdmin]);
 
     // Fetch data when switching to inventory, lab pricing, accounts, or AI tracking tabs
     useEffect(() => {

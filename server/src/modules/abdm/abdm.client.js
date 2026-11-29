@@ -10,10 +10,35 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const dns = require('dns');
+const https = require('https');
 const { v4: uuidv4 } = require('uuid');
 const config = require('./abdm.config');
 
 try { dns.setDefaultResultOrder('ipv4first'); } catch (_) { /* older Node */ }
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
+
+function safeUrlLabel(rawUrl) {
+    try {
+        const u = new URL(String(rawUrl || ''));
+        return `${u.origin}${u.pathname}`;
+    } catch (_) {
+        return String(rawUrl || '');
+    }
+}
+
+function extractNonJsonErrorMessage(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    // WSO2 APIM XML fault (<ams:fault>...<ams:message> / <ams:description>)
+    const xmlMsg = trimmed.match(/<(?:\w+:)?description>([^<]+)<\/(?:\w+:)?description>/i)
+        || trimmed.match(/<(?:\w+:)?message>([^<]+)<\/(?:\w+:)?message>/i);
+    if (xmlMsg && xmlMsg[1]) return xmlMsg[1].trim();
+    // HTML error pages (e.g., AWS CloudFront / WAF 403 block)
+    const title = trimmed.match(/<title>([^<]+)<\/title>/i);
+    if (title && title[1]) return title[1].replace(/\s+/g, ' ').trim();
+    return trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220) || null;
+}
 
 class AbdmConfigError extends Error {
     constructor(message = 'ABDM is not configured. Set ABDM_CLIENT_ID and ABDM_CLIENT_SECRET in the server environment.') {
@@ -28,6 +53,7 @@ class AbdmClient {
     constructor() {
         this.token = null;
         this.tokenExpiry = 0;
+        this._tokenPromise = null;
         this.cert = null;
         this.certExpiry = 0;
     }
@@ -37,11 +63,20 @@ class AbdmClient {
 
     assertConfigured() { if (!this.isConfigured()) throw new AbdmConfigError(); }
 
-    clearTokenCache() { this.token = null; this.tokenExpiry = 0; }
+    clearTokenCache() {
+        this.token = null;
+        this.tokenExpiry = 0;
+        this._tokenPromise = null;
+    }
+
+    _agentFor(url) {
+        return String(url || '').startsWith('https://') ? ipv4HttpsAgent : undefined;
+    }
 
     headers(token, extra = {}) {
         const h = {
             'Content-Type': 'application/json',
+            Accept: 'application/json',
             'REQUEST-ID': uuidv4(),
             TIMESTAMP: new Date().toISOString(),
             'X-CM-ID': config.xCmId,
@@ -51,38 +86,72 @@ class AbdmClient {
         return h;
     }
 
-    /** Gateway session token. Tries V3 first, then the legacy endpoint. */
+    /** Gateway session token (HIE-CM V3 primary; legacy v0.5 only in sandbox if V3 returns 404). */
     async getGatewayToken() {
         this.assertConfigured();
         const now = Date.now();
         if (this.token && now < this.tokenExpiry - 60000) return this.token;
+        if (this._tokenPromise) return this._tokenPromise;
 
-        const attempts = [
-            {
-                url: `${config.gatewayBase}/gateway/v3/sessions`,
-                body: { clientId: config.clientId, clientSecret: config.clientSecret, grantType: 'client_credentials' },
-            },
-            {
-                url: `${config.legacyGatewayBase}/v0.5/sessions`,
-                body: { clientId: config.clientId, clientSecret: config.clientSecret },
-            },
-        ];
-
-        let lastErr = null;
-        for (const a of attempts) {
+        this._tokenPromise = (async () => {
+            const v3Url = `${config.gatewayBase}/gateway/v3/sessions`;
+            const v3ReqHeaders = this.headers(null);
             try {
-                const res = await axios.post(a.url, a.body, { headers: this.headers(null), timeout: config.timeoutMs });
+                const res = await axios.post(
+                    v3Url,
+                    { clientId: config.clientId, clientSecret: config.clientSecret, grantType: 'client_credentials' },
+                    { headers: v3ReqHeaders, timeout: config.timeoutMs, httpsAgent: this._agentFor(v3Url) }
+                );
                 const data = res.data || {};
                 const token = data.accessToken || data.token;
                 if (!token) throw new Error('Gateway did not return an accessToken');
                 this.token = token;
-                this.tokenExpiry = now + (Number(data.expiresIn) || 1200) * 1000;
+                this.tokenExpiry = Date.now() + (Number(data.expiresIn) || 1200) * 1000;
                 return token;
-            } catch (err) {
-                lastErr = err;
+            } catch (v3Err) {
+                const v3Status = v3Err && v3Err.response && v3Err.response.status;
+                // Only fall back to legacy v0.5 in sandbox if the V3 route itself returns 404.
+                // Never overwrite a V3 400/401/403 or hit sandbox legacy URLs in production.
+                const canFallbackLegacy = config.env === 'sandbox' && v3Status === 404 && Boolean(config.legacyGatewayBase);
+                if (!canFallbackLegacy) {
+                    this.fail(v3Err, 'ABDM gateway session authentication failed', {
+                        method: 'POST',
+                        url: v3Url,
+                        requestId: v3ReqHeaders['REQUEST-ID'],
+                        xCmId: config.xCmId,
+                    });
+                }
+
+                const legacyUrl = `${config.legacyGatewayBase}/v0.5/sessions`;
+                const legacyReqHeaders = this.headers(null);
+                try {
+                    const res = await axios.post(
+                        legacyUrl,
+                        { clientId: config.clientId, clientSecret: config.clientSecret },
+                        { headers: legacyReqHeaders, timeout: config.timeoutMs, httpsAgent: this._agentFor(legacyUrl) }
+                    );
+                    const data = res.data || {};
+                    const token = data.accessToken || data.token;
+                    if (!token) throw new Error('Gateway did not return an accessToken');
+                    this.token = token;
+                    this.tokenExpiry = Date.now() + (Number(data.expiresIn) || 1200) * 1000;
+                    return token;
+                } catch (legacyErr) {
+                    this.fail(legacyErr, 'ABDM gateway session authentication failed', {
+                        method: 'POST',
+                        url: legacyUrl,
+                        requestId: legacyReqHeaders['REQUEST-ID'],
+                        xCmId: config.xCmId,
+                    });
+                }
             }
+        })();
+
+        try {
+            return await this._tokenPromise;
+        } finally {
+            this._tokenPromise = null;
         }
-        this.fail(lastErr, 'ABDM gateway session authentication failed');
     }
 
     /**
@@ -101,6 +170,7 @@ class AbdmClient {
                 data: body,
                 headers: this.headers(token, { 'REQUEST-ID': requestId, ...extraHeaders }),
                 timeout: config.timeoutMs,
+                httpsAgent: this._agentFor(url),
             });
             return { data: res.data, status: res.status, requestId };
         };
@@ -110,9 +180,13 @@ class AbdmClient {
         } catch (err) {
             if (err.response && err.response.status === 401 && auth) {
                 this.clearTokenCache();
-                try { return await attempt(); } catch (err2) { this.fail(err2, `ABDM ${method.toUpperCase()} call failed`); }
+                try {
+                    return await attempt();
+                } catch (err2) {
+                    this.fail(err2, `ABDM ${method.toUpperCase()} call failed`, { method: method.toUpperCase(), url, requestId, xCmId: config.xCmId });
+                }
             }
-            this.fail(err, `ABDM ${method.toUpperCase()} call failed`);
+            this.fail(err, `ABDM ${method.toUpperCase()} call failed`, { method: method.toUpperCase(), url, requestId, xCmId: config.xCmId });
         }
     }
 
@@ -240,12 +314,25 @@ class AbdmClient {
         return { requestId: res.requestId, status: res.status };
     }
 
-    /** Sanitised error: never leaks credentials or request payloads. */
-    fail(err, defaultMessage) {
+    /** Sanitised error: never leaks credentials, tokens, Aadhaar, OTPs or request payloads. */
+    fail(err, defaultMessage, ctx = {}) {
         if (err && err.isConfigError) throw err;
-        const status = (err && err.response && err.response.status) || 502;
+
+        // Preserve sanitized error & diagnostics if err was already normalized by getGatewayToken()
+        if (err && !err.response && err.abdmDiagnostics) {
+            const out = new Error(`${defaultMessage}: ${err.message}`);
+            out.status = err.status || 502;
+            out.abdmCode = err.abdmCode || 'ABDM_API_ERROR';
+            out.abdmDetails = err.abdmDetails || null;
+            out.abdmDiagnostics = err.abdmDiagnostics;
+            throw out;
+        }
+
+        const status = (err && err.response && err.response.status) || (err && err.status) || 502;
         const d = err && err.response && err.response.data;
+        const resHeaders = (err && err.response && err.response.headers) || {};
         let msg = null;
+
         if (d && typeof d === 'object') {
             msg = d.description || (d.error && (typeof d.error === 'string' ? d.error : d.error.message)) || d.message
                 || (d.details && d.details[0] && (d.details[0].message || d.details[0].description));
@@ -255,12 +342,36 @@ class AbdmClient {
                     msg = entries.map(([k, v]) => (typeof v === 'string' ? v : `${k}: ${JSON.stringify(v)}`)).join('; ');
                 }
             }
+        } else if (typeof d === 'string') {
+            msg = extractNonJsonErrorMessage(d);
         }
+
         if (!msg) msg = (err && err.message) || 'unknown error';
+
+        const diagnostics = {
+            method: ctx.method || (err && err.config && err.config.method ? String(err.config.method).toUpperCase() : null),
+            url: ctx.url ? safeUrlLabel(ctx.url) : (err && err.config && err.config.url ? safeUrlLabel(err.config.url) : null),
+            status,
+            requestId: ctx.requestId || (err && err.config && err.config.headers && err.config.headers['REQUEST-ID']) || null,
+            xCmId: ctx.xCmId || config.xCmId || null,
+            server: resHeaders.server || null,
+            xCache: resHeaders['x-cache'] || null,
+            cfId: resHeaders['x-amz-cf-id'] || null,
+            cfRay: resHeaders['cf-ray'] || null,
+            gatewayRequestId: resHeaders['x-request-id'] || resHeaders.activityid || null,
+        };
+
+        // Add concise edge hint for HTTP 403 without exposing secrets
+        if (status === 403 && !d) {
+            const edgeTag = diagnostics.xCache || diagnostics.server || 'edge/WAF';
+            msg = `${msg} (${edgeTag} at ${diagnostics.url || 'ABDM gateway'}${diagnostics.cfId ? `, cf-id: ${diagnostics.cfId}` : ''})`;
+        }
+
         const out = new Error(`${defaultMessage}: ${msg}`);
         out.status = status;
-        out.abdmCode = (d && (d.code || (d.error && d.error.code))) || 'ABDM_API_ERROR';
-        out.abdmDetails = d || null;
+        out.abdmCode = (d && typeof d === 'object' && (d.code || (d.error && d.error.code))) || 'ABDM_API_ERROR';
+        out.abdmDetails = (d && typeof d === 'object') ? d : (msg ? { rawMessage: msg } : null);
+        out.abdmDiagnostics = diagnostics;
         throw out;
     }
 }

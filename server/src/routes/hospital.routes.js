@@ -103,8 +103,16 @@ const verifyCentralAdmin = async (req, res, next) => {
 const verifyHospitalAdmin = async (req, res, next) => {
     try {
         await verifyToken(req, res, () => {
-            const role = String(req.user._roleData?.name || req.user.role || '').toLowerCase();
-            if (role === 'centraladmin' || role === 'superadmin' || role === 'hospitaladmin') {
+            const role = String(req.user._roleData?.name || req.user.role || '').toLowerCase().trim();
+            const perms = req.user._roleData?.permissions || req.user.permissions || [];
+            if (
+                role === 'centraladmin' ||
+                role === 'superadmin' ||
+                role === 'hospitaladmin' ||
+                role === 'hospital admin' ||
+                perms.includes('*') ||
+                (role === 'admin' && (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats')))
+            ) {
                 return next();
             }
             return res.status(403).json({ success: false, message: 'Hospital Admin access required' });
@@ -1050,8 +1058,10 @@ router.get('/:id/stats', verifyHospitalAdmin, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid hospital ID' });
         }
 
-        // Security check for hospital admins
-        if (req.user.role === 'hospitaladmin' && String(req.user.hospitalId) !== hospitalId) {
+        // Security check for hospital admins (supports custom 'Admin' / 'Hospital Admin' roles via _roleData)
+        const resolvedRole = String(req.user._roleData?.name || req.user.role || '').toLowerCase().trim();
+        const isPlatformAdmin = !req.user.hospitalId && (resolvedRole === 'centraladmin' || resolvedRole === 'superadmin');
+        if (!isPlatformAdmin && String(req.user.hospitalId) !== hospitalId) {
             return res.status(403).json({ success: false, message: 'Unauthorized to view stats for this hospital' });
         }
 

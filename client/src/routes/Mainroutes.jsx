@@ -610,11 +610,22 @@ const MainRoutes = () => {
                                 
                                 {/* Dashboard routes — clinic vs full hospital */}
                                 <Route path="hospitaladmin" element={
-                                    <ProtectedRoute allowedRoles={['hospitaladmin', 'doctor', 'clinic doctor', 'reception', 'receptionist']}>
+                                    <ProtectedRoute allowedRoles={['hospitaladmin', 'hospital admin', 'admin', 'centraladmin', 'superadmin', 'doctor', 'clinic doctor', 'reception', 'receptionist']}>
                                           {(() => {
                                               const u = JSON.parse(localStorage.getItem('user') || '{}');
                                               const useClinicHub = u.clinicType === 'clinic' || u.subscriptionPlan === 'starter';
-                                              return useClinicHub ? <ClinicDashboard /> : <HospitalAdminDashboard />;
+                                              if (useClinicHub) return <ClinicDashboard />;
+                                              const r = String(u.roleName || u._roleData?.name || u.role || '').toLowerCase().trim();
+                                              const perms = u.permissions || u._roleData?.permissions || [];
+                                              const isAdmin = ['hospitaladmin', 'hospital admin', 'centraladmin', 'superadmin'].includes(r) ||
+                                                  (r === 'admin' && (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats'))) ||
+                                                  perms.includes('*');
+                                              if (!isAdmin) {
+                                                  if (r.includes('doctor') && !r.includes('assistant')) return <Navigate to="/doctor/dashboard" replace />;
+                                                  if (r.includes('reception')) return <Navigate to="/reception/dashboard" replace />;
+                                                  return <Navigate to="/my-dashboard" replace />;
+                                              }
+                                              return <HospitalAdminDashboard />;
                                           })()}
                                     </ProtectedRoute>
                                 } />

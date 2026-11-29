@@ -4,7 +4,7 @@ import { receptionAPI, patientAPI, reportAPI } from '../../utils/api';
 import { useAuth } from '../../store/hooks';
 import { 
     FiSearch, FiUsers, FiCalendar, FiActivity, FiFileText, FiSliders, 
-    FiPhone, FiEye, FiCheckCircle, FiX, FiRefreshCw
+    FiPhone, FiEye, FiCheckCircle, FiX, FiRefreshCw, FiChevronDown
 } from 'react-icons/fi';
 import './ReceptionDashboard.css';
 import toast from 'react-hot-toast';
