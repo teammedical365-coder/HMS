@@ -674,21 +674,7 @@ router.get('/patients/:patientId/followup-status', verifyToken, async (req, res)
         }
         const patient = await User.findOne(patientQuery);
         if (!patient) return res.status(404).json({ success: false, message: 'Patient not found' });
-        const hospitalId = req.user.hospitalId || patient.hospitalId || doctor.hospitalId;
-
-        // Ensure doctorUserId is always linked when booking so the assigned doctor sees the appointment
-        let resolvedDoctorUserId = doctor.userId || null;
-        if (!resolvedDoctorUserId && doctor.email && hospitalId) {
-            const linkedDocUser = await User.findOne({
-                hospitalId,
-                email: doctor.email.toLowerCase().trim(),
-                isActive: { $ne: false }
-            }).select('_id').lean();
-            if (linkedDocUser?._id) {
-                resolvedDoctorUserId = linkedDocUser._id;
-                Doctor.updateOne({ _id: doctor._id }, { $set: { userId: linkedDocUser._id } }).catch(() => {});
-            }
-        }
+        const hospitalId = req.user.hospitalId || patient.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'No hospital linked' });
 
         const Hospital = require('../models/hospital.model');
