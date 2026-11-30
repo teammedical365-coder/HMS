@@ -16,6 +16,25 @@ const { verifyToken } = require('../middleware/auth.middleware');
 const imagekit = require('../utils/imagekit');
 const validateFileType = require('../utils/validateFileType');
 
+const verifyAssistantAccess = (req, res, next) => {
+    verifyToken(req, res, () => {
+        const roleName = (req.user?._roleData?.name || (typeof req.user?.role === 'string' ? req.user.role : (req.user?.role?.name || ''))).toLowerCase().replace(/\s+/g, '');
+        const perms = req.user?._roleData?.permissions || [];
+        const allowedRoles = [
+            'doctorassistant', 'assistant', 'clinicalassistant',
+            'nurse', 'staffnurse', 'headnurse',
+            'doctor', 'clinicdoctor', 'surgeon', 'consultant', 'physician',
+            'hospitaladmin', 'centraladmin', 'superadmin', 'admin', 'receptionist'
+        ];
+        if (allowedRoles.some(r => roleName === r || roleName.includes('assistant') || roleName.includes('doctor')) || perms.includes('*') || perms.includes('assistant_access')) {
+            return next();
+        }
+        return res.status(403).json({ success: false, message: 'Access denied: Doctor Assistant or clinical role required' });
+    });
+};
+
+router.use(verifyAssistantAccess);
+
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
     storage: multer.memoryStorage(),
@@ -204,7 +223,7 @@ router.get('/dashboard', verifyToken, async (req, res) => {
         }
 
         const todayAppointments = await Appointment.find(appointmentQuery)
-            .populate('userId', 'name patientId uhid age gender phone bloodGroup')
+            .populate('userId', 'name patientId uhid mrn age gender phone bloodGroup')
             .populate('doctorId', 'name specialty departments image')
             .sort({ appointmentTime: 1, createdAt: 1 })
             .lean();
@@ -242,6 +261,7 @@ router.get('/dashboard', verifyToken, async (req, res) => {
                     _id: app.userId?._id,
                     name: app.userId?.name || 'Unknown Patient',
                     uhid: app.userId?.uhid || app.userId?.patientId || app.patientId || 'N/A',
+                    mrn: app.userId?.mrn || app.userId?.patientId || app.patientId || 'N/A',
                     age: app.userId?.age || null,
                     gender: app.userId?.gender || 'N/A',
                     phone: app.userId?.phone || ''
@@ -370,7 +390,7 @@ router.get('/appointments', verifyToken, async (req, res) => {
         }
 
         const appointments = await Appointment.find(query)
-            .populate('userId', 'name patientId uhid age gender phone bloodGroup avatar')
+            .populate('userId', 'name patientId uhid mrn age gender phone bloodGroup avatar')
             .populate('doctorId', 'name specialty departments image')
             .sort({ appointmentTime: 1, createdAt: 1 })
             .lean();
@@ -398,6 +418,7 @@ router.get('/appointments', verifyToken, async (req, res) => {
                     _id: app.userId?._id,
                     name: app.userId?.name || 'Unknown Patient',
                     uhid: app.userId?.uhid || app.userId?.patientId || app.patientId || 'N/A',
+                    mrn: app.userId?.mrn || app.userId?.patientId || app.patientId || 'N/A',
                     age: app.userId?.age || null,
                     gender: app.userId?.gender || 'N/A',
                     phone: app.userId?.phone || '',
@@ -425,6 +446,7 @@ router.get('/appointments', verifyToken, async (req, res) => {
             formattedList = formattedList.filter(item =>
                 (item.patient.name || '').toLowerCase().includes(s) ||
                 (item.patient.uhid || '').toLowerCase().includes(s) ||
+                (item.patient.mrn || '').toLowerCase().includes(s) ||
                 (item.patient.phone || '').includes(s) ||
                 (item.doctor.name || '').toLowerCase().includes(s)
             );
@@ -573,32 +595,33 @@ router.get('/preparation/:appointmentId', verifyToken, async (req, res) => {
                         appointment.doctorId?.specialty ||
                         'General Medicine';
 
-        // Find or create preparation record
-        let prep = await DoctorAssistantPreparation.findOne({ appointmentId }).lean();
-        if (!prep) {
-            const newPrep = new DoctorAssistantPreparation({
-                hospitalId: appointment.hospitalId || hospitalId,
-                assistantId: req.user._id,
-                doctorId: appointment.doctorId?._id || appointment.doctorId,
-                doctorUserId: appointment.doctorUserId || appointment.doctorId?.userId || null,
-                department: docDept,
-                patientId: appointment.userId?._id || appointment.patientId,
-                appointmentId: appointment._id,
-                status: 'waiting_for_assistant',
-                vitals: {
-                    height: appointment.vitals?.height || '',
-                    weight: appointment.vitals?.weight || '',
-                    bmi: appointment.vitals?.bmi || '',
-                    bp: appointment.vitals?.bp || '',
-                    pulse: appointment.vitals?.pulse || '',
-                    temperature: appointment.vitals?.temperature || '',
-                    spo2: appointment.vitals?.spo2 || '',
-                    rr: appointment.vitals?.rr || ''
+        // Atomically find or create preparation record (prevents duplicate records per appointment)
+        let prep = await DoctorAssistantPreparation.findOneAndUpdate(
+            { appointmentId: appointment._id },
+            {
+                $setOnInsert: {
+                    hospitalId: appointment.hospitalId || hospitalId,
+                    assistantId: req.user._id,
+                    doctorId: appointment.doctorId?._id || appointment.doctorId,
+                    doctorUserId: appointment.doctorUserId || appointment.doctorId?.userId || null,
+                    department: docDept,
+                    patientId: appointment.userId?._id || appointment.patientId,
+                    appointmentId: appointment._id,
+                    status: 'waiting_for_assistant',
+                    vitals: {
+                        height: appointment.vitals?.height || '',
+                        weight: appointment.vitals?.weight || '',
+                        bmi: appointment.vitals?.bmi || '',
+                        bp: appointment.vitals?.bp || '',
+                        pulse: appointment.vitals?.pulse || '',
+                        temperature: appointment.vitals?.temperature || '',
+                        spo2: appointment.vitals?.spo2 || '',
+                        rr: appointment.vitals?.rr || ''
+                    }
                 }
-            });
-            await newPrep.save();
-            prep = newPrep.toObject();
-        }
+            },
+            { new: true, upsert: true }
+        ).lean();
 
         // Fetch department Question Library with robust fallback
         let library = null;
@@ -986,6 +1009,15 @@ router.post('/preparation/:appointmentId/mark-ready', verifyToken, async (req, r
 
         const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
+
+        const v = prep.vitals || {};
+        const hasVitals = Boolean(v.bp || v.pulse || v.temperature || v.weight || v.spo2);
+        if (!hasVitals) {
+            return res.status(400).json({ success: false, message: 'Please record patient vitals before marking ready for doctor' });
+        }
+        if (!prep.preparation?.chiefComplaint || !String(prep.preparation.chiefComplaint).trim()) {
+            return res.status(400).json({ success: false, message: 'Please enter the Chief Complaint before marking ready for doctor' });
+        }
 
         // Update status & timestamps
         prep.status = 'ready_for_doctor';

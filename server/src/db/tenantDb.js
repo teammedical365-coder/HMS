@@ -74,8 +74,14 @@ async function getTenantConnection(hospitalId) {
 
     console.log(`🏥 Opening tenant DB connection: ${dbName}`);
 
-    const connection = mongoose.createConnection(process.env.MONGODB_URL, {
+    const connectDB = require('./db');
+    const resolvedUri = typeof connectDB.resolveMongoConnectionUri === 'function'
+        ? await connectDB.resolveMongoConnectionUri(process.env.MONGODB_URL)
+        : process.env.MONGODB_URL;
+
+    const connection = mongoose.createConnection(resolvedUri, {
         dbName: dbName, // CRITICAL: Standard Mongoose way to isolate tenant databases dynamically
+        family: 4,
         autoIndex: false,  // Prevent Mongoose from eagerly creating ~35 empty collections per tenant (Atlas 500-collection limit)
         autoCreate: false, // Materialize tenant collections lazily on first actual document write
         serverSelectionTimeoutMS: 15000,

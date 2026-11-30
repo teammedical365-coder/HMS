@@ -17,6 +17,8 @@ const DEFAULT_BRANDING = {
     appName: 'Medical 365',
     tagline: 'Healthcare Suite',
     logoUrl: '/assets/logo.png',
+    darkLogoUrl: '',
+    hasCustomLogo: false,
     faviconUrl: '/assets/logo.png',
     primaryColor: '#14b8a6',
     secondaryColor: '#0a2647',
@@ -156,21 +158,24 @@ export const BrandingProvider = ({ children }) => {
         try {
             const res = await hospitalAPI.getBranding(hId);
             if (res.success) {
+                const customLogo = res.branding?.logoUrl || res.logo || '';
                 const merged = {
                     ...DEFAULT_BRANDING,
                     ...(res.branding || {}),
                     hospitalId: hId,
-                    logoUrl: res.branding?.logoUrl || res.logo || DEFAULT_BRANDING.logoUrl,
+                    logoUrl: customLogo || DEFAULT_BRANDING.logoUrl,
+                    darkLogoUrl: res.branding?.darkLogoUrl || '',
+                    hasCustomLogo: Boolean(customLogo),
                     accreditation: res.accreditation || res.branding?.accreditation || { enabled: false }
                 };
                 setBranding(merged);
-                setHospitalName(res.hospitalName || 'Medical 365');
+                setHospitalName(res.hospitalName || res.branding?.appName || 'Medical 365');
                 setHospitalId(hId);
                 setIsCustomBranded(true);
                 applyBrandingToCSS(merged);
                 // Persist so page refresh retains branding
                 localStorage.setItem('hospitalBranding', JSON.stringify(merged));
-                localStorage.setItem('hospitalBrandingName', res.hospitalName || '');
+                localStorage.setItem('hospitalBrandingName', res.hospitalName || res.branding?.appName || '');
                 localStorage.setItem('hospitalBrandingId', hId);
             }
         } catch (err) {

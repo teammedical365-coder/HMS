@@ -22,8 +22,13 @@ const resultParameterSchema = new mongoose.Schema({
     },
     dataType: {
         type: String,
-        enum: ['Numeric', 'Text', 'Choice'],
+        enum: ['Numeric', 'Text', 'Choice', 'NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'],
         default: 'Numeric'
+    },
+    resultType: {
+        type: String,
+        enum: ['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'],
+        default: 'NUMERIC'
     },
     decimalPlaces: {
         type: Number,
@@ -59,9 +64,13 @@ const resultParameterSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    rangeWarning: {
+        type: String,
+        default: ''
+    },
     abnormalFlag: {
         type: String,
-        enum: ['NORMAL', 'LOW', 'HIGH', 'ABNORMAL', 'NOT_APPLICABLE', 'RANGE_NOT_CONFIGURED'],
+        enum: ['NORMAL', 'LOW', 'HIGH', 'CRITICAL LOW', 'CRITICAL HIGH', 'CRITICAL_LOW', 'CRITICAL_HIGH', 'ABNORMAL', 'NOT_APPLICABLE', 'RANGE_NOT_CONFIGURED'],
         default: 'NORMAL'
     },
     criticalFlag: {
@@ -211,6 +220,30 @@ const labTestResultSchema = new mongoose.Schema({
     clinicalNotes: {
         type: String,
         default: ''
+    },
+    analyzerName: {
+        type: String,
+        default: ''
+    },
+    reagentLotNumber: {
+        type: String,
+        default: ''
+    },
+    benchNotes: {
+        type: String,
+        default: ''
+    },
+    clinicalFindings: {
+        type: String,
+        default: ''
+    },
+    qualityNotes: {
+        type: String,
+        default: ''
+    },
+    autofillUsed: {
+        type: Boolean,
+        default: false
     },
     // Technician workflow
     enteredBy: {

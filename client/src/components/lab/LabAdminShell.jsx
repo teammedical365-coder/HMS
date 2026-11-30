@@ -6,7 +6,8 @@ import { useBranding } from '../../context/BrandingContext';
 import { labAPI } from '../../utils/api';
 import {
     FiGrid, FiFileText, FiCreditCard, FiSearch,
-    FiMenu, FiX, FiLogOut, FiEdit3, FiCheckSquare, FiAlertOctagon, FiClock
+    FiMenu, FiX, FiLogOut, FiEdit3, FiCheckSquare, FiAlertOctagon, FiClock,
+    FiUsers, FiClipboard, FiPlusCircle, FiActivity, FiMapPin, FiSend
 } from 'react-icons/fi';
 import PacificDemoRoleSwitcher from '../demo/PacificDemoRoleSwitcher';
 import './LabAdminShell.css';
@@ -103,7 +104,7 @@ const LAB_TECHNICIAN_NAV_ITEMS = [
     }
 ];
 
-// Dedicated Pathologist sidebar items (Strictly permitted Phase 7 verification & history routes)
+// Dedicated Pathologist sidebar items
 const PATHOLOGIST_NAV_ITEMS = [
     {
         label: 'Dashboard',
@@ -118,18 +119,175 @@ const PATHOLOGIST_NAV_ITEMS = [
         matchPaths: ['/lab/results/verification']
     },
     {
+        label: 'Report Sign-Off',
+        path: '/lab/reports/review',
+        icon: <FiSend size={17} />,
+        matchPaths: ['/lab/reports/review']
+    },
+    {
+        label: 'Diagnostic Reports',
+        path: '/lab/reports',
+        icon: <FiFileText size={17} />,
+        matchPaths: ['/lab/reports', '/lab/reports/released', '/lab/reports/generate']
+    },
+    {
         label: 'Critical Alerts',
         path: '/lab/results/critical-alerts',
         icon: <FiAlertOctagon size={17} />,
         matchPaths: ['/lab/results/critical-alerts']
     },
     {
-        label: 'Verified Results / History',
+        label: 'Test Catalogue',
+        path: '/lab/catalog',
+        icon: <TestTubeNavIcon size={17} />,
+        matchPaths: ['/lab/catalog']
+    },
+    {
+        label: 'Verified History',
         path: '/lab/results/history',
         icon: <FiClock size={17} />,
         matchPaths: ['/lab/results/history', '/lab/results']
     }
 ];
+
+// Dedicated Lab Receptionist sidebar items
+const LAB_RECEPTION_NAV_ITEMS = [
+    {
+        label: 'Reception Desk',
+        path: '/lab/reception',
+        icon: <FiGrid size={17} />,
+        exact: true
+    },
+    {
+        label: 'New Lab Order',
+        path: '/lab/orders/create',
+        icon: <FiPlusCircle size={17} />,
+        matchPaths: ['/lab/orders/create']
+    },
+    {
+        label: 'Clinical Orders',
+        path: '/lab/orders',
+        icon: <FiClipboard size={17} />,
+        matchPaths: ['/lab/orders']
+    },
+    {
+        label: 'Lab Patients',
+        path: '/lab/patients',
+        icon: <FiUsers size={17} />,
+        matchPaths: ['/lab/patients']
+    },
+    {
+        label: 'Released Reports',
+        path: '/lab/reports/released',
+        icon: <FiFileText size={17} />,
+        matchPaths: ['/lab/reports/released', '/lab/reports/delivery']
+    },
+    {
+        label: 'Billing & Ledger',
+        path: '/lab/billing',
+        icon: <FiCreditCard size={17} />,
+        matchPaths: ['/lab/billing']
+    }
+];
+
+// Dedicated Lab Accountant sidebar items
+const LAB_ACCOUNTANT_NAV_ITEMS = [
+    {
+        label: 'Billing & Ledger',
+        path: '/lab/billing',
+        icon: <FiCreditCard size={17} />,
+        matchPaths: ['/lab/billing']
+    },
+    {
+        label: 'Clinical Orders',
+        path: '/lab/orders',
+        icon: <FiClipboard size={17} />,
+        matchPaths: ['/lab/orders']
+    },
+    {
+        label: 'Released Reports',
+        path: '/lab/reports/released',
+        icon: <FiFileText size={17} />,
+        matchPaths: ['/lab/reports/released']
+    }
+];
+
+// Dedicated Lab Manager sidebar items
+const LAB_MANAGER_NAV_ITEMS = [
+    {
+        label: 'Manager Desk',
+        path: '/lab/manager',
+        icon: <FiActivity size={17} />,
+        exact: true
+    },
+    {
+        label: 'Clinical Orders',
+        path: '/lab/orders',
+        icon: <FiClipboard size={17} />,
+        matchPaths: ['/lab/orders', '/lab/orders/create']
+    },
+    {
+        label: 'Sample Collection',
+        path: '/lab/collection',
+        icon: <ConicalFlaskNavIcon size={17} />,
+        matchPaths: ['/lab/collection', '/lab/accessioning', '/lab/recollections', '/lab/transfers']
+    },
+    {
+        label: 'Technical Bench',
+        path: '/lab/bench',
+        icon: <FiEdit3 size={17} />,
+        matchPaths: ['/lab/bench', '/lab/results/entry']
+    },
+    {
+        label: 'Pathologist Queue',
+        path: '/lab/results/verification',
+        icon: <FiCheckSquare size={17} />,
+        matchPaths: ['/lab/results/verification', '/lab/verification']
+    },
+    {
+        label: 'Diagnostic Reports',
+        path: '/lab/reports',
+        icon: <FiFileText size={17} />,
+        matchPaths: ['/lab/reports']
+    },
+    {
+        label: 'Test Catalogue',
+        path: '/lab/catalog',
+        icon: <TestTubeNavIcon size={17} />,
+        matchPaths: ['/lab/catalog']
+    },
+    {
+        label: 'Billing & Ledger',
+        path: '/lab/billing',
+        icon: <FiCreditCard size={17} />,
+        matchPaths: ['/lab/billing']
+    },
+    {
+        label: 'Locations',
+        path: '/lab/locations',
+        icon: <FiMapPin size={17} />,
+        matchPaths: ['/lab/locations']
+    }
+];
+
+const resolveModuleTitleForPath = (pathname, fallbackTitle) => {
+    if (!pathname) return fallbackTitle;
+    if (pathname.startsWith('/lab/catalog')) return `${fallbackTitle} • Test Catalogue`;
+    if (pathname.startsWith('/lab/reports/review')) return `${fallbackTitle} • Final Report Review`;
+    if (pathname.startsWith('/lab/reports/released')) return `${fallbackTitle} • Released Reports`;
+    if (pathname.startsWith('/lab/reports/generate')) return `${fallbackTitle} • Report Generator`;
+    if (pathname.startsWith('/lab/reports')) return `${fallbackTitle} • Diagnostic Reports`;
+    if (pathname.startsWith('/lab/results/verification')) return `${fallbackTitle} • Verification Queue`;
+    if (pathname.startsWith('/lab/results/critical-alerts')) return `${fallbackTitle} • Critical Alerts`;
+    if (pathname.startsWith('/lab/results/entry')) return `${fallbackTitle} • Result Entry`;
+    if (pathname.startsWith('/lab/billing')) return fallbackTitle === 'Lab Accountant' ? 'Lab Accountant' : `${fallbackTitle} • Billing & Ledger`;
+    if (pathname.startsWith('/lab/orders/create')) return `${fallbackTitle} • Book Lab Order`;
+    if (pathname.startsWith('/lab/orders')) return `${fallbackTitle} • Clinical Orders`;
+    if (pathname.startsWith('/lab/patients')) return `${fallbackTitle} • Lab Patients`;
+    if (pathname.startsWith('/lab/accessioning')) return `${fallbackTitle} • Sample Accessioning`;
+    if (pathname.startsWith('/lab/locations')) return `${fallbackTitle} • Lab Locations`;
+    return fallbackTitle;
+};
 
 const resolvePortalConfig = (user) => {
     const roleRaw = String(user?.roleName || user?._roleData?.name || user?.role || '').toLowerCase().trim();
@@ -146,17 +304,28 @@ const resolvePortalConfig = (user) => {
         roleRaw.includes('pathologist') &&
         !roleRaw.includes('admin')
     );
+    const isReceptionRole = (
+        roleRaw.includes('reception') &&
+        !roleRaw.includes('admin')
+    );
+    const isAccountantRole = (
+        (roleRaw.includes('accountant') || roleRaw.includes('cashier') || roleRaw.includes('billing')) &&
+        !roleRaw.includes('admin')
+    );
+    const isManagerRole = (
+        roleRaw.includes('manager') &&
+        !roleRaw.includes('admin')
+    );
 
     if (isCollectionRole) {
         return {
             mode: 'collection',
             portalTitle: 'Sample Collection',
-            rolePillLabel: 'Sample Collection',
-            footerRoleLabel: 'SAMPLE COLLECTION',
+            rolePillLabel: 'Sample Collector / Phlebotomist',
             homePath: '/lab/collection',
             searchFallbackPath: '/lab/collection/samples',
-            navItems: SAMPLE_COLLECTION_NAV_ITEMS,
-            showTenantFooter: true
+            searchPlaceholder: 'Search sample barcode, order no, patient MRN',
+            navItems: SAMPLE_COLLECTION_NAV_ITEMS
         };
     }
 
@@ -165,11 +334,10 @@ const resolvePortalConfig = (user) => {
             mode: 'technician',
             portalTitle: 'Lab Technician',
             rolePillLabel: 'Lab Technician',
-            footerRoleLabel: 'LAB TECHNICIAN',
             homePath: '/lab/bench',
             searchFallbackPath: '/lab/bench',
-            navItems: LAB_TECHNICIAN_NAV_ITEMS,
-            showTenantFooter: true
+            searchPlaceholder: 'Search sample barcode, test code, patient MRN',
+            navItems: LAB_TECHNICIAN_NAV_ITEMS
         };
     }
 
@@ -177,12 +345,47 @@ const resolvePortalConfig = (user) => {
         return {
             mode: 'pathologist',
             portalTitle: 'Pathologist',
-            rolePillLabel: 'Pathologist',
-            footerRoleLabel: 'PATHOLOGIST',
+            rolePillLabel: 'Consultant Pathologist',
             homePath: '/lab/verification',
             searchFallbackPath: '/lab/results/verification',
-            navItems: PATHOLOGIST_NAV_ITEMS,
-            showTenantFooter: true
+            searchPlaceholder: 'Search verification queue, report no, MRN, barcode',
+            navItems: PATHOLOGIST_NAV_ITEMS
+        };
+    }
+
+    if (isReceptionRole) {
+        return {
+            mode: 'reception',
+            portalTitle: 'Lab Receptionist',
+            rolePillLabel: 'Lab Receptionist',
+            homePath: '/lab/reception',
+            searchFallbackPath: '/lab/orders',
+            searchPlaceholder: 'Search patients, MRN, order number, phone',
+            navItems: LAB_RECEPTION_NAV_ITEMS
+        };
+    }
+
+    if (isAccountantRole) {
+        return {
+            mode: 'accountant',
+            portalTitle: 'Lab Accountant',
+            rolePillLabel: 'Lab Accountant',
+            homePath: '/lab/billing',
+            searchFallbackPath: '/lab/billing',
+            searchPlaceholder: 'Search invoices, order number, patient MRN',
+            navItems: LAB_ACCOUNTANT_NAV_ITEMS
+        };
+    }
+
+    if (isManagerRole) {
+        return {
+            mode: 'manager',
+            portalTitle: 'Lab Manager',
+            rolePillLabel: 'Laboratory Manager',
+            homePath: '/lab/manager',
+            searchFallbackPath: '/lab/orders',
+            searchPlaceholder: 'Search orders, samples, reports, patient MRN',
+            navItems: LAB_MANAGER_NAV_ITEMS
         };
     }
 
@@ -190,11 +393,10 @@ const resolvePortalConfig = (user) => {
         mode: 'admin',
         portalTitle: 'Laboratory Administrator',
         rolePillLabel: 'Laboratory Administrator',
-        footerRoleLabel: 'LAB ADMIN',
         homePath: '/lab/dashboard',
         searchFallbackPath: '/lab/orders',
-        navItems: LAB_ADMIN_NAV_ITEMS,
-        showTenantFooter: false
+        searchPlaceholder: 'Search orders, patient MRN, sample barcode',
+        navItems: LAB_ADMIN_NAV_ITEMS
     };
 };
 
@@ -320,21 +522,45 @@ const LabAdminShell = ({ children }) => {
         navigate('/login');
     };
 
-    const actualHospitalName = (brandingHospitalName && brandingHospitalName !== 'Medical 365')
-        ? brandingHospitalName
-        : (summary?.hospitalName || brandingHospitalName || 'Medical 365');
-    const customTenantLogo = branding?.logoUrl || branding?.logo || summary?.logoUrl || '';
+    // Strict tenant isolation: never render branding or summary cached from another laboratory/hospital
+    const userTenantId = user?.hospitalId ? String(user.hospitalId) : '';
+    const isBrandingForCurrentTenant = !userTenantId || (brandingHospitalId && String(brandingHospitalId) === userTenantId);
+    const isSummaryForCurrentTenant = !userTenantId || (summary?.hospitalId && String(summary.hospitalId) === userTenantId);
+
+    const tenantNameCandidate = (isSummaryForCurrentTenant && summary?.hospitalName && summary.hospitalName !== 'Medical 365')
+        ? summary.hospitalName
+        : (isBrandingForCurrentTenant && brandingHospitalName && brandingHospitalName !== 'Medical 365')
+            ? brandingHospitalName
+            : (user?.hospitalName || (isSummaryForCurrentTenant && summary?.labName) || 'Medical 365');
+
+    const actualHospitalName = tenantNameCandidate || 'Medical 365';
+
+    const isDarkTheme = typeof document !== 'undefined' && (
+        document.documentElement.getAttribute('data-theme') === 'dark' ||
+        document.documentElement.classList.contains('dark')
+    );
+
+    const rawBrandLogo = isBrandingForCurrentTenant
+        ? ((isDarkTheme && branding?.darkLogoUrl) ? branding.darkLogoUrl : (branding?.hasCustomLogo ? branding.logoUrl : (branding?.logoUrl && branding.logoUrl !== '/assets/logo.png' ? branding.logoUrl : '')))
+        : '';
+    const rawSummaryLogo = isSummaryForCurrentTenant
+        ? ((isDarkTheme && summary?.darkLogoUrl) ? summary.darkLogoUrl : (summary?.logoUrl || ''))
+        : '';
+
+    const customTenantLogo = rawBrandLogo || rawSummaryLogo || '';
     const [logoFallbackStep, setLogoFallbackStep] = useState(0);
 
     useEffect(() => {
         setLogoFallbackStep(0);
-    }, [customTenantLogo]);
+    }, [customTenantLogo, userTenantId]);
 
     const resolvedLogoSrc = logoFallbackStep === 0
         ? (customTenantLogo || '/assets/logo.png')
         : logoFallbackStep === 1
             ? '/assets/logo.png'
             : '/logo.png';
+
+    const headerDisplayTitle = resolveModuleTitleForPath(location.pathname, portalCfg.portalTitle);
 
     // Single-winner active route matcher (prevents parent + child routes from ever highlighting together)
     const activeItemPath = (() => {
@@ -392,18 +618,17 @@ const LabAdminShell = ({ children }) => {
                                     src={resolvedLogoSrc}
                                     alt={actualHospitalName}
                                     onError={() => setLogoFallbackStep((prev) => prev + 1)}
-                                    style={!customTenantLogo ? { width: 'auto', maxWidth: '148px', height: '32px', borderRadius: 0, background: 'transparent', border: 'none', padding: 0 } : undefined}
                                 />
                             ) : (
                                 <span
                                     className="lms-brand-fallback-mark"
                                     aria-hidden="true"
-                                    style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', height: '34px', padding: '0 10px', borderRadius: '8px', background: '#2563eb', color: '#fff', fontWeight: 800, fontSize: '12px' }}
+                                    style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', height: '32px', padding: '0 9px', borderRadius: '8px', background: '#2563eb', color: '#fff', fontWeight: 800, fontSize: '11.5px' }}
                                 >
                                     M365
                                 </span>
                             )}
-                            {(customTenantLogo || actualHospitalName !== 'Medical 365') && (
+                            {actualHospitalName && actualHospitalName !== 'Medical 365' && (
                                 <div className="lms-brand-meta">
                                     <span className="lms-brand-name" title={actualHospitalName}>{actualHospitalName}</span>
                                 </div>
@@ -419,37 +644,27 @@ const LabAdminShell = ({ children }) => {
                         </button>
                     </div>
 
-                    <nav className="lms-sidebar-nav" aria-label={`${portalCfg.portalTitle} Navigation`}>
-                        {portalCfg.navItems.map((item) => {
-                            const active = activeItemPath === item.path;
-                            return (
-                                <NavLink
-                                    key={item.path}
-                                    to={item.path}
-                                    end
-                                    className={() => `lms-nav-link ${active ? 'active' : ''} ${active && item.accentGreen ? 'active-emerald' : ''}`}
-                                    onClick={() => setSidebarOpen(false)}
-                                >
-                                    <span className="lms-nav-icon">{item.icon}</span>
-                                    <span>{item.label}</span>
-                                </NavLink>
-                            );
-                        })}
-                    </nav>
+                    <div className="lms-sidebar-scroll" data-lenis-prevent="true">
+                        <nav className="lms-sidebar-nav" aria-label={`${portalCfg.portalTitle} Navigation`}>
+                            {portalCfg.navItems.map((item) => {
+                                const active = activeItemPath === item.path;
+                                return (
+                                    <NavLink
+                                        key={item.path}
+                                        to={item.path}
+                                        end
+                                        className={() => `lms-nav-link ${active ? 'active' : ''} ${active && item.accentGreen ? 'active-emerald' : ''}`}
+                                        onClick={() => setSidebarOpen(false)}
+                                    >
+                                        <span className="lms-nav-icon">{item.icon}</span>
+                                        <span>{item.label}</span>
+                                    </NavLink>
+                                );
+                            })}
+                        </nav>
 
-                    <PacificDemoRoleSwitcher onRoleSwitched={() => setSidebarOpen(false)} />
-
-                    {portalCfg.showTenantFooter && (
-                        <div className="lms-sidebar-footer">
-                            <div className="lms-sidebar-tenant-pill">
-                                <span className="lms-tenant-live-dot" aria-hidden="true" />
-                                <div className="lms-tenant-texts">
-                                    <span className="lms-tenant-title" title={actualHospitalName}>{actualHospitalName}</span>
-                                    <span className="lms-tenant-role">{portalCfg.footerRoleLabel}</span>
-                                </div>
-                            </div>
-                        </div>
-                    )}
+                        <PacificDemoRoleSwitcher onRoleSwitched={() => setSidebarOpen(false)} />
+                    </div>
                 </aside>
 
                 {/* Mobile Backdrop */}
@@ -471,8 +686,18 @@ const LabAdminShell = ({ children }) => {
                             >
                                 <FiMenu size={19} />
                             </button>
+                            <div className="lms-topbar-mobile-brand">
+                                {logoFallbackStep < 3 && (
+                                    <img
+                                        src={resolvedLogoSrc}
+                                        alt={actualHospitalName}
+                                        onError={() => setLogoFallbackStep((prev) => prev + 1)}
+                                    />
+                                )}
+                                {actualHospitalName && <span>{actualHospitalName}</span>}
+                            </div>
                             <div className="lms-topbar-title-group">
-                                <h1 className="lms-topbar-title">{portalCfg.portalTitle}</h1>
+                                <h1 className="lms-topbar-title">{headerDisplayTitle}</h1>
                                 <span className="lms-portal-badge">PORTAL</span>
                             </div>
                         </div>
@@ -485,7 +710,7 @@ const LabAdminShell = ({ children }) => {
                                     <input
                                         type="text"
                                         className="lms-search-input"
-                                        placeholder="Search orders, patient MRN, sample barcode"
+                                        placeholder={portalCfg.searchPlaceholder || 'Search orders, patient MRN, sample barcode'}
                                         value={searchQuery}
                                         onChange={(e) => {
                                             setSearchQuery(e.target.value);

@@ -143,6 +143,19 @@ const labSampleSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    receivedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null
+    },
+    receivedByName: {
+        type: String,
+        default: ''
+    },
+    receivedAt: {
+        type: Date,
+        default: null
+    },
     accessionedBy: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'User',

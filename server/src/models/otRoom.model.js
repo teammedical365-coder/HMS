@@ -1,9 +1,19 @@
 const mongoose = require('mongoose');
 
 const otRoomSchema = new mongoose.Schema({
-    hospitalId: { type: mongoose.Schema.Types.ObjectId, required: true },
+    hospitalId: { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
     name: { type: String, required: true, trim: true },
-    status: { type: String, enum: ['Available', 'Occupied', 'Maintenance'], default: 'Available' },
+    roomNumber: { type: String, trim: true, default: '' },
+    roomType: { type: String, trim: true, default: 'General OT' },
+    department: { type: String, trim: true, default: 'General Surgery' },
+    location: { type: String, trim: true, default: '' },
+    equipment: [{ type: String, trim: true }],
+    isActive: { type: Boolean, default: true, index: true },
+    status: {
+        type: String,
+        enum: ['Available', 'Scheduled', 'Occupied', 'In OT', 'Maintenance', 'Unavailable'],
+        default: 'Available'
+    },
     notes: { type: String, default: '' }
 }, { timestamps: true });
 

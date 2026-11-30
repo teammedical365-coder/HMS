@@ -9,10 +9,305 @@ const LabOrder = require('../models/labOrder.model');
 const LabTest = require('../models/labTest.model');
 const LabSample = require('../models/labSample.model');
 const LabLocation = require('../models/labLocation.model');
+const crypto = require('crypto');
 const LabTestResult = require('../models/labTestResult.model');
 const LabResultHistory = require('../models/labResultHistory.model');
 const LabCriticalAlert = require('../models/labCriticalAlert.model');
+const LabCounter = require('../models/labCounter.model');
+const LabReport = require('../models/labReport.model');
+const LabReportTemplate = require('../models/labReportTemplate.model');
 const { evaluateParameter } = require('../utils/referenceRangeEngine');
+const { generateReportPDF } = require('../utils/pdfReportGenerator');
+
+const isTrulyAbnormalFlag = (flag) => Boolean(
+    flag && !['NORMAL', 'NOT_APPLICABLE', 'RANGE_NOT_CONFIGURED'].includes(String(flag).toUpperCase())
+);
+
+const deriveResultType = (p = {}) => {
+    const rt = String(p.resultType || '').toUpperCase();
+    if (['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'].includes(rt)) return rt;
+    const dt = String(p.dataType || '').toLowerCase();
+    if (dt === 'text') return 'TEXT';
+    if (dt === 'choice') return 'DROPDOWN';
+    return 'NUMERIC';
+};
+
+const deriveChoices = (p = {}, rt = 'NUMERIC') => {
+    if (Array.isArray(p.choices) && p.choices.length > 0) return p.choices;
+    if (rt === 'QUALITATIVE') return ['Negative', 'Positive', 'Non-Reactive', 'Reactive'];
+    if (rt === 'BOOLEAN') return ['No', 'Yes'];
+    return [];
+};
+
+async function generateReportNumberForFinalize(hospitalId) {
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    let hospCode = 'LMS';
+    try {
+        const hosp = await Hospital.findById(hospitalId).select('code name slug').lean();
+        if (hosp?.code) hospCode = hosp.code.toUpperCase();
+        else if (hosp?.slug) hospCode = hosp.slug.slice(0, 4).toUpperCase();
+    } catch (_) {}
+    const cleanCode = hospCode.replace(/[^A-Z0-9]/g, '').slice(0, 4) || 'LMS';
+    const seq = await LabCounter.getNextSequence(hospitalId, 'report', dateStr);
+    return `REP-${cleanCode}-${dateStr}-${String(seq).padStart(4, '0')}`;
+}
+
+async function resolveTenantPdfBranding(hospitalId, template = null) {
+    const hosp = hospitalId
+        ? await Hospital.findById(hospitalId).select('name address city state zipCode phone email branding logo').lean()
+        : null;
+    const tplObj = template ? { ...template } : {};
+    const tplHeader = tplObj.hospitalHeader || {};
+    const hospAddress = [hosp?.address, hosp?.city, hosp?.state, hosp?.zipCode].filter(Boolean).join(', ');
+
+    tplObj.primaryColor = hosp?.branding?.primaryColor || tplObj.primaryColor || '#0284c7';
+    tplObj.hospitalHeader = {
+        ...tplHeader,
+        name: hosp?.branding?.appName || hosp?.name || tplHeader.name || 'Medical 365',
+        logoUrl: hosp?.branding?.logoUrl || hosp?.branding?.logo || hosp?.logo || tplHeader.logoUrl || '',
+        websiteUrl: hosp?.branding?.websiteUrl || hosp?.website || '',
+        tagline: hosp?.branding?.tagline || tplHeader.tagline || 'Diagnostic Pathology & Laboratory Services',
+        address: hospAddress || tplHeader.address || '',
+        phone: hosp?.phone || tplHeader.phone || '',
+        email: hosp?.email || tplHeader.email || '',
+        accreditationText: tplHeader.accreditationText || 'Clinical Pathology & Laboratory Medicine'
+    };
+    return tplObj;
+}
+
+async function upsertFinalizedLabReportForOrder(resultDoc, user, hospitalId, options = {}) {
+    const targetReportStatus = options.targetReportStatus || 'APPROVED';
+    const findingsOverride = options.clinicalFindings != null ? String(options.clinicalFindings).trim() : '';
+    const qualityNotesOverride = options.qualityNotes != null ? String(options.qualityNotes).trim() : '';
+
+    const order = resultDoc.orderId
+        ? await LabOrder.findOne({ _id: resultDoc.orderId, hospitalId }).populate('patient').lean()
+        : null;
+
+    const statusFilter = targetReportStatus === 'UNDER_REVIEW'
+        ? { $in: ['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED'] }
+        : 'VERIFIED';
+
+    const fetchedResults = resultDoc.orderId
+        ? await LabTestResult.find({ hospitalId, orderId: resultDoc.orderId, resultStatus: statusFilter }).lean()
+        : [resultDoc.toObject ? resultDoc.toObject() : resultDoc];
+
+    const plainDoc = resultDoc.toObject ? resultDoc.toObject() : resultDoc;
+    const byIdMap = new Map();
+    fetchedResults.forEach((r) => byIdMap.set(String(r._id), r));
+    if (plainDoc?._id) byIdMap.set(String(plainDoc._id), plainDoc);
+    const list = Array.from(byIdMap.values());
+    const sampleIds = list.map(r => r.sampleId).filter(Boolean);
+    const samples = sampleIds.length > 0
+        ? await LabSample.find({ _id: { $in: sampleIds }, hospitalId }).lean()
+        : [];
+    const sampleMap = new Map();
+    samples.forEach(sm => sampleMap.set(String(sm._id), sm));
+
+    let anyCritical = false;
+    const testsPayload = list.map(tr => {
+        const sm = tr.sampleId ? sampleMap.get(String(tr.sampleId)) : null;
+        if (tr.hasCriticalParameters) anyCritical = true;
+        const VALID_REPORT_FLAGS = new Set(['NORMAL', 'LOW', 'HIGH', 'ABNORMAL', 'CRITICAL LOW', 'CRITICAL HIGH', 'CRITICAL_LOW', 'CRITICAL_HIGH', 'NOT_APPLICABLE', 'RANGE_NOT_CONFIGURED']);
+        const toObjIdOrNull = (val) => (val && mongoose.Types.ObjectId.isValid(val) ? val : null);
+        return {
+            testResultId: toObjIdOrNull(tr._id),
+            testId: toObjIdOrNull(tr.testId),
+            testCode: tr.testCode || '',
+            testName: tr.testName || 'Diagnostic Test',
+            department: tr.department || 'General Pathology',
+            methodology: tr.methodology || '',
+            sampleId: toObjIdOrNull(tr.sampleId),
+            barcode: tr.barcode || sm?.barcode || '',
+            sampleType: sm?.specimenType || tr.sampleType || 'Whole Blood',
+            collectedAt: sm?.collectedAt || sm?.createdAt || tr.createdAt || null,
+            receivedAt: sm?.receivedAt || sm?.accessionedAt || sm?.acceptedAt || sm?.updatedAt || tr.submittedAt || null,
+            verifiedAt: targetReportStatus === 'UNDER_REVIEW' ? (tr.verifiedAt || null) : (tr.verifiedAt || new Date()),
+            verifiedBy: targetReportStatus === 'UNDER_REVIEW' ? toObjIdOrNull(tr.verifiedBy) : toObjIdOrNull(tr.verifiedBy || user?._id),
+            verifiedByName: targetReportStatus === 'UNDER_REVIEW' ? (tr.verifiedByName || '') : (tr.verifiedByName || user?.name || 'Pathologist'),
+            hasAbnormalParameters: Boolean(tr.hasAbnormalParameters),
+            hasCriticalParameters: Boolean(tr.hasCriticalParameters),
+            overallRemarks: tr.overallRemarks || tr.benchNotes || '',
+            clinicalNotes: tr.clinicalNotes || '',
+            analyzerName: tr.analyzerName || sm?.processing?.analyzerReference || '',
+            reagentLotNumber: tr.reagentLotNumber || '',
+            benchNotes: tr.benchNotes || tr.overallRemarks || '',
+            parameters: (tr.resultParameters || []).map((p, idx) => {
+                const upperFlag = String(p.abnormalFlag || 'NORMAL').toUpperCase();
+                return {
+                    parameterId: toObjIdOrNull(p.parameterId),
+                    parameterCode: p.parameterCode || '',
+                    parameterName: p.parameterName || ('Parameter #' + (idx + 1)),
+                    dataType: p.dataType || 'Numeric',
+                    resultType: deriveResultType(p),
+                    enteredValue: p.enteredValue != null ? String(p.enteredValue) : '',
+                    numericValue: p.numericValue ?? null,
+                    unit: p.unit || '',
+                    referenceRangeText: p.referenceRangeText || '',
+                    rangeWarning: p.rangeWarning || '',
+                    referenceRangeSnapshot: p.referenceRangeSnapshot || {},
+                    abnormalFlag: VALID_REPORT_FLAGS.has(upperFlag) ? upperFlag : 'NORMAL',
+                    criticalFlag: Boolean(p.criticalFlag),
+                    remarks: p.remarks || '',
+                    displayOrder: p.displayOrder || (idx + 1)
+                };
+            })
+        };
+    });
+
+    const now = new Date();
+    let existingReport = resultDoc.orderId
+        ? await LabReport.findOne({
+            hospitalId,
+            orderId: resultDoc.orderId,
+            reportStatus: { $nin: ['CANCELLED', 'SUPERSEDED'] },
+            reportNumber: { $exists: true, $nin: [null, ''] }
+        })
+        : null;
+
+    if (existingReport) {
+        existingReport.tests = testsPayload;
+        existingReport.department = testsPayload[0]?.department || existingReport.department;
+        if (anyCritical) existingReport.reportType = 'CRITICAL';
+
+        if (targetReportStatus === 'UNDER_REVIEW') {
+            if (existingReport.reportStatus !== 'RELEASED') {
+                existingReport.reportStatus = 'UNDER_REVIEW';
+                existingReport.rejectionReason = '';
+            }
+            existingReport.generatedBy = resultDoc.submittedBy || user._id;
+            existingReport.generatedByName = resultDoc.submittedByName || user.name || 'Lab Technician';
+            existingReport.generatedAt = resultDoc.submittedAt || now;
+            if (!existingReport.overallInterpretation && (resultDoc.benchNotes || resultDoc.overallRemarks)) {
+                existingReport.overallInterpretation = resultDoc.benchNotes || resultDoc.overallRemarks;
+            }
+            existingReport.auditHistory.push({
+                action: 'SUBMITTED_FOR_REVIEW',
+                performedBy: user._id,
+                performedByName: user.name || 'Lab Technician',
+                timestamp: now,
+                details: { testCode: resultDoc.testCode, analyzerName: resultDoc.analyzerName || '', revisionNumber: resultDoc.revisionNumber || 1 }
+            });
+        } else {
+            const resolvedFindings = findingsOverride || resultDoc.clinicalFindings || resultDoc.overallRemarks || existingReport.overallInterpretation || '';
+            const resolvedQuality = qualityNotesOverride || resultDoc.qualityNotes || existingReport.qualityNotes || '';
+            if (resolvedFindings) {
+                existingReport.overallInterpretation = resolvedFindings;
+                existingReport.clinicalNotes = resolvedFindings;
+            } else if (resultDoc.clinicalNotes) {
+                existingReport.clinicalNotes = resultDoc.clinicalNotes;
+            }
+            if (resolvedQuality) existingReport.qualityNotes = resolvedQuality;
+            existingReport.reportStatus = targetReportStatus === 'RELEASED' ? 'RELEASED' : 'APPROVED';
+            existingReport.reviewedBy = existingReport.reviewedBy || user._id;
+            existingReport.reviewedByName = existingReport.reviewedByName || user.name || 'Pathologist';
+            existingReport.reviewedAt = existingReport.reviewedAt || now;
+            existingReport.approvedBy = user._id;
+            existingReport.approvedByName = user.name || 'Pathologist';
+            existingReport.approvedAt = now;
+            if (targetReportStatus === 'RELEASED') {
+                existingReport.releasedBy = user._id;
+                existingReport.releasedByName = user.name || 'Pathologist';
+                existingReport.releasedAt = now;
+            }
+            existingReport.auditHistory.push({
+                action: 'APPROVED',
+                performedBy: user._id,
+                performedByName: user.name || 'Pathologist',
+                timestamp: now,
+                details: { testCode: resultDoc.testCode, revisionNumber: resultDoc.revisionNumber || 1 }
+            });
+        }
+        await existingReport.save();
+        return existingReport;
+    }
+
+    const reportNumber = await generateReportNumberForFinalize(hospitalId);
+    const rawToken = crypto.randomBytes(24).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 30);
+
+    const pSnap = order?.patientSnapshot || resultDoc.patientSnapshot || {};
+    const ptDoc = order?.patient || {};
+
+    const created = await LabReport.create({
+        hospitalId,
+        locationId: order?.locationId || resultDoc.processingLocationId || null,
+        locationName: order?.locationName || resultDoc.processingLocationName || '',
+        orderId: order?._id || resultDoc.orderId || null,
+        orderNumber: order?.orderNumber || resultDoc.orderNumber || '',
+        tokenNumber: order?.tokenNumber || resultDoc.tokenNumber || null,
+        reportNumber,
+        reportType: anyCritical ? 'CRITICAL' : (resultDoc.priority === 'STAT' ? 'STAT' : resultDoc.priority === 'Urgent' ? 'URGENT' : 'ROUTINE'),
+        department: testsPayload[0]?.department || 'General Pathology',
+        patientId: order?.patientId || ptDoc?.patientId || String(resultDoc.patientId || ''),
+        userId: ptDoc?.userId || ptDoc?._id || resultDoc.patientId || null,
+        patientSnapshot: {
+            name: ptDoc?.name || pSnap?.name || 'Registered Patient',
+            uhid: ptDoc?.uhid || pSnap?.uhid || pSnap?.mrn || '',
+            mrn: ptDoc?.mrn || pSnap?.mrn || pSnap?.uhid || '',
+            phone: ptDoc?.phone || pSnap?.phone || '',
+            email: ptDoc?.email || pSnap?.email || '',
+            gender: ptDoc?.gender || pSnap?.gender || 'Other',
+            age: ptDoc?.age ?? pSnap?.age ?? 0,
+            ageUnit: ptDoc?.ageUnit || pSnap?.ageUnit || 'Years',
+            dob: ptDoc?.dob || pSnap?.dob || null,
+            address: ptDoc?.address || pSnap?.address || ''
+        },
+        referringDoctor: {
+            doctorId: order?.referringDoctorId || null,
+            name: order?.referringDoctorName || 'Self / Direct',
+            specialty: order?.referringDoctorSpecialty || ''
+        },
+        tests: testsPayload,
+        overallInterpretation: findingsOverride || resultDoc.clinicalFindings || resultDoc.benchNotes || resultDoc.overallRemarks || '',
+        clinicalNotes: findingsOverride || resultDoc.clinicalNotes || '',
+        qualityNotes: qualityNotesOverride || resultDoc.qualityNotes || '',
+        revisionNumber: resultDoc.revisionNumber || 1,
+        reportStatus: targetReportStatus,
+        generatedBy: resultDoc.submittedBy || resultDoc.enteredBy || user._id,
+        generatedByName: resultDoc.submittedByName || resultDoc.enteredByName || user.name || 'Lab Staff',
+        generatedAt: resultDoc.submittedAt || now,
+        reviewedBy: targetReportStatus === 'UNDER_REVIEW' ? null : (resultDoc.reviewedBy || user._id),
+        reviewedByName: targetReportStatus === 'UNDER_REVIEW' ? '' : (resultDoc.reviewedByName || user.name || 'Pathologist'),
+        reviewedAt: targetReportStatus === 'UNDER_REVIEW' ? null : (resultDoc.reviewedAt || now),
+        approvedBy: targetReportStatus === 'UNDER_REVIEW' ? null : user._id,
+        approvedByName: targetReportStatus === 'UNDER_REVIEW' ? '' : (user.name || 'Pathologist'),
+        approvedAt: targetReportStatus === 'UNDER_REVIEW' ? null : now,
+        releasedBy: targetReportStatus === 'RELEASED' ? user._id : null,
+        releasedByName: targetReportStatus === 'RELEASED' ? (user.name || 'Pathologist') : '',
+        releasedAt: targetReportStatus === 'RELEASED' ? now : null,
+        accessTokenHash: tokenHash,
+        accessTokenExpiresAt: expiresAt,
+        auditHistory: [
+            {
+                action: 'GENERATED',
+                performedBy: resultDoc.submittedBy || user._id,
+                performedByName: resultDoc.submittedByName || user.name || 'Lab Staff',
+                timestamp: resultDoc.submittedAt || now,
+                details: { orderNumber: order?.orderNumber || resultDoc.orderNumber }
+            },
+            ...(targetReportStatus === 'UNDER_REVIEW'
+                ? [{
+                    action: 'SUBMITTED_FOR_REVIEW',
+                    performedBy: resultDoc.submittedBy || user._id,
+                    performedByName: resultDoc.submittedByName || user.name || 'Lab Technician',
+                    timestamp: now,
+                    details: { analyzerName: resultDoc.analyzerName || '', revisionNumber: resultDoc.revisionNumber || 1 }
+                }]
+                : [{
+                    action: 'APPROVED',
+                    performedBy: user._id,
+                    performedByName: user.name || 'Pathologist',
+                    timestamp: now,
+                    details: { finalizedByPathologist: true, revisionNumber: resultDoc.revisionNumber || 1 }
+                }])
+        ]
+    });
+
+    return created;
+}
 
 // =========================================================================
 // 1. ROLE & PERMISSION MIDDLEWARE
@@ -230,24 +525,27 @@ function buildSyncedResultParameters(existingParams = [], catalogParams = [], pa
             patient: patientSnapshot
         });
 
+        const rt = deriveResultType(p);
         return {
             parameterId: p._id || existing?.parameterId,
             parameterName: p.parameterName,
             parameterCode: p.parameterCode || '',
-            dataType: p.dataType || 'Numeric',
+            dataType: p.dataType || (rt === 'TEXT' ? 'Text' : rt === 'NUMERIC' ? 'Numeric' : 'Choice'),
+            resultType: rt,
             decimalPlaces: p.decimalPlaces != null ? p.decimalPlaces : 0,
             enteredValue: evaluated.enteredValue != null ? String(evaluated.enteredValue) : '',
             numericValue: evaluated.numericValue,
             unit: p.unit || '',
             referenceRangeSnapshot: evaluated.referenceRangeSnapshot || {},
             referenceRangeText: evaluated.referenceRangeText || 'Not Configured',
+            rangeWarning: evaluated.rangeWarning || '',
             abnormalFlag: evaluated.abnormalFlag || 'NORMAL',
             criticalFlag: Boolean(evaluated.criticalFlag),
             criticalAlertId: existing?.criticalAlertId || null,
             remarks: existing?.remarks || '',
             displayOrder: p.displayOrder || (idx + 1),
             isRequired: p.isRequired !== false,
-            choices: Array.isArray(p.choices) ? p.choices : []
+            choices: deriveChoices(p, rt)
         };
     });
 }
@@ -501,11 +799,35 @@ router.post('/initialize', verifyToken, verifyResultAccess, async (req, res) => 
         if (resultObj && resultObj.patientSnapshot) {
             resultObj.patientSnapshot.mrn = resultObj.patientSnapshot.mrn || resultObj.patientSnapshot.uhid || '';
         }
+        if (resultObj && !resultObj.analyzerName && sample?.processing?.analyzerReference) {
+            resultObj.analyzerName = sample.processing.analyzerReference;
+        }
 
         res.json({
             success: true,
             result: resultObj,
-            sample: sample ? { specimenType: sample.specimenType, containerType: sample.containerType, status: sample.status } : null,
+            sample: sample
+                ? {
+                    _id: sample._id,
+                    barcode: sample.barcode,
+                    specimenType: sample.specimenType,
+                    containerType: sample.containerType,
+                    status: sample.status,
+                    collectedAt: sample.collectedAt,
+                    collectedByName: sample.collectedByName,
+                    receivedAt: sample.receivedAt || sample.accessionedAt || null,
+                    receivedByName: sample.receivedByName || sample.accessionedByName || '',
+                    accessionedAt: sample.accessionedAt || null,
+                    processing: sample.processing || {}
+                }
+                : null,
+            orderSummary: order
+                ? {
+                    orderNumber: order.orderNumber,
+                    priority: order.priority,
+                    referringDoctorName: order.referringDoctorName || ''
+                }
+                : null,
             history
         });
     } catch (error) {
@@ -551,13 +873,29 @@ router.get('/history-list', verifyToken, verifyResultAccess, async (req, res) =>
             .limit(150)
             .lean();
 
-        const normalized = results.map((r) => ({
-            ...r,
-            patientSnapshot: {
-                ...(r.patientSnapshot || {}),
-                mrn: r.patientSnapshot?.mrn || r.patientSnapshot?.uhid || ''
-            }
-        }));
+        const orderIds = Array.from(new Set(results.map(r => r.orderId).filter(Boolean).map(String)));
+        const activeReports = orderIds.length > 0
+            ? await LabReport.find({
+                hospitalId,
+                orderId: { $in: orderIds },
+                reportStatus: { $nin: ['CANCELLED', 'SUPERSEDED'] },
+                reportNumber: { $exists: true, $nin: [null, ''] }
+            }).select('orderId reportNumber reportStatus revisionNumber releasedAt approvedByName').lean()
+            : [];
+        const reportByOrder = new Map();
+        activeReports.forEach(rp => reportByOrder.set(String(rp.orderId), rp));
+
+        const normalized = results.map((r) => {
+            const linkedReport = r.orderId ? (reportByOrder.get(String(r.orderId)) || null) : null;
+            return {
+                ...r,
+                linkedReport,
+                patientSnapshot: {
+                    ...(r.patientSnapshot || {}),
+                    mrn: r.patientSnapshot?.mrn || r.patientSnapshot?.uhid || ''
+                }
+            };
+        });
 
         res.json({
             success: true,
@@ -581,7 +919,15 @@ router.get('/history-list', verifyToken, verifyResultAccess, async (req, res) =>
 router.all(['/:id/draft'], verifyToken, verifyResultAccess, async (req, res) => {
     try {
         const { id } = req.params;
-        const { parameters = [], overallRemarks = '', clinicalNotes = '' } = req.body;
+        const {
+            parameters = [],
+            overallRemarks = '',
+            clinicalNotes = '',
+            analyzerName = '',
+            reagentLotNumber = '',
+            benchNotes = '',
+            autofillUsed = false
+        } = req.body;
         const hospitalId = req.hospitalId;
 
         const result = await LabTestResult.findOne({ _id: id, hospitalId });
@@ -621,43 +967,64 @@ router.all(['/:id/draft'], verifyToken, verifyResultAccess, async (req, res) => 
                 patient: result.patientSnapshot
             });
 
-            if (evaluated.abnormalFlag && evaluated.abnormalFlag !== 'NORMAL' && evaluated.abnormalFlag !== 'NOT_APPLICABLE') {
+            if (isTrulyAbnormalFlag(evaluated.abnormalFlag)) {
                 hasAbnormal = true;
             }
             if (evaluated.criticalFlag) {
                 hasCritical = true;
             }
 
+            const rt = deriveResultType({ ...masterDef, ...inParam });
             return {
                 parameterId: inParam.parameterId || masterDef._id,
                 parameterName: inParam.parameterName || masterDef.parameterName,
                 parameterCode: inParam.parameterCode || masterDef.parameterCode || '',
                 dataType: inParam.dataType || masterDef.dataType || 'Numeric',
+                resultType: rt,
                 decimalPlaces: inParam.decimalPlaces != null ? inParam.decimalPlaces : (masterDef.decimalPlaces || 0),
                 enteredValue: evaluated.enteredValue,
                 numericValue: evaluated.numericValue,
                 unit: inParam.unit || masterDef.unit || '',
                 referenceRangeSnapshot: evaluated.referenceRangeSnapshot || inParam.referenceRangeSnapshot || {},
                 referenceRangeText: evaluated.referenceRangeText || inParam.referenceRangeText || 'Not Configured',
+                rangeWarning: evaluated.rangeWarning || '',
                 abnormalFlag: evaluated.abnormalFlag,
                 criticalFlag: evaluated.criticalFlag,
                 remarks: inParam.remarks || '',
                 displayOrder: inParam.displayOrder || (idx + 1),
                 isRequired: inParam.isRequired !== false,
-                choices: inParam.choices || masterDef.choices || []
+                choices: deriveChoices({ ...masterDef, ...inParam }, rt)
             };
         });
 
         const prevStatus = result.resultStatus;
+        const roleData = req.user._roleData;
+        const roleName = String(roleData?.name || req.user.role || '').toLowerCase();
+        const perms = roleData?.permissions || [];
+        const isPathologistOrAdmin = perms.includes('*') || roleName.includes('admin') || roleName.includes('pathologist') || perms.includes('results:verify');
+        const keepInReview = isPathologistOrAdmin && ['SUBMITTED', 'UNDER_REVIEW'].includes(prevStatus);
+
         result.resultParameters = updatedParams;
         result.hasAbnormalParameters = hasAbnormal;
         result.hasCriticalParameters = hasCritical;
-        result.overallRemarks = overallRemarks;
+        result.analyzerName = String(analyzerName || result.analyzerName || '').trim();
+        result.reagentLotNumber = String(reagentLotNumber || result.reagentLotNumber || '').trim();
+        result.benchNotes = String(benchNotes || overallRemarks || result.benchNotes || '').trim();
+        result.overallRemarks = String(overallRemarks || benchNotes || '').trim();
         result.clinicalNotes = clinicalNotes;
-        result.resultStatus = 'DRAFT';
-        result.enteredBy = req.user._id;
-        result.enteredByName = req.user.name || 'Technician';
-        result.enteredAt = new Date();
+        if (autofillUsed) result.autofillUsed = true;
+
+        if (keepInReview) {
+            result.resultStatus = 'UNDER_REVIEW';
+            result.reviewedBy = req.user._id;
+            result.reviewedByName = req.user.name || 'Pathologist';
+            result.reviewedAt = new Date();
+        } else {
+            result.resultStatus = 'DRAFT';
+            result.enteredBy = req.user._id;
+            result.enteredByName = req.user.name || 'Technician';
+            result.enteredAt = new Date();
+        }
 
         await result.save();
 
@@ -668,8 +1035,8 @@ router.all(['/:id/draft'], verifyToken, verifyResultAccess, async (req, res) => 
             testId: result.testId,
             testCode: result.testCode,
             previousStatus: prevStatus,
-            newStatus: 'DRAFT',
-            action: 'DRAFT_SAVED',
+            newStatus: result.resultStatus,
+            action: keepInReview ? 'PATHOLOGIST_DRAFT_SAVED' : 'DRAFT_SAVED',
             revisionNumber: result.revisionNumber,
             user: req.user,
             details: { hasAbnormal, hasCritical, parameterCount: updatedParams.length }
@@ -693,7 +1060,15 @@ router.all(['/:id/draft'], verifyToken, verifyResultAccess, async (req, res) => 
 router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => {
     try {
         const { id } = req.params;
-        const { parameters = [], overallRemarks = '', clinicalNotes = '' } = req.body;
+        const {
+            parameters = [],
+            overallRemarks = '',
+            clinicalNotes = '',
+            analyzerName = '',
+            reagentLotNumber = '',
+            benchNotes = '',
+            autofillUsed = false
+        } = req.body;
         const hospitalId = req.hospitalId;
 
         const result = await LabTestResult.findOne({ _id: id, hospitalId });
@@ -703,6 +1078,12 @@ router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => 
 
         if (result.resultStatus === 'VERIFIED') {
             return res.status(400).json({ success: false, message: 'Verified results cannot be resubmitted. Use the amendment workflow.' });
+        }
+        if (['SUBMITTED', 'UNDER_REVIEW'].includes(result.resultStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: `Results have already been pushed to the Pathologist queue (status: ${result.resultStatus}). Duplicate submission is blocked.`
+            });
         }
 
         const paramsToProcess = (parameters && parameters.length > 0) ? parameters : result.resultParameters;
@@ -737,13 +1118,23 @@ router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => 
                 }
             }
 
+            // Strict Numeric Check for Numeric parameters
+            const paramRt = deriveResultType({ ...masterDef, ...p });
+            const trimmedVal = p.enteredValue != null ? String(p.enteredValue).trim() : '';
+            if (paramRt === 'NUMERIC' && trimmedVal !== '' && Number.isNaN(Number(trimmedVal))) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Parameter "${p.parameterName}" expects a numeric measurement (got "${trimmedVal}").`
+                });
+            }
+
             const evaluated = evaluateParameter({
                 parameter: masterDef,
                 enteredValue: p.enteredValue,
                 patient: result.patientSnapshot
             });
 
-            if (evaluated.abnormalFlag && evaluated.abnormalFlag !== 'NORMAL' && evaluated.abnormalFlag !== 'NOT_APPLICABLE') {
+            if (isTrulyAbnormalFlag(evaluated.abnormalFlag)) {
                 hasAbnormal = true;
             }
 
@@ -781,23 +1172,26 @@ router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => 
                 criticalAlertsToCreate.push(alertDoc);
             }
 
+            const rt = deriveResultType({ ...masterDef, ...p });
             processedParams.push({
                 parameterId: p.parameterId,
                 parameterName: p.parameterName,
                 parameterCode: p.parameterCode || '',
                 dataType: p.dataType || 'Numeric',
+                resultType: rt,
                 decimalPlaces: p.decimalPlaces != null ? p.decimalPlaces : (masterDef.decimalPlaces || 0),
                 enteredValue: evaluated.enteredValue,
                 numericValue: evaluated.numericValue,
                 unit: p.unit || masterDef.unit || '',
                 referenceRangeSnapshot: evaluated.referenceRangeSnapshot || {},
                 referenceRangeText: evaluated.referenceRangeText || 'Not Configured',
+                rangeWarning: evaluated.rangeWarning || '',
                 abnormalFlag: evaluated.abnormalFlag,
                 criticalFlag: evaluated.criticalFlag,
                 remarks: p.remarks || '',
                 displayOrder: p.displayOrder || (idx + 1),
                 isRequired: p.isRequired !== false,
-                choices: p.choices || masterDef.choices || []
+                choices: deriveChoices({ ...masterDef, ...p }, rt)
             });
         }
 
@@ -810,18 +1204,87 @@ router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => 
             });
         }
 
+        const cleanAnalyzer = String(analyzerName || result.analyzerName || '').trim();
+        const cleanLot = String(reagentLotNumber || result.reagentLotNumber || '').trim();
+        const cleanBenchNotes = String(benchNotes || overallRemarks || result.benchNotes || '').trim();
+
         const prevStatus = result.resultStatus;
         result.resultParameters = processedParams;
         result.hasAbnormalParameters = hasAbnormal;
         result.hasCriticalParameters = hasCritical;
-        if (overallRemarks) result.overallRemarks = overallRemarks;
+        result.analyzerName = cleanAnalyzer;
+        result.reagentLotNumber = cleanLot;
+        result.benchNotes = cleanBenchNotes;
+        result.overallRemarks = String(overallRemarks || cleanBenchNotes || '').trim();
         if (clinicalNotes) result.clinicalNotes = clinicalNotes;
+        if (autofillUsed) result.autofillUsed = true;
         result.resultStatus = 'SUBMITTED';
         result.submittedBy = req.user._id;
         result.submittedByName = req.user.name || 'Technician';
         result.submittedAt = new Date();
 
         await result.save();
+
+        // Transition linked LabSample to PROCESSING_COMPLETED once all tests on the tube are pushed
+        if (result.sampleId) {
+            try {
+                const sample = await LabSample.findOne({ _id: result.sampleId, hospitalId });
+                if (sample && ['ACCEPTED', 'PROCESSING_PENDING', 'PROCESSING', 'ON_HOLD'].includes(sample.status)) {
+                    const sampleTestIds = (sample.tests || []).map(t => String(t.testId)).filter(Boolean);
+                    const sampleResults = await LabTestResult.find({
+                        hospitalId,
+                        $or: [{ sampleId: sample._id }, ...(sample.orderId ? [{ orderId: sample.orderId }] : [])]
+                    }).select('testId resultStatus').lean();
+                    const pushedSet = new Set(
+                        sampleResults
+                            .filter(sr => ['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED'].includes(sr.resultStatus))
+                            .map(sr => String(sr.testId))
+                    );
+                    const allTestsPushed = sampleTestIds.length === 0 || sampleTestIds.every(tid => pushedSet.has(tid));
+                    if (allTestsPushed) {
+                        const prevSampleStatus = sample.status;
+                        sample.status = 'PROCESSING_COMPLETED';
+                        if (!sample.processing) sample.processing = {};
+                        if (!sample.processing.startedAt) {
+                            sample.processing.startedAt = new Date();
+                            sample.processing.startedBy = req.user._id;
+                        }
+                        sample.processing.completedAt = new Date();
+                        sample.processing.completedBy = req.user._id;
+                        if (cleanAnalyzer) sample.processing.analyzerReference = cleanAnalyzer;
+                        if (cleanBenchNotes) sample.processing.notes = cleanBenchNotes;
+                        await sample.save();
+                        const LabSampleHistory = require('../models/labSampleHistory.model');
+                        await LabSampleHistory.create({
+                            hospitalId,
+                            sampleId: sample._id,
+                            barcode: sample.barcode,
+                            previousStatus: prevSampleStatus,
+                            newStatus: 'PROCESSING_COMPLETED',
+                            action: 'BENCH_RESULTS_PUSHED',
+                            performedBy: req.user._id,
+                            performedByName: req.user.name || 'Technician',
+                            locationId: sample.currentLocationId,
+                            details: { analyzerName: cleanAnalyzer, reagentLotNumber: cleanLot, resultId: result._id }
+                        }).catch(() => {});
+                    }
+                }
+            } catch (sampleErr) {
+                console.warn('[results] sample completion sync warning:', sampleErr.message);
+            }
+        }
+
+        await LabOrder.updateOne({ _id: result.orderId, hospitalId }, { $set: { status: 'In Progress' } }).catch(() => {});
+
+        // Sync pending-review LabReport so Pathologist Workstation displays the pushed requisition immediately
+        let linkedReport = null;
+        try {
+            linkedReport = await upsertFinalizedLabReportForOrder(result, req.user, hospitalId, {
+                targetReportStatus: 'UNDER_REVIEW'
+            });
+        } catch (repErr) {
+            console.warn('[results] sync UNDER_REVIEW LabReport warning:', repErr.message);
+        }
 
         await logResultHistory({
             hospitalId,
@@ -834,13 +1297,25 @@ router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => 
             action: 'SUBMITTED_FOR_VERIFICATION',
             revisionNumber: result.revisionNumber,
             user: req.user,
-            details: { hasAbnormal, hasCritical, criticalAlertCount: criticalAlertsToCreate.length }
+            details: {
+                hasAbnormal,
+                hasCritical,
+                criticalAlertCount: criticalAlertsToCreate.length,
+                analyzerName: cleanAnalyzer,
+                reagentLotNumber: cleanLot,
+                reportNumber: linkedReport?.reportNumber || null
+            }
         });
 
         res.json({
             success: true,
-            message: 'Results successfully submitted for Pathologist verification' + (hasCritical ? ' (CRITICAL VALUE ALERT TRIGGERED)' : ''),
-            result
+            message: 'Results saved and pushed to Pathologist verification queue' + (hasCritical ? ' (CRITICAL VALUE ALERT TRIGGERED)' : ''),
+            result,
+            linkedReport: linkedReport ? {
+                _id: linkedReport._id,
+                reportNumber: linkedReport.reportNumber,
+                reportStatus: linkedReport.reportStatus
+            } : null
         });
     } catch (error) {
         console.error('[results] submit error:', error);
@@ -851,6 +1326,277 @@ router.post('/:id/submit', verifyToken, verifyResultAccess, async (req, res) => 
 // =========================================================================
 // 4. PATHOLOGIST VERIFICATION WORKSTATION APIS
 // =========================================================================
+
+/**
+ * GET /api/lab/results/workstation
+ * Unified Consultant Pathologist Diagnostic Workstation feed (strictly tenant-isolated).
+ * Returns live database KPIs (Pending Review, Awaiting Release, Rejected, Released, Avg Review TAT)
+ * and unified Order/Report rows linking LabReport + LabTestResult records.
+ */
+router.get('/workstation', verifyToken, verifyResultAccess, async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital tenant context required' });
+        }
+
+        const {
+            tab = 'actionable',
+            search = '',
+            department = '',
+            priority = '',
+            abnormalOnly = '',
+            criticalOnly = ''
+        } = req.query;
+
+        const [allReports, activeResults] = await Promise.all([
+            LabReport.find({
+                hospitalId,
+                reportStatus: { $in: ['GENERATED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'RELEASED', 'AMENDMENT_PENDING'] }
+            }).sort({ updatedAt: -1, createdAt: -1 }).limit(300).lean(),
+            LabTestResult.find({
+                hospitalId,
+                resultStatus: { $in: ['SUBMITTED', 'UNDER_REVIEW', 'REJECTED', 'CORRECTION_REQUESTED', 'VERIFIED'] }
+            }).sort({ submittedAt: -1, updatedAt: -1 }).limit(400).lean()
+        ]);
+
+        const resultsByOrder = new Map();
+        const resultById = new Map();
+        activeResults.forEach((r) => {
+            resultById.set(String(r._id), r);
+            if (r.orderId) {
+                const key = String(r.orderId);
+                if (!resultsByOrder.has(key)) resultsByOrder.set(key, []);
+                resultsByOrder.get(key).push(r);
+            }
+        });
+
+        const coveredOrderIds = new Set();
+        const unifiedRows = [];
+
+        allReports.forEach((rep) => {
+            if (rep.orderId) coveredOrderIds.add(String(rep.orderId));
+            const orderResList = rep.orderId ? (resultsByOrder.get(String(rep.orderId)) || []) : [];
+            const testObjs = Array.isArray(rep.tests) ? rep.tests : [];
+            const firstTest = testObjs[0] || {};
+            const liveFirstResult = (firstTest.testResultId && resultById.get(String(firstTest.testResultId)))
+                || orderResList[0]
+                || null;
+
+            const hasCritical = testObjs.some((t) => Boolean(t.hasCriticalParameters))
+                || orderResList.some((r) => Boolean(r.hasCriticalParameters))
+                || rep.reportType === 'CRITICAL';
+            const hasAbnormal = testObjs.some((t) => Boolean(t.hasAbnormalParameters))
+                || orderResList.some((r) => Boolean(r.hasAbnormalParameters));
+
+            const panelNames = testObjs.map((t) => t.testCode || t.testName).filter(Boolean);
+            const fullPanelTitle = panelNames.length > 0
+                ? panelNames.join(' • ')
+                : (orderResList.map((r) => r.testCode || r.testName).filter(Boolean).join(' • ') || rep.department || 'Diagnostic Panel');
+
+            const benchSummary = liveFirstResult?.benchNotes
+                || firstTest.benchNotes
+                || firstTest.overallRemarks
+                || liveFirstResult?.overallRemarks
+                || rep.overallInterpretation
+                || '';
+
+            unifiedRows.push({
+                _id: rep._id,
+                reportId: rep._id,
+                reportNumber: rep.reportNumber,
+                orderId: rep.orderId,
+                orderNumber: rep.orderNumber || liveFirstResult?.orderNumber || 'N/A',
+                patientSnapshot: {
+                    ...(rep.patientSnapshot || {}),
+                    mrn: rep.patientSnapshot?.mrn || rep.patientSnapshot?.uhid || ''
+                },
+                department: rep.department || firstTest.department || 'General Pathology',
+                diagnosticPanel: fullPanelTitle,
+                tests: testObjs,
+                primaryResultId: liveFirstResult?._id || firstTest.testResultId || null,
+                resultIds: testObjs.map((t) => t.testResultId).filter(Boolean),
+                clinicalResultState: hasCritical ? 'CRITICAL PANIC' : (hasAbnormal ? 'OUT OF RANGE' : 'NORMAL LIMITS'),
+                hasCriticalParameters: hasCritical,
+                hasAbnormalParameters: hasAbnormal,
+                benchSummary,
+                clinicalFindings: liveFirstResult?.clinicalFindings || rep.overallInterpretation || rep.clinicalNotes || '',
+                qualityNotes: liveFirstResult?.qualityNotes || rep.qualityNotes || '',
+                rejectionReason: rep.rejectionReason || liveFirstResult?.rejectionReason || '',
+                reportStatus: rep.reportStatus,
+                priority: liveFirstResult?.priority || (rep.reportType === 'STAT' ? 'STAT' : rep.reportType === 'URGENT' ? 'Urgent' : 'Routine'),
+                draftedByName: rep.generatedByName || liveFirstResult?.submittedByName || liveFirstResult?.enteredByName || 'Lab Technician',
+                analyzerName: liveFirstResult?.analyzerName || firstTest.analyzerName || '',
+                reagentLotNumber: liveFirstResult?.reagentLotNumber || firstTest.reagentLotNumber || '',
+                submittedAt: liveFirstResult?.submittedAt || rep.generatedAt || rep.createdAt,
+                generatedAt: rep.generatedAt || liveFirstResult?.submittedAt || rep.createdAt,
+                approvedByName: rep.approvedByName || '',
+                approvedAt: rep.approvedAt || null,
+                releasedByName: rep.releasedByName || '',
+                releasedAt: rep.releasedAt || null,
+                revisionNumber: rep.revisionNumber || 1,
+                updatedAt: rep.updatedAt || rep.createdAt
+            });
+        });
+
+        // Include any legacy/orphan submitted or rejected LabTestResults that don't yet have a LabReport doc
+        const orphanByOrder = new Map();
+        activeResults.forEach((r) => {
+            if (!['SUBMITTED', 'UNDER_REVIEW', 'REJECTED', 'CORRECTION_REQUESTED'].includes(r.resultStatus)) return;
+            const ok = r.orderId ? String(r.orderId) : String(r._id);
+            if (coveredOrderIds.has(ok)) return;
+            if (!orphanByOrder.has(ok)) orphanByOrder.set(ok, []);
+            orphanByOrder.get(ok).push(r);
+        });
+
+        orphanByOrder.forEach((group) => {
+            const first = group[0];
+            const mappedStatus = first.resultStatus === 'REJECTED' ? 'REJECTED' : 'UNDER_REVIEW';
+            const hasCritical = group.some((r) => Boolean(r.hasCriticalParameters));
+            const hasAbnormal = group.some((r) => Boolean(r.hasAbnormalParameters));
+            unifiedRows.push({
+                _id: `res_${first._id}`,
+                reportId: null,
+                reportNumber: `PENDING-${first.orderNumber || String(first._id).slice(-6).toUpperCase()}`,
+                orderId: first.orderId,
+                orderNumber: first.orderNumber || 'N/A',
+                patientSnapshot: {
+                    ...(first.patientSnapshot || {}),
+                    mrn: first.patientSnapshot?.mrn || first.patientSnapshot?.uhid || ''
+                },
+                department: first.department || 'General Pathology',
+                diagnosticPanel: group.map((r) => r.testCode || r.testName).filter(Boolean).join(' • '),
+                tests: group.map((r) => ({
+                    testResultId: r._id,
+                    testId: r.testId,
+                    testCode: r.testCode,
+                    testName: r.testName,
+                    department: r.department,
+                    barcode: r.barcode,
+                    parameters: r.resultParameters || [],
+                    hasAbnormalParameters: r.hasAbnormalParameters,
+                    hasCriticalParameters: r.hasCriticalParameters,
+                    overallRemarks: r.overallRemarks || '',
+                    analyzerName: r.analyzerName || '',
+                    reagentLotNumber: r.reagentLotNumber || '',
+                    benchNotes: r.benchNotes || ''
+                })),
+                primaryResultId: first._id,
+                resultIds: group.map((r) => r._id),
+                clinicalResultState: hasCritical ? 'CRITICAL PANIC' : (hasAbnormal ? 'OUT OF RANGE' : 'NORMAL LIMITS'),
+                hasCriticalParameters: hasCritical,
+                hasAbnormalParameters: hasAbnormal,
+                benchSummary: first.benchNotes || first.overallRemarks || '',
+                clinicalFindings: first.clinicalFindings || '',
+                qualityNotes: first.qualityNotes || '',
+                rejectionReason: first.rejectionReason || '',
+                reportStatus: mappedStatus,
+                priority: first.priority || 'Routine',
+                draftedByName: first.submittedByName || first.enteredByName || 'Lab Technician',
+                analyzerName: first.analyzerName || '',
+                reagentLotNumber: first.reagentLotNumber || '',
+                submittedAt: first.submittedAt || first.updatedAt,
+                generatedAt: first.submittedAt || first.createdAt,
+                approvedByName: '',
+                approvedAt: null,
+                releasedByName: '',
+                releasedAt: null,
+                revisionNumber: first.revisionNumber || 1,
+                updatedAt: first.updatedAt || first.createdAt
+            });
+        });
+
+        // Compute KPIs across all tenant workstation rows before tab filtering
+        const pendingRows = unifiedRows.filter((r) => ['GENERATED', 'UNDER_REVIEW'].includes(r.reportStatus));
+        const awaitingReleaseRows = unifiedRows.filter((r) => r.reportStatus === 'APPROVED');
+        const rejectedRows = unifiedRows.filter((r) => r.reportStatus === 'REJECTED');
+        const releasedRows = unifiedRows.filter((r) => r.reportStatus === 'RELEASED');
+        const actionableRows = unifiedRows.filter((r) => ['GENERATED', 'UNDER_REVIEW', 'APPROVED'].includes(r.reportStatus));
+
+        // Average Review TAT from generatedAt -> approvedAt across reviewed/released reports
+        let tatSumMs = 0;
+        let tatCount = 0;
+        unifiedRows.forEach((r) => {
+            if (r.approvedAt && r.generatedAt) {
+                const diff = new Date(r.approvedAt).getTime() - new Date(r.generatedAt).getTime();
+                if (diff >= 0 && Number.isFinite(diff)) {
+                    tatSumMs += diff;
+                    tatCount += 1;
+                }
+            }
+        });
+        let avgReviewTatDisplay = 'N/A';
+        let avgReviewTatMinutes = null;
+        if (tatCount > 0) {
+            const avgMin = Math.round(tatSumMs / tatCount / 60000);
+            avgReviewTatMinutes = avgMin;
+            avgReviewTatDisplay = avgMin >= 60 ? `${(avgMin / 60).toFixed(1)}h` : `${avgMin}m`;
+        }
+
+        // Filter rows for active tab & search filters
+        let filtered = unifiedRows;
+        if (tab === 'actionable') filtered = actionableRows;
+        else if (tab === 'pending') filtered = pendingRows;
+        else if (tab === 'approved') filtered = awaitingReleaseRows;
+        else if (tab === 'rejected') filtered = rejectedRows;
+        else if (tab === 'released') filtered = releasedRows;
+
+        if (department) {
+            filtered = filtered.filter((r) => String(r.department || '').toLowerCase() === String(department).toLowerCase());
+        }
+        if (priority) {
+            filtered = filtered.filter((r) => String(r.priority || '').toLowerCase() === String(priority).toLowerCase());
+        }
+        if (abnormalOnly === 'true') {
+            filtered = filtered.filter((r) => r.hasAbnormalParameters);
+        }
+        if (criticalOnly === 'true') {
+            filtered = filtered.filter((r) => r.hasCriticalParameters);
+        }
+        if (search && String(search).trim()) {
+            const q = String(search).trim().toLowerCase();
+            filtered = filtered.filter((r) => (
+                String(r.orderNumber || '').toLowerCase().includes(q)
+                || String(r.reportNumber || '').toLowerCase().includes(q)
+                || String(r.patientSnapshot?.name || '').toLowerCase().includes(q)
+                || String(r.patientSnapshot?.mrn || '').toLowerCase().includes(q)
+                || String(r.patientSnapshot?.uhid || '').toLowerCase().includes(q)
+                || String(r.diagnosticPanel || '').toLowerCase().includes(q)
+            ));
+        }
+
+        // Order: Urgent/STAT + Critical + Pending Sign-Off first, then Approved, then Released/Rejected by latest date
+        const statusRank = { UNDER_REVIEW: 0, GENERATED: 0, APPROVED: 1, REJECTED: 2, AMENDMENT_PENDING: 2, RELEASED: 3 };
+        const priorityRank = { STAT: 0, Urgent: 1, Routine: 2 };
+        filtered.sort((a, b) => {
+            const sr = (statusRank[a.reportStatus] ?? 9) - (statusRank[b.reportStatus] ?? 9);
+            if (sr !== 0) return sr;
+            if (a.hasCriticalParameters !== b.hasCriticalParameters) return a.hasCriticalParameters ? -1 : 1;
+            const pr = (priorityRank[a.priority] ?? 2) - (priorityRank[b.priority] ?? 2);
+            if (pr !== 0) return pr;
+            return new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0);
+        });
+
+        res.json({
+            success: true,
+            kpis: {
+                pendingReview: pendingRows.length,
+                awaitingRelease: awaitingReleaseRows.length,
+                rejected: rejectedRows.length,
+                released: releasedRows.length,
+                actionable: actionableRows.length,
+                total: unifiedRows.length,
+                avgReviewTatMinutes,
+                avgReviewTatDisplay
+            },
+            reports: filtered,
+            total: filtered.length
+        });
+    } catch (error) {
+        console.error('[results] workstation error:', error);
+        res.status(500).json({ success: false, message: 'Failed to load Pathologist workstation: ' + error.message });
+    }
+});
 
 /**
  * GET /api/lab/results/verification-queue
@@ -961,7 +1707,14 @@ router.post('/:id/start-review', verifyToken, verifyResultAccess, verifyVerifica
 router.post('/:id/verify', verifyToken, verifyResultAccess, verifyVerificationPermission, async (req, res) => {
     try {
         const { id } = req.params;
-        const { overallRemarks = '' } = req.body;
+        const {
+            parameters,
+            clinicalFindings = '',
+            qualityNotes = '',
+            overallRemarks = '',
+            clinicalNotes,
+            authorizationConfirmed = true
+        } = req.body;
         const hospitalId = req.hospitalId;
 
         const result = await LabTestResult.findOne({ _id: id, hospitalId });
@@ -977,35 +1730,136 @@ router.post('/:id/verify', verifyToken, verifyResultAccess, verifyVerificationPe
             });
         }
 
-        // Strict Technician / Pathologist Self-Approval Guard
+        // Strict Technician / Pathologist Self-Approval Guard (Technician cannot approve own results; Admin override only)
         const roleData = req.user._roleData;
         const roleName = String(roleData?.name || req.user.role || '').toLowerCase();
-        const isAdmin = roleName.includes('admin') || roleName === 'superadmin';
+        const perms = roleData?.permissions || [];
+        const isAdmin = perms.includes('*') || roleName.includes('admin') || roleName === 'superadmin';
 
         const enteredSameUser = result.enteredBy && String(result.enteredBy) === String(req.user._id);
         const submittedSameUser = result.submittedBy && String(result.submittedBy) === String(req.user._id);
         if ((enteredSameUser || submittedSameUser) && !isAdmin) {
             return res.status(403).json({
                 success: false,
-                message: 'Clinical Safety Violation: The technician who entered or submitted this result cannot verify their own results. Independent pathologist sign-off is mandatory.'
+                message: 'Clinical Safety Violation: The user who entered or submitted this result cannot verify their own results. Independent pathologist sign-off is mandatory.'
             });
         }
 
+        const effectiveClinicalFindings = String(clinicalFindings || overallRemarks || result.clinicalFindings || result.benchNotes || result.overallRemarks || '').trim();
+        if (!effectiveClinicalFindings) {
+            return res.status(400).json({
+                success: false,
+                message: 'Pathologist Clinical Findings & Interpretation is required before approving and signing.'
+            });
+        }
+        if (authorizationConfirmed === false) {
+            return res.status(400).json({
+                success: false,
+                message: 'Consultant Pathologist Authorization confirmation is required before signing.'
+            });
+        }
+
+        // If Pathologist edited parameters during review, re-evaluate & snapshot immutably before finalization
+        if (Array.isArray(parameters) && parameters.length > 0) {
+            const masterTest = await LabTest.findById(result.testId).lean();
+            const masterParamMap = {};
+            if (masterTest && Array.isArray(masterTest.parameters)) {
+                masterTest.parameters.forEach(p => {
+                    masterParamMap[String(p._id)] = p;
+                    if (p.parameterCode) masterParamMap[p.parameterCode] = p;
+                });
+            }
+
+            let hasAbnormal = false;
+            let hasCritical = false;
+
+            const finalizedParams = [];
+            for (let idx = 0; idx < parameters.length; idx++) {
+                const inP = parameters[idx];
+                const masterDef = masterParamMap[String(inP.parameterId)] || masterParamMap[inP.parameterCode] || inP;
+
+                if (inP.isRequired !== false && masterDef.isRequired !== false) {
+                    if (inP.enteredValue == null || String(inP.enteredValue).trim() === '') {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Parameter "${inP.parameterName}" is required before finalizing the report.`
+                        });
+                    }
+                }
+
+                const evaluated = evaluateParameter({
+                    parameter: masterDef,
+                    enteredValue: inP.enteredValue,
+                    patient: result.patientSnapshot
+                });
+
+                if (isTrulyAbnormalFlag(evaluated.abnormalFlag)) hasAbnormal = true;
+                if (evaluated.criticalFlag) hasCritical = true;
+
+                const rt = deriveResultType({ ...masterDef, ...inP });
+                finalizedParams.push({
+                    parameterId: inP.parameterId || masterDef._id,
+                    parameterName: inP.parameterName || masterDef.parameterName,
+                    parameterCode: inP.parameterCode || masterDef.parameterCode || '',
+                    dataType: inP.dataType || masterDef.dataType || 'Numeric',
+                    resultType: rt,
+                    decimalPlaces: inP.decimalPlaces != null ? inP.decimalPlaces : (masterDef.decimalPlaces || 0),
+                    enteredValue: evaluated.enteredValue,
+                    numericValue: evaluated.numericValue,
+                    unit: inP.unit || masterDef.unit || '',
+                    referenceRangeSnapshot: evaluated.referenceRangeSnapshot || inP.referenceRangeSnapshot || {},
+                    referenceRangeText: evaluated.referenceRangeText || inP.referenceRangeText || 'Not Configured',
+                    rangeWarning: evaluated.rangeWarning || '',
+                    abnormalFlag: evaluated.abnormalFlag,
+                    criticalFlag: evaluated.criticalFlag,
+                    remarks: inP.remarks || '',
+                    displayOrder: inP.displayOrder || (idx + 1),
+                    isRequired: inP.isRequired !== false,
+                    choices: deriveChoices({ ...masterDef, ...inP }, rt)
+                });
+            }
+
+            result.resultParameters = finalizedParams;
+            result.hasAbnormalParameters = hasAbnormal;
+            result.hasCriticalParameters = hasCritical;
+        }
+
+        // Verify all required stored analytes are filled even if parameters array wasn't re-posted
+        for (const p of (result.resultParameters || [])) {
+            if (p.isRequired !== false && (p.enteredValue == null || String(p.enteredValue).trim() === '')) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Parameter "${p.parameterName}" is missing a recorded result and cannot be signed off.`
+                });
+            }
+        }
+
+        const cleanQualityNotes = String(qualityNotes || clinicalNotes || result.qualityNotes || '').trim();
         const prevStatus = result.resultStatus;
         result.resultStatus = 'VERIFIED';
         result.verifiedBy = req.user._id;
         result.verifiedByName = req.user.name || 'Pathologist';
         result.verifiedAt = new Date();
-        if (overallRemarks) result.overallRemarks = overallRemarks;
-        if (req.body.clinicalNotes !== undefined) result.clinicalNotes = req.body.clinicalNotes;
+        result.clinicalFindings = effectiveClinicalFindings;
+        result.qualityNotes = cleanQualityNotes;
+        result.overallRemarks = effectiveClinicalFindings;
+        result.clinicalNotes = cleanQualityNotes || (clinicalNotes !== undefined ? clinicalNotes : result.clinicalNotes);
 
         await result.save();
 
-        // Check if all tests for parent LabOrder are now verified
         const orderResults = await LabTestResult.find({ hospitalId, orderId: result.orderId });
         const allVerified = orderResults.every(r => r.resultStatus === 'VERIFIED');
-        if (allVerified) {
-            await LabOrder.updateOne({ _id: result.orderId }, { $set: { status: 'Completed' } });
+
+        // Sign & lock report in APPROVED status (Awaiting Release) — official Release step marks RELEASED & completes order
+        let linkedReport = null;
+        try {
+            linkedReport = await upsertFinalizedLabReportForOrder(result, req.user, hospitalId, {
+                targetReportStatus: 'APPROVED',
+                clinicalFindings: effectiveClinicalFindings,
+                qualityNotes: cleanQualityNotes
+            });
+        } catch (repErr) {
+            console.error('[results] approve report sync warning:', repErr);
         }
 
         await logResultHistory({
@@ -1019,13 +1873,26 @@ router.post('/:id/verify', verifyToken, verifyResultAccess, verifyVerificationPe
             action: 'RESULT_VERIFIED',
             revisionNumber: result.revisionNumber,
             user: req.user,
-            details: { verifiedBy: req.user.name, allOrderTestsCompleted: allVerified }
+            details: {
+                verifiedBy: req.user.name,
+                allOrderTestsCompleted: allVerified,
+                reportNumber: linkedReport?.reportNumber || null,
+                reportStatus: linkedReport?.reportStatus || 'APPROVED'
+            }
         });
 
         res.json({
             success: true,
-            message: 'Laboratory results successfully verified and clinically signed off',
-            result
+            message: 'Diagnostic report approved & signed (now Awaiting Release)',
+            result,
+            linkedReport: linkedReport
+                ? {
+                    _id: linkedReport._id,
+                    reportNumber: linkedReport.reportNumber,
+                    reportStatus: linkedReport.reportStatus,
+                    revisionNumber: linkedReport.revisionNumber
+                }
+                : null
         });
     } catch (error) {
         console.error('[results] verify error:', error);
@@ -1068,6 +1935,34 @@ router.post('/:id/reject', verifyToken, verifyResultAccess, verifyVerificationPe
         if (notes) result.clinicalNotes = `${result.clinicalNotes} | Rejection Note: ${notes}`.trim();
 
         await result.save();
+
+        // Synchronize non-released LabReport to REJECTED so Pathologist & Bench stay consistent
+        if (result.orderId) {
+            try {
+                const rep = await LabReport.findOne({
+                    hospitalId,
+                    orderId: result.orderId,
+                    reportStatus: { $nin: ['CANCELLED', 'SUPERSEDED', 'RELEASED'] }
+                });
+                if (rep) {
+                    rep.reportStatus = 'REJECTED';
+                    rep.rejectionReason = rejectionReason.trim();
+                    rep.rejectedBy = req.user._id;
+                    rep.rejectedByName = req.user.name || 'Pathologist';
+                    rep.rejectedAt = new Date();
+                    rep.auditHistory.push({
+                        action: 'REJECTED',
+                        performedBy: req.user._id,
+                        performedByName: req.user.name || 'Pathologist',
+                        timestamp: new Date(),
+                        details: { reason: rejectionReason.trim(), testCode: result.testCode }
+                    });
+                    await rep.save();
+                }
+            } catch (repErr) {
+                console.warn('[results] sync rejected report warning:', repErr.message);
+            }
+        }
 
         await logResultHistory({
             hospitalId,
@@ -1252,12 +2147,53 @@ router.post('/:id/amendment', verifyToken, verifyResultAccess, async (req, res) 
         }
 
         const prevStatus = result.resultStatus;
-        result.resultStatus = 'DRAFT';
-        result.enteredBy = req.user._id;
-        result.enteredByName = req.user.name;
-        result.enteredAt = new Date();
+        const roleDataAm = req.user._roleData;
+        const roleNameAm = String(roleDataAm?.name || req.user.role || '').toLowerCase();
+        const permsAm = roleDataAm?.permissions || [];
+        const isPathologistInitiated = permsAm.includes('*') || roleNameAm.includes('admin') || roleNameAm.includes('pathologist') || permsAm.includes('results:verify');
+
+        result.resultStatus = isPathologistInitiated ? 'UNDER_REVIEW' : 'DRAFT';
+        if (isPathologistInitiated) {
+            result.reviewedBy = req.user._id;
+            result.reviewedByName = req.user.name || 'Pathologist';
+            result.reviewedAt = new Date();
+        } else {
+            result.enteredBy = req.user._id;
+            result.enteredByName = req.user.name;
+            result.enteredAt = new Date();
+        }
 
         await result.save();
+
+        // Preserve previously finalized LabReport in audit trail by marking SUPERSEDED instead of silently overwriting
+        if (prevStatus === 'VERIFIED' && result.orderId) {
+            await LabReport.updateMany(
+                {
+                    hospitalId,
+                    orderId: result.orderId,
+                    reportStatus: 'RELEASED'
+                },
+                {
+                    $set: {
+                        reportStatus: 'SUPERSEDED',
+                        supersededAt: new Date(),
+                        amendmentReason: reason.trim(),
+                        amendedBy: req.user._id,
+                        amendedByName: req.user.name || 'Pathologist',
+                        amendedAt: new Date()
+                    },
+                    $push: {
+                        auditHistory: {
+                            action: 'AMENDED',
+                            performedBy: req.user._id,
+                            performedByName: req.user.name || 'Pathologist',
+                            timestamp: new Date(),
+                            details: { reason: reason.trim(), newResultRevision: result.revisionNumber }
+                        }
+                    }
+                }
+            ).catch(() => {});
+        }
 
         await logResultHistory({
             hospitalId,
@@ -1531,6 +2467,172 @@ router.get('/department-summary', verifyToken, verifyResultAccess, async (req, r
  * Retrieves full result document with synchronized catalog parameters, sample metadata, and audit history.
  * Placed after static GET routes so named endpoints (/dashboard, /verification-queue, /critical-alerts) never collide.
  */
+/**
+ * GET /api/lab/results/:id/pdf
+ * Streams selectable-text A4 Diagnostic Pathology PDF directly from Pathologist dashboard / modal.
+ * - If VERIFIED: streams finalized LabReport PDF (auto-creating LabReport if legacy verified record).
+ * - If DRAFT / SUBMITTED / UNDER_REVIEW: streams clearly watermarked DRAFT preview PDF.
+ */
+router.get('/:id/pdf', verifyToken, verifyResultAccess, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const disposition = req.query.disposition === 'attachment' ? 'attachment' : 'inline';
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid result ID' });
+        }
+        const roleLower = String(req.user?._roleData?.name || req.user?.role || '').toLowerCase();
+        const isCentral = roleLower === 'centraladmin' || roleLower === 'superadmin';
+        const filter = req.hospitalId
+            ? { _id: id, hospitalId: req.hospitalId }
+            : (isCentral ? { _id: id } : { _id: id, hospitalId: req.hospitalId });
+
+        const result = await LabTestResult.findOne(filter);
+        if (!result) {
+            return res.status(404).json({ success: false, message: 'Result record not found' });
+        }
+        if (disposition === 'attachment' && result.resultStatus !== 'VERIFIED') {
+            return res.status(400).json({
+                success: false,
+                message: 'Final PDF download is only available after Pathologist Approval & Verification.'
+            });
+        }
+        const hospitalId = result.hospitalId || req.hospitalId;
+
+        const template = hospitalId ? await LabReportTemplate.findOne({ hospitalId, isDefault: true }).lean() : null;
+        const mergedTemplate = await resolveTenantPdfBranding(hospitalId, template);
+
+        if (result.resultStatus === 'VERIFIED') {
+            let report = result.orderId
+                ? await LabReport.findOne({
+                    hospitalId,
+                    orderId: result.orderId,
+                    reportStatus: { $nin: ['CANCELLED', 'SUPERSEDED'] },
+                    reportNumber: { $exists: true, $nin: [null, ''] }
+                })
+                : null;
+
+            if (!report) {
+                try {
+                    report = await upsertFinalizedLabReportForOrder(result, req.user, hospitalId);
+                } catch (repErr) {
+                    console.warn('[results] pdf report upsert fallback:', repErr.message);
+                }
+            }
+
+            const reportPayload = report
+                ? (report.toObject ? report.toObject() : report)
+                : {
+                    hospitalId,
+                    reportNumber: `REP-${result.orderNumber || 'FINAL'}`,
+                    orderNumber: result.orderNumber || '',
+                    reportStatus: 'RELEASED',
+                    reportType: result.hasCriticalParameters ? 'CRITICAL' : 'ROUTINE',
+                    department: result.department || 'General Pathology',
+                    revisionNumber: result.revisionNumber || 1,
+                    patientSnapshot: result.patientSnapshot || {},
+                    approvedByName: result.verifiedByName || req.user?.name || 'Pathologist',
+                    approvedAt: result.verifiedAt || result.updatedAt || new Date(),
+                    releasedAt: result.verifiedAt || result.updatedAt || new Date(),
+                    tests: [{
+                        testResultId: result._id,
+                        testId: result.testId,
+                        testCode: result.testCode,
+                        testName: result.testName,
+                        department: result.department || 'General Pathology',
+                        barcode: result.barcode || '',
+                        sampleType: result.sampleType || 'Whole Blood',
+                        collectedAt: result.createdAt || null,
+                        receivedAt: result.submittedAt || null,
+                        verifiedAt: result.verifiedAt || new Date(),
+                        verifiedByName: result.verifiedByName || 'Pathologist',
+                        overallRemarks: result.overallRemarks || '',
+                        clinicalNotes: result.clinicalNotes || '',
+                        parameters: result.resultParameters || []
+                    }],
+                    overallInterpretation: result.overallRemarks || '',
+                    clinicalNotes: result.clinicalNotes || '',
+                    generatedAt: new Date()
+                };
+
+            const pdfBuffer = await generateReportPDF(reportPayload, mergedTemplate);
+
+            if (disposition === 'attachment' && report && typeof report.save === 'function') {
+                report.downloadCount = (report.downloadCount || 0) + 1;
+                report.auditHistory.push({
+                    action: 'DOWNLOADED',
+                    performedBy: req.user._id,
+                    performedByName: req.user.name || 'Pathologist',
+                    timestamp: new Date(),
+                    details: { source: 'PATHOLOGIST_WORKSTATION' }
+                });
+                await report.save().catch(() => {});
+            }
+
+            const filename = `${reportPayload.reportNumber || result.orderNumber || 'Diagnostic_Report'}.pdf`;
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+            return res.send(pdfBuffer);
+        }
+
+        // Draft / Under-Review Preview PDF (renders with DRAFT watermark, does not finalize)
+        const [sample, order] = await Promise.all([
+            result.sampleId ? LabSample.findOne({ _id: result.sampleId, hospitalId }).lean() : null,
+            result.orderId ? LabOrder.findOne({ _id: result.orderId, hospitalId }).populate('patient').lean() : null
+        ]);
+
+        const pSnap = order?.patientSnapshot || result.patientSnapshot || {};
+        const ptDoc = order?.patient || {};
+        const draftReportPayload = {
+            hospitalId,
+            reportNumber: `DRAFT-${result.orderNumber || 'PREVIEW'}`,
+            orderNumber: result.orderNumber || '',
+            reportStatus: 'UNDER_REVIEW',
+            reportType: result.hasCriticalParameters ? 'CRITICAL' : 'ROUTINE',
+            department: result.department || 'General Pathology',
+            revisionNumber: result.revisionNumber || 1,
+            patientSnapshot: {
+                name: ptDoc?.name || pSnap?.name || 'Registered Patient',
+                uhid: ptDoc?.uhid || pSnap?.uhid || pSnap?.mrn || '',
+                mrn: ptDoc?.mrn || pSnap?.mrn || pSnap?.uhid || '',
+                gender: ptDoc?.gender || pSnap?.gender || 'Other',
+                age: ptDoc?.age ?? pSnap?.age ?? 0,
+                ageUnit: ptDoc?.ageUnit || pSnap?.ageUnit || 'Years'
+            },
+            referringDoctor: {
+                name: order?.referringDoctorName || 'Self / Direct',
+                specialty: order?.referringDoctorSpecialty || ''
+            },
+            tests: [{
+                testResultId: result._id,
+                testId: result.testId,
+                testCode: result.testCode,
+                testName: result.testName,
+                department: result.department || 'General Pathology',
+                barcode: result.barcode || sample?.barcode || '',
+                sampleType: sample?.specimenType || 'Whole Blood',
+                collectedAt: sample?.collectedAt || sample?.createdAt || null,
+                receivedAt: sample?.receivedAt || sample?.acceptedAt || sample?.updatedAt || null,
+                verifiedAt: null,
+                verifiedByName: '',
+                overallRemarks: result.overallRemarks || '',
+                clinicalNotes: result.clinicalNotes || '',
+                parameters: result.resultParameters || []
+            }],
+            overallInterpretation: result.overallRemarks || '',
+            clinicalNotes: result.clinicalNotes || '',
+            generatedAt: new Date()
+        };
+
+        const pdfBuffer = await generateReportPDF(draftReportPayload, mergedTemplate);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `${disposition}; filename="DRAFT_${result.orderNumber || 'Report'}.pdf"`);
+        return res.send(pdfBuffer);
+    } catch (error) {
+        console.error('[results] pdf stream error:', error);
+        res.status(500).json({ success: false, message: 'Failed to generate report PDF: ' + error.message });
+    }
+});
+
 router.get('/:id', verifyToken, verifyResultAccess, async (req, res) => {
     try {
         const { id } = req.params;
@@ -1561,9 +2663,26 @@ router.get('/:id', verifyToken, verifyResultAccess, async (req, res) => {
             }
         }
 
-        const [history, sample] = await Promise.all([
+        const [history, sample, order, linkedReport] = await Promise.all([
             LabResultHistory.find({ hospitalId, resultId: id }).sort({ timestamp: -1 }).lean(),
-            result.sampleId ? LabSample.findOne({ _id: result.sampleId, hospitalId }).select('specimenType containerType status barcode collectedAt').lean() : null
+            result.sampleId
+                ? LabSample.findOne({ _id: result.sampleId, hospitalId })
+                    .select('specimenType containerType status barcode collectedAt receivedAt acceptedAt createdAt updatedAt')
+                    .lean()
+                : null,
+            result.orderId
+                ? LabOrder.findOne({ _id: result.orderId, hospitalId })
+                    .select('orderNumber referringDoctorName referringDoctorSpecialty createdAt priority status')
+                    .lean()
+                : null,
+            result.orderId
+                ? LabReport.findOne({
+                    hospitalId,
+                    orderId: result.orderId,
+                    reportStatus: { $nin: ['CANCELLED', 'SUPERSEDED'] },
+                    reportNumber: { $exists: true, $nin: [null, ''] }
+                }).select('_id reportNumber reportStatus revisionNumber releasedAt approvedByName').lean()
+                : null
         ]);
 
         const resultObj = result.toObject ? result.toObject() : result;
@@ -1575,6 +2694,8 @@ router.get('/:id', verifyToken, verifyResultAccess, async (req, res) => {
             success: true,
             result: resultObj,
             sample,
+            order,
+            linkedReport,
             history
         });
     } catch (error) {

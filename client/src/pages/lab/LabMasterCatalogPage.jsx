@@ -10,6 +10,9 @@ import {
 import './LabMasterCatalogPage.css';
 
 const DEPARTMENTS = [
+    'Hematology',
+    'Biochemistry',
+    'Clinical Pathology',
     'General Pathology',
     'Clinical Biochemistry',
     'Hematology & Hemostasis',
@@ -21,6 +24,8 @@ const DEPARTMENTS = [
 ];
 
 const TEST_CATEGORIES = [
+    'Hematology',
+    'Biochemistry',
     'General',
     'Routine',
     'Specialized',
@@ -29,9 +34,238 @@ const TEST_CATEGORIES = [
     'Profile'
 ];
 
+const SPECIMEN_OPTIONS = [
+    'Whole Blood',
+    'Serum',
+    'Plasma',
+    'Urine',
+    'Stool',
+    'CSF',
+    'Sputum',
+    'Swab',
+    'Capillary Blood'
+];
+
+const CONTAINER_OPTIONS = [
+    'EDTA Tube (Purple)',
+    'EDTA Tube',
+    'Plain / Clot Activator (Red)',
+    'SST Gel Tube (Yellow/Gold)',
+    'Sodium Citrate Tube (Light Blue)',
+    'Sodium Fluoride Tube (Grey)',
+    'Heparin Tube (Green)',
+    'Sterile Container'
+];
+
+const COMMON_UNITS = [
+    'g/dL',
+    'mg/dL',
+    'µg/dL',
+    'mmol/L',
+    '%',
+    'fL',
+    'pg',
+    '/µL',
+    'mil/µL',
+    '10^3/µL',
+    '10^6/µL',
+    'U/L',
+    'mIU/L',
+    'ng/mL',
+    'pg/mL',
+    'seconds',
+    'mm/hr'
+];
+
+const RESULT_TYPE_OPTIONS = [
+    { value: 'NUMERIC', label: 'NUMERIC (Numeric range check)', dataType: 'Numeric' },
+    { value: 'TEXT', label: 'TEXT (Free-text result)', dataType: 'Text' },
+    { value: 'QUALITATIVE', label: 'QUALITATIVE (Positive / Negative / Reactive / Non-reactive)', dataType: 'Choice' },
+    { value: 'DROPDOWN', label: 'DROPDOWN (Predefined result choices)', dataType: 'Choice' },
+    { value: 'BOOLEAN', label: 'BOOLEAN (Yes / No)', dataType: 'Choice' }
+];
+
+const ANALYTE_PRESETS = [
+    {
+        code: 'HGB',
+        name: 'Hemoglobin',
+        unit: 'g/dL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 1,
+        ranges: [
+            { gender: 'Male', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult Male', normalMin: 13.0, normalMax: 17.0, criticalLow: 7.0, criticalHigh: 20.0 },
+            { gender: 'Female', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult Female', normalMin: 12.0, normalMax: 15.5, criticalLow: 7.0, criticalHigh: 20.0 },
+            { gender: 'Both', minAge: 1, maxAge: 18, ageUnit: 'Years', ageBracketLabel: 'Child / Adolescent', normalMin: 11.0, normalMax: 15.0, criticalLow: 7.0, criticalHigh: 20.0 },
+            { gender: 'Both', minAge: 0, maxAge: 28, ageUnit: 'Days', ageBracketLabel: 'Newborn', normalMin: 14.5, normalMax: 22.5, criticalLow: 10.0, criticalHigh: 25.0 }
+        ]
+    },
+    {
+        code: 'RBC',
+        name: 'Red Blood Cells (RBC Count)',
+        unit: 'mil/µL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 2,
+        ranges: [
+            { gender: 'Male', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult Male', normalMin: 4.5, normalMax: 5.5, criticalLow: 2.5, criticalHigh: 7.0 },
+            { gender: 'Female', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult Female', normalMin: 3.8, normalMax: 4.8, criticalLow: 2.5, criticalHigh: 7.0 },
+            { gender: 'Both', minAge: 1, maxAge: 18, ageUnit: 'Years', ageBracketLabel: 'Child', normalMin: 4.0, normalMax: 5.2, criticalLow: 2.5, criticalHigh: 7.0 }
+        ]
+    },
+    {
+        code: 'GLU',
+        name: 'Blood Glucose (Fasting)',
+        unit: 'mg/dL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 0,
+        ranges: [
+            { gender: 'Both', minAge: 0, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'All Ages', normalMin: 70, normalMax: 100, criticalLow: 50, criticalHigh: 400 }
+        ]
+    },
+    {
+        code: 'WBC',
+        name: 'Total Leucocyte Count (WBC)',
+        unit: '/µL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 0,
+        ranges: [
+            { gender: 'Both', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult', normalMin: 4000, normalMax: 11000, criticalLow: 2000, criticalHigh: 30000 },
+            { gender: 'Both', minAge: 1, maxAge: 18, ageUnit: 'Years', ageBracketLabel: 'Child', normalMin: 5000, normalMax: 14500, criticalLow: 2000, criticalHigh: 35000 }
+        ]
+    },
+    {
+        code: 'PLT',
+        name: 'Platelet Count',
+        unit: '/µL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 0,
+        ranges: [
+            { gender: 'Both', minAge: 0, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'All Ages', normalMin: 150000, normalMax: 410000, criticalLow: 50000, criticalHigh: 1000000 }
+        ]
+    },
+    {
+        code: 'HCT',
+        name: 'Hematocrit (PCV)',
+        unit: '%',
+        resultType: 'NUMERIC',
+        decimalPlaces: 1,
+        ranges: [
+            { gender: 'Male', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult Male', normalMin: 40, normalMax: 50, criticalLow: 20, criticalHigh: 60 },
+            { gender: 'Female', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult Female', normalMin: 36, normalMax: 46, criticalLow: 20, criticalHigh: 60 }
+        ]
+    },
+    {
+        code: 'MCV',
+        name: 'Mean Corpuscular Volume (MCV)',
+        unit: 'fL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 1,
+        ranges: [
+            { gender: 'Both', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult', normalMin: 83, normalMax: 101, criticalLow: null, criticalHigh: null }
+        ]
+    },
+    {
+        code: 'MCH',
+        name: 'Mean Corpuscular Hemoglobin (MCH)',
+        unit: 'pg',
+        resultType: 'NUMERIC',
+        decimalPlaces: 1,
+        ranges: [
+            { gender: 'Both', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult', normalMin: 27, normalMax: 32, criticalLow: null, criticalHigh: null }
+        ]
+    },
+    {
+        code: 'MCHC',
+        name: 'MCHC',
+        unit: 'g/dL',
+        resultType: 'NUMERIC',
+        decimalPlaces: 1,
+        ranges: [
+            { gender: 'Both', minAge: 18, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'Adult', normalMin: 31.5, normalMax: 34.5, criticalLow: null, criticalHigh: null }
+        ]
+    },
+    {
+        code: 'NEUT',
+        name: 'Neutrophils',
+        unit: '%',
+        resultType: 'NUMERIC',
+        decimalPlaces: 0,
+        ranges: [
+            { gender: 'Both', minAge: 0, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'All Ages', normalMin: 40, normalMax: 80, criticalLow: null, criticalHigh: null }
+        ]
+    },
+    {
+        code: 'LYMPH',
+        name: 'Lymphocytes',
+        unit: '%',
+        resultType: 'NUMERIC',
+        decimalPlaces: 0,
+        ranges: [
+            { gender: 'Both', minAge: 0, maxAge: 120, ageUnit: 'Years', ageBracketLabel: 'All Ages', normalMin: 20, normalMax: 40, criticalLow: null, criticalHigh: null }
+        ]
+    }
+];
+
+const AGE_BRACKET_PRESETS = [
+    { id: 'ALL', label: 'All Ages (0–120 Years)', minAge: 0, maxAge: 120, ageUnit: 'Years' },
+    { id: 'NEWBORN', label: 'Newborn (0–28 Days)', minAge: 0, maxAge: 28, ageUnit: 'Days' },
+    { id: 'INFANT', label: 'Infant (1–12 Months)', minAge: 1, maxAge: 12, ageUnit: 'Months' },
+    { id: 'CHILD', label: 'Child (1–12 Years)', minAge: 1, maxAge: 12, ageUnit: 'Years' },
+    { id: 'ADOLESCENT', label: 'Adolescent (12–18 Years)', minAge: 12, maxAge: 18, ageUnit: 'Years' },
+    { id: 'ADULT', label: 'Adult (18–60 Years)', minAge: 18, maxAge: 60, ageUnit: 'Years' },
+    { id: 'ADULT_ALL', label: 'Adult & Senior (18–120 Years)', minAge: 18, maxAge: 120, ageUnit: 'Years' },
+    { id: 'SENIOR', label: 'Senior (60–120 Years)', minAge: 60, maxAge: 120, ageUnit: 'Years' }
+];
+
+const AGE_MIN_OPTIONS = [
+    { value: 0, label: '0 (Birth / Newborn)' },
+    { value: 1, label: '1' },
+    { value: 5, label: '5' },
+    { value: 12, label: '12 (Adolescent)' },
+    { value: 18, label: '18 (Adult)' },
+    { value: 45, label: '45' },
+    { value: 60, label: '60 (Senior)' }
+];
+
+const AGE_MAX_OPTIONS = [
+    { value: 1, label: '1' },
+    { value: 12, label: '12 (Child Max)' },
+    { value: 18, label: '18 (Adolescent Max)' },
+    { value: 28, label: '28 (Newborn Days)' },
+    { value: 60, label: '60 (Adult Max)' },
+    { value: 120, label: '120 (Lifespan / All Ages)' }
+];
+
 const AGE_UNITS = ['Years', 'Months', 'Days'];
-const GENDERS = ['Any', 'Male', 'Female', 'Other'];
+const GENDERS = ['Both', 'Male', 'Female'];
 const DATA_TYPES = ['Numeric', 'Text', 'Choice'];
+
+const normalizeResultType = (param = {}) => {
+    const rt = String(param.resultType || '').toUpperCase();
+    if (['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'].includes(rt)) return rt;
+    const dt = String(param.dataType || '').toLowerCase();
+    if (dt === 'text') return 'TEXT';
+    if (dt === 'choice') return 'DROPDOWN';
+    return 'NUMERIC';
+};
+
+const normalizeGenderVal = (g) => {
+    const s = String(g || '').trim().toUpperCase();
+    if (s === 'MALE' || s === 'M') return 'Male';
+    if (s === 'FEMALE' || s === 'F') return 'Female';
+    return 'Both';
+};
+
+const formatIntervalSummary = (range = {}) => {
+    const g = normalizeGenderVal(range.gender);
+    const gLabel = g === 'Both' ? 'All Genders' : g;
+    const unit = range.ageUnit || 'Years';
+    const min = range.minAge ?? 0;
+    const max = range.maxAge ?? 120;
+    if (unit === 'Years' && Number(min) === 0 && Number(max) >= 120) {
+        return `${gLabel} • 0 to 120+ (All Ages)`;
+    }
+    return `${gLabel} • ${min} to ${max} ${unit}${range.ageBracketLabel ? ` (${range.ageBracketLabel})` : ''}`;
+};
 
 const TUBE_COLOR_MAP = {
     lavender: '#8b5cf6',
@@ -114,15 +348,16 @@ const LabMasterCatalogPage = () => {
             testName: '',
             testCode: '',
             shortName: '',
-            department: 'General Pathology',
-            category: 'General',
+            department: 'Hematology',
+            category: 'Hematology',
             specimenType: 'Whole Blood',
-            containerType: 'EDTA Tube',
+            containerType: 'EDTA Tube (Purple)',
             requiredVolume: '2-3 ml',
+            referenceSummary: '',
             fastingRequired: false,
             fastingInstructions: '',
             turnaroundTime: 24,
-            standardPrice: 0,
+            standardPrice: '',
             parameters: []
         };
     }
@@ -188,20 +423,36 @@ const LabMasterCatalogPage = () => {
 
     const handleOpenEditTest = (t) => {
         setEditingTest(t);
+        const clonedParams = Array.isArray(t.parameters)
+            ? JSON.parse(JSON.stringify(t.parameters)).map((p, idx) => ({
+                ...p,
+                resultType: normalizeResultType(p),
+                dataType: RESULT_TYPE_OPTIONS.find(o => o.value === normalizeResultType(p))?.dataType || p.dataType || 'Numeric',
+                displayOrder: p.displayOrder || (idx + 1),
+                referenceRanges: Array.isArray(p.referenceRanges)
+                    ? p.referenceRanges.map(r => ({
+                        ...r,
+                        gender: normalizeGenderVal(r.gender),
+                        ageUnit: r.ageUnit || 'Years'
+                    }))
+                    : []
+            }))
+            : [];
         setTestForm({
             testName: t.testName || t.name || '',
             testCode: t.testCode || t.code || '',
             shortName: t.shortName || '',
-            department: t.department || 'General Pathology',
-            category: t.category || 'General',
+            department: t.department || 'Hematology',
+            category: t.category || 'Hematology',
             specimenType: t.specimenType || 'Whole Blood',
-            containerType: t.containerType || 'EDTA Tube',
+            containerType: t.containerType || 'EDTA Tube (Purple)',
             requiredVolume: t.requiredVolume || '2-3 ml',
+            referenceSummary: t.referenceSummary || '',
             fastingRequired: Boolean(t.fastingRequired),
             fastingInstructions: t.fastingInstructions || '',
             turnaroundTime: t.turnaroundTime || 24,
             standardPrice: t.standardPrice ?? t.price ?? 0,
-            parameters: Array.isArray(t.parameters) ? JSON.parse(JSON.stringify(t.parameters)) : []
+            parameters: clonedParams
         });
         setTestModalOpen(true);
     };
@@ -252,18 +503,21 @@ const LabMasterCatalogPage = () => {
                 ...prev.parameters,
                 {
                     parameterName: '',
-                    parameterCode: `P_${prev.parameters.length + 1}`,
+                    parameterCode: '',
                     unit: '',
+                    resultType: 'NUMERIC',
                     dataType: 'Numeric',
-                    decimalPlaces: 0,
+                    decimalPlaces: 1,
                     displayOrder: prev.parameters.length + 1,
                     isRequired: true,
+                    choices: [],
                     referenceRanges: [
                         {
                             minAge: 0,
                             maxAge: 120,
                             ageUnit: 'Years',
-                            gender: 'Any',
+                            ageBracketLabel: 'All Ages',
+                            gender: 'Both',
                             normalMin: null,
                             normalMax: null,
                             criticalLow: null,
@@ -275,6 +529,104 @@ const LabMasterCatalogPage = () => {
                 }
             ]
         }));
+    };
+
+    const applyPresetToParameter = (pIdx, presetCode) => {
+        const preset = ANALYTE_PRESETS.find(pr => pr.code === presetCode);
+        if (!preset) return;
+        setTestForm(prev => {
+            const copy = [...prev.parameters];
+            copy[pIdx] = {
+                ...copy[pIdx],
+                parameterCode: preset.code,
+                parameterName: preset.name,
+                unit: preset.unit,
+                resultType: preset.resultType || 'NUMERIC',
+                dataType: 'Numeric',
+                decimalPlaces: preset.decimalPlaces ?? 1,
+                referenceRanges: (preset.ranges || []).map(r => ({
+                    ...r,
+                    unit: preset.unit,
+                    interpretationNotes: ''
+                }))
+            };
+            return { ...prev, parameters: copy };
+        });
+    };
+
+    const updateParameterResultType = (pIdx, resultTypeVal) => {
+        const meta = RESULT_TYPE_OPTIONS.find(o => o.value === resultTypeVal) || RESULT_TYPE_OPTIONS[0];
+        setTestForm(prev => {
+            const copy = [...prev.parameters];
+            const cur = copy[pIdx];
+            let nextChoices = Array.isArray(cur.choices) ? cur.choices : [];
+            if (resultTypeVal === 'QUALITATIVE' && nextChoices.length === 0) {
+                nextChoices = ['Negative', 'Positive', 'Non-Reactive', 'Reactive'];
+            } else if (resultTypeVal === 'BOOLEAN') {
+                nextChoices = ['No', 'Yes'];
+            }
+            copy[pIdx] = {
+                ...cur,
+                resultType: resultTypeVal,
+                dataType: meta.dataType,
+                choices: nextChoices
+            };
+            return { ...prev, parameters: copy };
+        });
+    };
+
+    const applyAgeBracketPreset = (pIdx, rIdx, bracketId) => {
+        const b = AGE_BRACKET_PRESETS.find(x => x.id === bracketId);
+        if (!b) return;
+        setTestForm(prev => {
+            const copy = [...prev.parameters];
+            const rRanges = [...(copy[pIdx].referenceRanges || [])];
+            rRanges[rIdx] = {
+                ...rRanges[rIdx],
+                minAge: b.minAge,
+                maxAge: b.maxAge,
+                ageUnit: b.ageUnit,
+                ageBracketLabel: b.label.split('(')[0].trim()
+            };
+            copy[pIdx].referenceRanges = rRanges;
+            return { ...prev, parameters: copy };
+        });
+    };
+
+    const applyCbcPanelTemplate = () => {
+        const cbcCodes = ['HGB', 'RBC', 'WBC', 'PLT', 'HCT', 'MCV', 'MCH', 'MCHC', 'NEUT', 'LYMPH'];
+        const builtParams = cbcCodes.map((code, idx) => {
+            const pr = ANALYTE_PRESETS.find(x => x.code === code);
+            return {
+                parameterCode: pr.code,
+                parameterName: pr.name,
+                unit: pr.unit,
+                resultType: 'NUMERIC',
+                dataType: 'Numeric',
+                decimalPlaces: pr.decimalPlaces ?? 1,
+                displayOrder: idx + 1,
+                isRequired: true,
+                choices: [],
+                referenceRanges: (pr.ranges || []).map(r => ({
+                    ...r,
+                    unit: pr.unit,
+                    interpretationNotes: ''
+                }))
+            };
+        });
+        setTestForm(prev => ({
+            ...prev,
+            testCode: prev.testCode || 'CBC',
+            testName: prev.testName || 'Complete Blood Count (CBC)',
+            shortName: prev.shortName || 'CBC',
+            department: 'Hematology',
+            category: 'Hematology',
+            specimenType: 'Whole Blood',
+            containerType: 'EDTA Tube (Purple)',
+            referenceSummary: prev.referenceSummary || 'Age & gender stratified hematology physiological intervals',
+            parameters: builtParams
+        }));
+        toast.success('Loaded 10-analyte CBC panel template (editable before saving)');
     };
 
     const removeParameter = (idx) => {
@@ -302,7 +654,8 @@ const LabMasterCatalogPage = () => {
                     minAge: 0,
                     maxAge: 120,
                     ageUnit: 'Years',
-                    gender: 'Any',
+                    gender: 'Both',
+                    ageBracketLabel: 'All Ages',
                     normalMin: null,
                     normalMax: null,
                     criticalLow: null,
@@ -766,7 +1119,7 @@ const LabMasterCatalogPage = () => {
                                     <FiUpload /> Import CSV
                                 </button>
                                 <button type="button" className="lmd-btn-primary" onClick={handleOpenCreateTest}>
-                                    <FiPlus /> Add New Test
+                                    <FiPlus /> Add Test Panel
                                 </button>
                             </div>
                         </div>
@@ -1321,21 +1674,13 @@ const LabMasterCatalogPage = () => {
             </div>
 
             {/* =====================================================================
-                MODAL 1: CREATE / EDIT DIAGNOSTIC TEST (Section 1)
+                MODAL 1: ADD / EDIT DIAGNOSTIC TEST PANEL TO CATALOGUE (Reference Spec)
                ===================================================================== */}
             {testModalOpen && (
                 <div className="lmd-modal-overlay" onClick={() => setTestModalOpen(false)}>
-                    <div className="lmd-modal-card wide" onClick={(e) => e.stopPropagation()}>
-                        <div className="lmd-modal-hdr">
-                            <div className="lmd-modal-title-wrap">
-                                <span className="lmd-modal-hdr-icon">
-                                    <FiLayers />
-                                </span>
-                                <div>
-                                    <h3>{editingTest ? 'Edit Diagnostic Test' : 'Create New Diagnostic Test'}</h3>
-                                    <p className="lmd-modal-hdr-sub">Configure test details, clinical parameters, and age/gender biological reference ranges</p>
-                                </div>
-                            </div>
+                    <div className="lmd-ref-modal-card" onClick={(e) => e.stopPropagation()}>
+                        <div className="lmd-ref-modal-hdr">
+                            <h3>{editingTest ? 'Edit Diagnostic Test Panel in Catalogue' : 'Add Diagnostic Test Panel to Catalogue'}</h3>
                             <button type="button" className="lmd-close-btn" onClick={() => setTestModalOpen(false)} aria-label="Close modal">
                                 <FiX size={18} />
                             </button>
@@ -1343,221 +1688,310 @@ const LabMasterCatalogPage = () => {
 
                         <form onSubmit={handleSaveTest} className="lmd-modal-form-shell">
                             <div className="lmd-modal-body">
-                                {/* B. Test Information Form */}
-                                <div className="lmd-form-section-box">
-                                    <p className="lmd-form-section-label">Test Information &amp; Specimen Requirements</p>
-
-                                    <div className="lmd-form-grid-3">
-                                        <div className="lmd-form-group">
-                                            <label>Test Name <span className="lmd-req">*</span></label>
-                                            <input
-                                                type="text"
-                                                required
-                                                placeholder="e.g. Complete Blood Count (CBC)"
-                                                value={testForm.testName}
-                                                onChange={(e) => setTestForm({ ...testForm, testName: e.target.value })}
-                                            />
-                                        </div>
-                                        <div className="lmd-form-group">
+                                {/* 1. Main Test Panel Fields (3x3 Reference Grid) */}
+                                <div className="lmd-ref-panel-grid">
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
                                             <label>Test Code <span className="lmd-req">*</span></label>
-                                            <input
-                                                type="text"
-                                                required
-                                                placeholder="e.g. CBC-001"
-                                                value={testForm.testCode}
-                                                onChange={(e) => setTestForm({ ...testForm, testCode: e.target.value.toUpperCase() })}
-                                            />
                                         </div>
-                                        <div className="lmd-form-group">
-                                            <label>Short Name</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. CBC"
-                                                value={testForm.shortName}
-                                                onChange={(e) => setTestForm({ ...testForm, shortName: e.target.value })}
-                                            />
-                                        </div>
-
-                                        <div className="lmd-form-group">
-                                            <label>Department <span className="lmd-req">*</span></label>
-                                            <select
-                                                value={testForm.department}
-                                                onChange={(e) => setTestForm({ ...testForm, department: e.target.value })}
-                                            >
-                                                {DEPARTMENTS.map(d => <option key={d} value={d}>{d}</option>)}
-                                            </select>
-                                        </div>
-                                        <div className="lmd-form-group">
-                                            <label>Category</label>
-                                            <select
-                                                value={testForm.category || 'General'}
-                                                onChange={(e) => setTestForm({ ...testForm, category: e.target.value })}
-                                            >
-                                                {TEST_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
-                                            </select>
-                                        </div>
-                                        <div className="lmd-form-group">
-                                            <label>Specimen Type</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. Whole Blood, Serum"
-                                                value={testForm.specimenType}
-                                                onChange={(e) => setTestForm({ ...testForm, specimenType: e.target.value })}
-                                            />
-                                        </div>
-
-                                        <div className="lmd-form-group">
-                                            <label>Container</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. EDTA Tube, Plain Tube"
-                                                value={testForm.containerType}
-                                                onChange={(e) => setTestForm({ ...testForm, containerType: e.target.value })}
-                                            />
-                                        </div>
-                                        <div className="lmd-form-group">
-                                            <label>Sample Volume</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. 2-3 ml"
-                                                value={testForm.requiredVolume}
-                                                onChange={(e) => setTestForm({ ...testForm, requiredVolume: e.target.value })}
-                                            />
-                                        </div>
-                                        <div className="lmd-form-group">
-                                            <label>Turnaround Time (Hours)</label>
-                                            <input
-                                                type="number"
-                                                min="1"
-                                                value={testForm.turnaroundTime}
-                                                onChange={(e) => setTestForm({ ...testForm, turnaroundTime: Number(e.target.value) })}
-                                            />
-                                        </div>
-
-                                        <div className="lmd-form-group">
-                                            <label>Standard Price (₹) <span className="lmd-req">*</span></label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                required
-                                                placeholder="e.g. 350"
-                                                value={testForm.standardPrice}
-                                                onChange={(e) => setTestForm({ ...testForm, standardPrice: Number(e.target.value) })}
-                                            />
-                                        </div>
+                                        <input
+                                            type="text"
+                                            required
+                                            placeholder="e.g. CBC, LIPID, GLU"
+                                            value={testForm.testCode}
+                                            onChange={(e) => setTestForm({ ...testForm, testCode: e.target.value.toUpperCase() })}
+                                        />
                                     </div>
 
-                                    <div className="lmd-fasting-box">
-                                        <label className="lmd-chk-label">
-                                            <input
-                                                type="checkbox"
-                                                checked={testForm.fastingRequired}
-                                                onChange={(e) => setTestForm({ ...testForm, fastingRequired: e.target.checked })}
-                                            />
-                                            <span>Fasting Required for this diagnostic test</span>
-                                        </label>
-                                        {testForm.fastingRequired && (
-                                            <div className="lmd-form-group">
-                                                <label>Fasting Instructions</label>
-                                                <input
-                                                    type="text"
-                                                    placeholder="e.g. 10–12 hours overnight water-only fasting required"
-                                                    value={testForm.fastingInstructions}
-                                                    onChange={(e) => setTestForm({ ...testForm, fastingInstructions: e.target.value })}
-                                                />
-                                            </div>
-                                        )}
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Panel Name <span className="lmd-req">*</span></label>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            required
+                                            placeholder="e.g. Complete Blood Count"
+                                            value={testForm.testName}
+                                            onChange={(e) => setTestForm({ ...testForm, testName: e.target.value })}
+                                        />
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Department <span className="lmd-req">*</span></label>
+                                        </div>
+                                        <select
+                                            value={testForm.department}
+                                            onChange={(e) => {
+                                                const nextDept = e.target.value;
+                                                setTestForm(prev => ({
+                                                    ...prev,
+                                                    department: nextDept,
+                                                    category: TEST_CATEGORIES.includes(nextDept) ? nextDept : prev.category
+                                                }));
+                                            }}
+                                        >
+                                            {Array.from(new Set([testForm.department, ...DEPARTMENTS].filter(Boolean))).map(d => (
+                                                <option key={d} value={d}>{d}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Category <span className="lmd-req">*</span></label>
+                                            <span className="lmd-field-hint">{TEST_CATEGORIES.length} available</span>
+                                        </div>
+                                        <select
+                                            value={testForm.category || 'General'}
+                                            onChange={(e) => setTestForm({ ...testForm, category: e.target.value })}
+                                        >
+                                            {Array.from(new Set([testForm.category, ...TEST_CATEGORIES].filter(Boolean))).map(c => (
+                                                <option key={c} value={c}>{c}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Specimen Type</label>
+                                        </div>
+                                        <select
+                                            value={testForm.specimenType || 'Whole Blood'}
+                                            onChange={(e) => setTestForm({ ...testForm, specimenType: e.target.value })}
+                                        >
+                                            {Array.from(new Set([
+                                                testForm.specimenType,
+                                                ...SPECIMEN_OPTIONS,
+                                                ...specimens.map(s => s.specimenName).filter(Boolean)
+                                            ].filter(Boolean))).map(sp => (
+                                                <option key={sp} value={sp}>{sp}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Container / Tube</label>
+                                        </div>
+                                        <select
+                                            value={testForm.containerType || 'EDTA Tube (Purple)'}
+                                            onChange={(e) => setTestForm({ ...testForm, containerType: e.target.value })}
+                                        >
+                                            {Array.from(new Set([
+                                                testForm.containerType,
+                                                ...CONTAINER_OPTIONS,
+                                                ...containers.map(c => c.containerName).filter(Boolean)
+                                            ].filter(Boolean))).map(ct => (
+                                                <option key={ct} value={ct}>{ct}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Standard Price (₹) <span className="lmd-req">*</span></label>
+                                        </div>
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            step="0.01"
+                                            required
+                                            placeholder="45.00"
+                                            value={testForm.standardPrice}
+                                            onChange={(e) => setTestForm({ ...testForm, standardPrice: e.target.value === '' ? '' : Number(e.target.value) })}
+                                        />
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Turnaround Hours (TAT)</label>
+                                        </div>
+                                        <input
+                                            type="number"
+                                            min="1"
+                                            placeholder="24"
+                                            value={testForm.turnaroundTime}
+                                            onChange={(e) => setTestForm({ ...testForm, turnaroundTime: Number(e.target.value) })}
+                                        />
+                                    </div>
+
+                                    <div className="lmd-form-group">
+                                        <div className="lmd-field-top-row">
+                                            <label>Reference Summary</label>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            placeholder="e.g. Normal adult physiological limits"
+                                            value={testForm.referenceSummary || ''}
+                                            onChange={(e) => setTestForm({ ...testForm, referenceSummary: e.target.value })}
+                                        />
                                     </div>
                                 </div>
 
-                                {/* C & D. Test Parameters & Biological Reference Ranges */}
-                                <div className="lmd-sub-section">
-                                    <div className="lmd-sub-section-hdr">
-                                        <div>
-                                            <h4>Test Parameters &amp; Biological Reference Ranges ({testForm.parameters.length})</h4>
-                                            <p className="subtext">Define analyte parameters, measurement units, precision, and age/gender reference intervals.</p>
+                                {/* Optional Fasting Toggle */}
+                                <div className="lmd-fasting-box" style={{ marginTop: '14px' }}>
+                                    <label className="lmd-chk-label">
+                                        <input
+                                            type="checkbox"
+                                            checked={testForm.fastingRequired}
+                                            onChange={(e) => setTestForm({ ...testForm, fastingRequired: e.target.checked })}
+                                        />
+                                        <span>Fasting Required for this diagnostic panel</span>
+                                    </label>
+                                    {testForm.fastingRequired && (
+                                        <div className="lmd-form-group" style={{ marginTop: '8px' }}>
+                                            <input
+                                                type="text"
+                                                placeholder="e.g. 10–12 hours overnight water-only fasting required"
+                                                value={testForm.fastingInstructions}
+                                                onChange={(e) => setTestForm({ ...testForm, fastingInstructions: e.target.value })}
+                                            />
                                         </div>
-                                        <button type="button" className="lmd-btn-secondary-blue" onClick={addParameter}>
-                                            <FiPlus size={14} /> Add Parameter
-                                        </button>
+                                    )}
+                                </div>
+
+                                {/* 2. Structured Analytes & Parameters */}
+                                <div>
+                                    <div className="lmd-analyte-hdr">
+                                        <div>
+                                            <h4>Structured Analytes &amp; Parameters</h4>
+                                            <p>Define individual measured parameters, numeric limits, and age/gender biological intervals.</p>
+                                        </div>
+                                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                            <button
+                                                type="button"
+                                                className="lmd-btn-cbc-preset"
+                                                onClick={applyCbcPanelTemplate}
+                                                title="Populate 10 standard editable CBC analytes (Hemoglobin, RBC, WBC, Platelets, PCV, MCV, MCH, MCHC, Neutrophils, Lymphocytes)"
+                                            >
+                                                <FiLayers size={13} /> Load CBC 10-Parameter Preset
+                                            </button>
+                                            <button type="button" className="lmd-btn-add-outline" onClick={addParameter}>
+                                                <FiPlus size={14} /> Add Parameter
+                                            </button>
+                                        </div>
                                     </div>
 
                                     {testForm.parameters.length === 0 ? (
                                         <div className="lmd-param-empty">
-                                            No parameters defined yet. Click <strong>&ldquo;Add Parameter&rdquo;</strong> to configure clinical analytes (e.g., Hemoglobin, Total WBC Count, Platelet Count).
+                                            No sub-parameters added. This test will be recorded as a single flat result. Click <strong>&ldquo;Add Parameter&rdquo;</strong> to configure multi-analyte profiles (e.g. CBC, Metabolic Panel).
                                         </div>
                                     ) : (
                                         <div className="lmd-param-list">
-                                            {testForm.parameters.map((param, pIdx) => (
-                                                <div key={param._id || pIdx} className="lmd-param-card">
-                                                    {/* Parameter Card Header */}
-                                                    <div className="lmd-param-card-topbar">
-                                                        <div className="lmd-param-badge-group">
-                                                            <span className="lmd-param-num">Parameter #{pIdx + 1}</span>
-                                                            {param.parameterCode && (
-                                                                <span className="lmd-param-code-lbl">{param.parameterCode}</span>
-                                                            )}
-                                                        </div>
-                                                        <button
-                                                            type="button"
-                                                            className="lmd-btn-danger-ghost"
-                                                            onClick={() => removeParameter(pIdx)}
-                                                            title="Delete Parameter"
-                                                        >
-                                                            <FiTrash2 size={13} /> Delete Parameter
-                                                        </button>
-                                                    </div>
+                                            {testForm.parameters.map((param, pIdx) => {
+                                                const activeResultType = normalizeResultType(param);
+                                                const isNumericParam = activeResultType === 'NUMERIC';
+                                                const needsChoicesInput = activeResultType === 'DROPDOWN' || activeResultType === 'QUALITATIVE';
 
-                                                    <div className="lmd-param-body">
-                                                        {/* Parameter Fields Grid */}
-                                                        <div className="lmd-param-fields-grid">
+                                                return (
+                                                    <div key={param._id || pIdx} className="lmd-analyte-card">
+                                                        {/* Parameter Header */}
+                                                        <div className="lmd-analyte-card-top">
+                                                            <span className="lmd-param-pill-blue">Parameter #{pIdx + 1}</span>
+                                                            <button
+                                                                type="button"
+                                                                className="lmd-btn-danger-ghost"
+                                                                onClick={() => removeParameter(pIdx)}
+                                                            >
+                                                                <FiTrash2 size={13} /> Remove Parameter
+                                                            </button>
+                                                        </div>
+
+                                                        {/* Row 1: Parameter Code + Presets Dropdown | Analyte Name */}
+                                                        <div className="lmd-analyte-grid-2">
                                                             <div className="lmd-form-group">
-                                                                <label>Parameter Name <span className="lmd-req">*</span></label>
+                                                                <div className="lmd-field-top-row">
+                                                                    <label>Parameter Code <span className="lmd-req">*</span></label>
+                                                                    <span className="lmd-field-hint">Type custom or select preset</span>
+                                                                </div>
+                                                                <div className="lmd-inline-split">
+                                                                    <input
+                                                                        type="text"
+                                                                        required
+                                                                        placeholder="E.G. HGB, RBC, GLU OR CUSTOM"
+                                                                        value={param.parameterCode || ''}
+                                                                        onChange={(e) => updateParameterField(pIdx, 'parameterCode', e.target.value.toUpperCase())}
+                                                                    />
+                                                                    <select
+                                                                        value=""
+                                                                        onChange={(e) => {
+                                                                            if (e.target.value) applyPresetToParameter(pIdx, e.target.value);
+                                                                        }}
+                                                                    >
+                                                                        <option value="">Presets ({ANALYTE_PRESETS.length})</option>
+                                                                        {ANALYTE_PRESETS.map(pr => (
+                                                                            <option key={pr.code} value={pr.code}>
+                                                                                {pr.code} ({pr.name})
+                                                                            </option>
+                                                                        ))}
+                                                                    </select>
+                                                                </div>
+                                                            </div>
+
+                                                            <div className="lmd-form-group">
+                                                                <div className="lmd-field-top-row">
+                                                                    <label>Analyte Name <span className="lmd-req">*</span></label>
+                                                                </div>
                                                                 <input
                                                                     type="text"
                                                                     required
-                                                                    placeholder="e.g. Hemoglobin"
-                                                                    value={param.parameterName}
+                                                                    placeholder="e.g. Hemoglobin, Fasting Blood Glucose"
+                                                                    value={param.parameterName || ''}
                                                                     onChange={(e) => updateParameterField(pIdx, 'parameterName', e.target.value)}
-                                                                />
-                                                            </div>
-                                                            <div className="lmd-form-group">
-                                                                <label>Unit</label>
-                                                                <input
-                                                                    type="text"
-                                                                    placeholder="e.g. g/dL"
-                                                                    value={param.unit}
-                                                                    onChange={(e) => updateParameterField(pIdx, 'unit', e.target.value)}
-                                                                />
-                                                            </div>
-                                                            <div className="lmd-form-group">
-                                                                <label>Parameter Type</label>
-                                                                <select
-                                                                    value={param.dataType}
-                                                                    onChange={(e) => updateParameterField(pIdx, 'dataType', e.target.value)}
-                                                                >
-                                                                    {DATA_TYPES.map(d => <option key={d} value={d}>{d}</option>)}
-                                                                </select>
-                                                            </div>
-                                                            <div className="lmd-form-group">
-                                                                <label>Decimal Precision</label>
-                                                                <input
-                                                                    type="number"
-                                                                    min="0"
-                                                                    max="4"
-                                                                    disabled={param.dataType !== 'Numeric'}
-                                                                    value={param.decimalPlaces ?? 0}
-                                                                    onChange={(e) => updateParameterField(pIdx, 'decimalPlaces', Number(e.target.value))}
                                                                 />
                                                             </div>
                                                         </div>
 
-                                                        {param.dataType === 'Choice' && (
+                                                        {/* Row 2: Unit of Measure (Custom + Dropdown) | Result Type */}
+                                                        <div className="lmd-analyte-grid-2">
                                                             <div className="lmd-form-group">
-                                                                <label>Allowed Choices (comma-separated)</label>
+                                                                <div className="lmd-field-top-row">
+                                                                    <label>Unit of Measure</label>
+                                                                    <span className="lmd-field-hint">Type custom or select</span>
+                                                                </div>
+                                                                <div className="lmd-inline-split">
+                                                                    <input
+                                                                        type="text"
+                                                                        placeholder="e.g. g/dL, mg/dL, %"
+                                                                        value={param.unit || ''}
+                                                                        onChange={(e) => updateParameterField(pIdx, 'unit', e.target.value)}
+                                                                    />
+                                                                    <select
+                                                                        value={COMMON_UNITS.includes(param.unit) ? param.unit : ''}
+                                                                        onChange={(e) => {
+                                                                            if (e.target.value) updateParameterField(pIdx, 'unit', e.target.value);
+                                                                        }}
+                                                                    >
+                                                                        <option value="">-- Select Unit...</option>
+                                                                        {COMMON_UNITS.map(u => (
+                                                                            <option key={u} value={u}>{u}</option>
+                                                                        ))}
+                                                                    </select>
+                                                                </div>
+                                                            </div>
+
+                                                            <div className="lmd-form-group">
+                                                                <div className="lmd-field-top-row">
+                                                                    <label>Result Type</label>
+                                                                </div>
+                                                                <select
+                                                                    value={activeResultType}
+                                                                    onChange={(e) => updateParameterResultType(pIdx, e.target.value)}
+                                                                >
+                                                                    {RESULT_TYPE_OPTIONS.map(opt => (
+                                                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                                                    ))}
+                                                                </select>
+                                                            </div>
+                                                        </div>
+
+                                                        {needsChoicesInput && (
+                                                            <div className="lmd-form-group" style={{ marginBottom: '14px' }}>
+                                                                <label>Predefined Result Choices (comma-separated)</label>
                                                                 <input
                                                                     type="text"
-                                                                    placeholder="e.g. Negative, Positive, Reactive, Non-Reactive"
+                                                                    placeholder="e.g. Negative, Positive, Non-Reactive, Reactive"
                                                                     value={Array.isArray(param.choices) ? param.choices.join(', ') : ''}
                                                                     onChange={(e) => updateParameterField(
                                                                         pIdx,
@@ -1568,137 +2002,231 @@ const LabMasterCatalogPage = () => {
                                                             </div>
                                                         )}
 
-                                                        {/* D. Biological Reference Ranges */}
-                                                        <div className="lmd-ranges-block">
-                                                            <div className="lmd-ranges-hdr">
-                                                                <div className="lmd-ranges-title-wrap">
-                                                                    <span className="lmd-ranges-title">Biological Reference Ranges</span>
-                                                                    <span className="lmd-ranges-count">
-                                                                        {(param.referenceRanges || []).length} interval{(param.referenceRanges || []).length === 1 ? '' : 's'}
-                                                                    </span>
-                                                                </div>
-                                                                <button
-                                                                    type="button"
-                                                                    className="lmd-btn-add-interval"
-                                                                    onClick={() => addReferenceRange(pIdx)}
-                                                                >
-                                                                    <FiPlus size={13} /> Add Range Interval
-                                                                </button>
-                                                            </div>
-
-                                                            {(param.referenceRanges || []).length === 0 ? (
-                                                                <div className="subtext" style={{ padding: '4px 2px' }}>
-                                                                    No reference intervals added for this parameter. Click &ldquo;Add Range Interval&rdquo; above to add one.
-                                                                </div>
-                                                            ) : (
-                                                                <div className="lmd-intervals-stack">
-                                                                    {(param.referenceRanges || []).map((range, rIdx) => (
-                                                                        <div key={range._id || rIdx} className="lmd-interval-card">
-                                                                            <div className="lmd-interval-topbar">
-                                                                                <span className="lmd-interval-tag">Range Interval #{rIdx + 1}</span>
-                                                                                <button
-                                                                                    type="button"
-                                                                                    className="lmd-btn-danger-ghost"
-                                                                                    onClick={() => removeReferenceRange(pIdx, rIdx)}
-                                                                                    title="Remove Range Interval"
-                                                                                >
-                                                                                    <FiTrash2 size={12} /> Remove Range
-                                                                                </button>
-                                                                            </div>
-
-                                                                            <div className="lmd-range-grid">
-                                                                                <div className="lmd-range-cell">
-                                                                                    <label>Minimum Age</label>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        min="0"
-                                                                                        value={range.minAge ?? 0}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'minAge', e.target.value)}
-                                                                                    />
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell">
-                                                                                    <label>Maximum Age</label>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        min="0"
-                                                                                        value={range.maxAge ?? 120}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'maxAge', e.target.value)}
-                                                                                    />
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell">
-                                                                                    <label>Age Unit</label>
-                                                                                    <select
-                                                                                        value={range.ageUnit || 'Years'}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'ageUnit', e.target.value)}
-                                                                                    >
-                                                                                        {AGE_UNITS.map(u => <option key={u} value={u}>{u}</option>)}
-                                                                                    </select>
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell">
-                                                                                    <label>Biological Gender</label>
-                                                                                    <select
-                                                                                        value={range.gender || 'Any'}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'gender', e.target.value)}
-                                                                                    >
-                                                                                        {GENDERS.map(g => <option key={g} value={g}>{g}</option>)}
-                                                                                    </select>
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell">
-                                                                                    <label>Normal Minimum</label>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        step="any"
-                                                                                        placeholder="Min value"
-                                                                                        value={range.normalMin ?? ''}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'normalMin', e.target.value)}
-                                                                                    />
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell">
-                                                                                    <label>Normal Maximum</label>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        step="any"
-                                                                                        placeholder="Max value"
-                                                                                        value={range.normalMax ?? ''}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'normalMax', e.target.value)}
-                                                                                    />
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell critical">
-                                                                                    <label>Critical Low</label>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        step="any"
-                                                                                        placeholder="Panic low"
-                                                                                        value={range.criticalLow ?? ''}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'criticalLow', e.target.value)}
-                                                                                    />
-                                                                                </div>
-
-                                                                                <div className="lmd-range-cell critical">
-                                                                                    <label>Critical High</label>
-                                                                                    <input
-                                                                                        type="number"
-                                                                                        step="any"
-                                                                                        placeholder="Panic high"
-                                                                                        value={range.criticalHigh ?? ''}
-                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'criticalHigh', e.target.value)}
-                                                                                    />
-                                                                                </div>
-                                                                            </div>
+                                                        {/* 3. Reference Intervals & Clinical Limits */}
+                                                        {isNumericParam && (
+                                                            <div className="lmd-ranges-block" style={{ marginTop: '6px' }}>
+                                                                <div className="lmd-ranges-hdr" style={{ marginBottom: '10px' }}>
+                                                                    <div>
+                                                                        <div style={{ display: 'flex', alignItems: 'center' }}>
+                                                                            <span style={{ fontSize: '13.5px', fontWeight: 800, color: '#0f172a' }}>
+                                                                                Reference Intervals ({(param.referenceRanges || []).length})
+                                                                            </span>
+                                                                            <span className="lmd-clsi-badge">CLSI / ISO Compliant</span>
                                                                         </div>
-                                                                    ))}
+                                                                        <p style={{ margin: '2px 0 0', fontSize: '12px', color: '#64748b' }}>
+                                                                            Configure normal physiological intervals and critical alert thresholds by gender and age bracket.
+                                                                        </p>
+                                                                    </div>
+                                                                    <button
+                                                                        type="button"
+                                                                        className="lmd-btn-interval-blue"
+                                                                        onClick={() => addReferenceRange(pIdx)}
+                                                                    >
+                                                                        <FiPlus size={13} /> Add Interval
+                                                                    </button>
                                                                 </div>
-                                                            )}
-                                                        </div>
+
+                                                                {(param.referenceRanges || []).length === 0 ? (
+                                                                    <div className="subtext" style={{ padding: '6px 2px' }}>
+                                                                        No reference intervals added. Click &ldquo;+ Add Interval&rdquo; to configure age/gender intervals.
+                                                                    </div>
+                                                                ) : (
+                                                                    <div className="lmd-intervals-stack">
+                                                                        {(param.referenceRanges || []).map((range, rIdx) => {
+                                                                            const activeUnit = range.ageUnit || 'Years';
+                                                                            const minVal = range.minAge ?? 0;
+                                                                            const maxVal = range.maxAge ?? 120;
+
+                                                                            return (
+                                                                                <div key={range._id || rIdx} className="lmd-interval-box-v2">
+                                                                                    <div className="lmd-interval-v2-top">
+                                                                                        <div>
+                                                                                            <span className="lmd-param-pill-blue">Interval #{rIdx + 1}</span>
+                                                                                            <span className="lmd-interval-summary-txt">
+                                                                                                {formatIntervalSummary(range)}
+                                                                                            </span>
+                                                                                        </div>
+                                                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                                                            <select
+                                                                                                value=""
+                                                                                                onChange={(e) => {
+                                                                                                    if (e.target.value) applyAgeBracketPreset(pIdx, rIdx, e.target.value);
+                                                                                                }}
+                                                                                                style={{ height: '30px', padding: '0 8px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11.5px', fontWeight: 600, color: '#334155', background: '#fff' }}
+                                                                                            >
+                                                                                                <option value="">Age Bracket Preset...</option>
+                                                                                                {AGE_BRACKET_PRESETS.map(bp => (
+                                                                                                    <option key={bp.id} value={bp.id}>{bp.label}</option>
+                                                                                                ))}
+                                                                                            </select>
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                className="lmd-btn-danger-ghost"
+                                                                                                onClick={() => removeReferenceRange(pIdx, rIdx)}
+                                                                                            >
+                                                                                                <FiTrash2 size={12} /> Remove
+                                                                                            </button>
+                                                                                        </div>
+                                                                                    </div>
+
+                                                                                    <div className="lmd-step-subhead">
+                                                                                        <span>1. PATIENT DEMOGRAPHICS &amp; AGE RANGE</span>
+                                                                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                                                                            <span style={{ fontSize: '11px', color: '#64748b', textTransform: 'none' }}>Unit:</span>
+                                                                                            <select
+                                                                                                value={activeUnit}
+                                                                                                onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'ageUnit', e.target.value)}
+                                                                                                style={{ height: '26px', padding: '0 6px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '11.5px', fontWeight: 700, background: '#fff' }}
+                                                                                            >
+                                                                                                {AGE_UNITS.map(u => <option key={u} value={u}>{u}</option>)}
+                                                                                            </select>
+                                                                                        </div>
+                                                                                    </div>
+
+                                                                                    <div className="lmd-demo-grid-3">
+                                                                                        <div className="lmd-form-group">
+                                                                                            <label>Gender <span className="lmd-req">*</span></label>
+                                                                                            <select
+                                                                                                value={normalizeGenderVal(range.gender)}
+                                                                                                onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'gender', e.target.value)}
+                                                                                            >
+                                                                                                <option value="Both">BOTH (Male &amp; Female)</option>
+                                                                                                <option value="Male">MALE (Male Only)</option>
+                                                                                                <option value="Female">FEMALE (Female Only)</option>
+                                                                                            </select>
+                                                                                        </div>
+
+                                                                                        <div className="lmd-form-group">
+                                                                                            <label>Age Min ({activeUnit}) <span className="lmd-req">*</span></label>
+                                                                                            <div className="lmd-inline-split">
+                                                                                                <select
+                                                                                                    value={AGE_MIN_OPTIONS.some(o => o.value === Number(minVal)) ? Number(minVal) : 'CUSTOM'}
+                                                                                                    onChange={(e) => {
+                                                                                                        if (e.target.value !== 'CUSTOM') {
+                                                                                                            updateReferenceRangeField(pIdx, rIdx, 'minAge', Number(e.target.value));
+                                                                                                        }
+                                                                                                    }}
+                                                                                                >
+                                                                                                    {AGE_MIN_OPTIONS.map(o => (
+                                                                                                        <option key={o.value} value={o.value}>
+                                                                                                            {o.value} {activeUnit} {o.value === 0 ? '(Birth / Newborn)' : ''}
+                                                                                                        </option>
+                                                                                                    ))}
+                                                                                                    <option value="CUSTOM">Custom ({minVal})</option>
+                                                                                                </select>
+                                                                                                <input
+                                                                                                    type="number"
+                                                                                                    min="0"
+                                                                                                    value={minVal}
+                                                                                                    onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'minAge', e.target.value)}
+                                                                                                    title="Exact minimum age"
+                                                                                                />
+                                                                                            </div>
+                                                                                        </div>
+
+                                                                                        <div className="lmd-form-group">
+                                                                                            <label>Age Max ({activeUnit}) <span className="lmd-req">*</span></label>
+                                                                                            <div className="lmd-inline-split">
+                                                                                                <select
+                                                                                                    value={AGE_MAX_OPTIONS.some(o => o.value === Number(maxVal)) ? Number(maxVal) : 'CUSTOM'}
+                                                                                                    onChange={(e) => {
+                                                                                                        if (e.target.value !== 'CUSTOM') {
+                                                                                                            updateReferenceRangeField(pIdx, rIdx, 'maxAge', Number(e.target.value));
+                                                                                                        }
+                                                                                                    }}
+                                                                                                >
+                                                                                                    {AGE_MAX_OPTIONS.map(o => (
+                                                                                                        <option key={o.value} value={o.value}>
+                                                                                                            {o.value} {activeUnit} {o.value === 120 ? '(Lifespan / All Ages)' : ''}
+                                                                                                        </option>
+                                                                                                    ))}
+                                                                                                    <option value="CUSTOM">Custom ({maxVal})</option>
+                                                                                                </select>
+                                                                                                <input
+                                                                                                    type="number"
+                                                                                                    min="0"
+                                                                                                    value={maxVal}
+                                                                                                    onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'maxAge', e.target.value)}
+                                                                                                    title="Exact maximum age"
+                                                                                                />
+                                                                                            </div>
+                                                                                        </div>
+                                                                                    </div>
+
+                                                                                    {/* Green Normal Reference Interval + Red Critical / Panic Limits */}
+                                                                                    <div className="lmd-limits-dual-grid">
+                                                                                        <div className="lmd-limit-card-normal">
+                                                                                            <div className="lmd-limit-card-title">
+                                                                                                <span>●</span> Normal Reference Interval
+                                                                                            </div>
+                                                                                            <div className="lmd-limit-inputs-2">
+                                                                                                <div>
+                                                                                                    <label>Low Normal</label>
+                                                                                                    <input
+                                                                                                        type="number"
+                                                                                                        step="any"
+                                                                                                        placeholder="e.g. 12.0"
+                                                                                                        value={range.normalMin ?? ''}
+                                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'normalMin', e.target.value)}
+                                                                                                    />
+                                                                                                </div>
+                                                                                                <div>
+                                                                                                    <label>High Normal</label>
+                                                                                                    <input
+                                                                                                        type="number"
+                                                                                                        step="any"
+                                                                                                        placeholder="e.g. 16.0"
+                                                                                                        value={range.normalMax ?? ''}
+                                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'normalMax', e.target.value)}
+                                                                                                    />
+                                                                                                </div>
+                                                                                            </div>
+                                                                                            <p className="lmd-limit-caption">
+                                                                                                Values between Low &amp; High are marked Normal.
+                                                                                            </p>
+                                                                                        </div>
+
+                                                                                        <div className="lmd-limit-card-panic">
+                                                                                            <div className="lmd-limit-card-title">
+                                                                                                <span>●</span> Critical / Panic Limits (Alerts)
+                                                                                            </div>
+                                                                                            <div className="lmd-limit-inputs-2">
+                                                                                                <div>
+                                                                                                    <label>Panic Low</label>
+                                                                                                    <input
+                                                                                                        type="number"
+                                                                                                        step="any"
+                                                                                                        placeholder="e.g. 7.0"
+                                                                                                        value={range.criticalLow ?? ''}
+                                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'criticalLow', e.target.value)}
+                                                                                                    />
+                                                                                                </div>
+                                                                                                <div>
+                                                                                                    <label>Panic High</label>
+                                                                                                    <input
+                                                                                                        type="number"
+                                                                                                        step="any"
+                                                                                                        placeholder="e.g. 20.0"
+                                                                                                        value={range.criticalHigh ?? ''}
+                                                                                                        onChange={(e) => updateReferenceRangeField(pIdx, rIdx, 'criticalHigh', e.target.value)}
+                                                                                                    />
+                                                                                                </div>
+                                                                                            </div>
+                                                                                            <p className="lmd-limit-caption">
+                                                                                                Triggers immediate clinical alert if violated.
+                                                                                            </p>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                </div>
+                                                                            );
+                                                                        })}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        )}
                                                     </div>
-                                                </div>
-                                            ))}
+                                                );
+                                            })}
                                         </div>
                                     )}
                                 </div>
@@ -1709,7 +2237,7 @@ const LabMasterCatalogPage = () => {
                                     Cancel
                                 </button>
                                 <button type="submit" className="lmd-btn-primary" disabled={savingTest}>
-                                    {savingTest ? 'Saving…' : editingTest ? 'Update Test' : 'Create Test'}
+                                    {savingTest ? 'Saving…' : editingTest ? 'Update Catalogue Panel' : 'Save to Catalogue'}
                                 </button>
                             </div>
                         </form>

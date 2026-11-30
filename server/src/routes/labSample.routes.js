@@ -913,6 +913,12 @@ router.post(['/samples/:id/receive', '/:id/receive'], verifyToken, verifySampleA
 
         const prevStatus = sample.status;
         sample.status = 'RECEIVED_AT_PROCESSING_LAB';
+        sample.receivedBy = req.user._id;
+        sample.receivedByName = req.user.name || 'Lab Staff';
+        sample.receivedAt = new Date();
+        if (notes && !sample.accessionNotes) {
+            sample.accessionNotes = String(notes).trim();
+        }
         if (locationId) {
             sample.currentLocationId = locationId;
         } else if (sample.processingLocationId) {
@@ -993,6 +999,11 @@ router.post(['/samples/:id/accept', '/:id/accept'], verifyToken, verifySampleAcc
         sample.status = 'ACCEPTED';
         sample.sampleCondition = sampleCondition;
         sample.accessionNotes = accessionNotes;
+        if (!sample.receivedAt) {
+            sample.receivedBy = req.user._id;
+            sample.receivedByName = req.user.name || 'Lab Technician';
+            sample.receivedAt = new Date();
+        }
         sample.accessionedBy = req.user._id;
         sample.accessionedByName = req.user.name || 'Lab Technician';
         sample.accessionedAt = new Date();
@@ -1290,7 +1301,7 @@ router.get('/processing-queue', verifyToken, verifySampleAccess, async (req, res
 
         const benchQuery = {
             hospitalId,
-            status: status ? status : { $in: ['ACCEPTED', 'PROCESSING_PENDING', 'PROCESSING', 'ON_HOLD'] },
+            status: status ? status : { $in: ['ACCEPTED', 'PROCESSING_PENDING', 'PROCESSING', 'ON_HOLD', 'PROCESSING_COMPLETED'] },
             ...searchClause
         };
         if (priority) benchQuery.priority = priority;
@@ -1398,12 +1409,78 @@ router.get('/processing-queue', verifyToken, verifySampleAccess, async (req, res
             (i) => (i.operationalStatus === 'OPERATIONAL' || i.operationalStatus === 'READY') && i.availability !== 'UNAVAILABLE'
         ).length;
 
-        const allTubes = [...allPhysicalSamples, ...pendingOrderTubes];
+        // Correlate LabTestResult states so completed analyzer runs remain actionable until pushed to Pathologist
+        const physicalIds = Array.from(new Set([...samples, ...inboundSamples, ...allPhysicalSamples].map(s => s._id).filter(Boolean)));
+        const physicalOrderIds = Array.from(new Set([...samples, ...inboundSamples, ...allPhysicalSamples].map(s => s.orderId).filter(Boolean)));
+        const linkedResults = (physicalIds.length > 0 || physicalOrderIds.length > 0)
+            ? await LabTestResult.find({
+                hospitalId,
+                $or: [
+                    ...(physicalIds.length > 0 ? [{ sampleId: { $in: physicalIds } }] : []),
+                    ...(physicalOrderIds.length > 0 ? [{ orderId: { $in: physicalOrderIds } }] : [])
+                ]
+            }).select('_id sampleId orderId testId testCode testName resultStatus analyzerName reagentLotNumber benchNotes submittedAt verifiedAt rejectionReason correctionReason').lean()
+            : [];
+
+        const resBySampleTest = new Map();
+        const resByOrderTest = new Map();
+        linkedResults.forEach((r) => {
+            if (r.sampleId && r.testId) resBySampleTest.set(`${String(r.sampleId)}_${String(r.testId)}`, r);
+            if (r.orderId && r.testId) resByOrderTest.set(`${String(r.orderId)}_${String(r.testId)}`, r);
+        });
+
+        const enrichWithResultSummary = (sampleDoc) => {
+            const sampleTests = Array.isArray(sampleDoc.tests) ? sampleDoc.tests : [];
+            const testStates = sampleTests.map((t) => {
+                const tr = resBySampleTest.get(`${String(sampleDoc._id)}_${String(t.testId)}`)
+                    || resByOrderTest.get(`${String(sampleDoc.orderId)}_${String(t.testId)}`)
+                    || null;
+                return {
+                    testId: t.testId,
+                    testCode: tr?.testCode || t.testCode || '',
+                    testName: tr?.testName || t.testName || '',
+                    resultId: tr?._id || null,
+                    resultStatus: tr?.resultStatus || 'PENDING',
+                    analyzerName: tr?.analyzerName || sampleDoc?.processing?.analyzerReference || '',
+                    rejectionReason: tr?.rejectionReason || '',
+                    correctionReason: tr?.correctionReason || ''
+                };
+            });
+            const totalTests = testStates.length;
+            const pushedCount = testStates.filter((t) => ['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED'].includes(t.resultStatus)).length;
+            const rejectedCount = testStates.filter((t) => ['REJECTED', 'CORRECTION_REQUESTED'].includes(t.resultStatus)).length;
+            const draftCount = testStates.filter((t) => t.resultStatus === 'DRAFT').length;
+            const nextActionable = testStates.find((t) => !['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED'].includes(t.resultStatus)) || testStates[0] || null;
+            const allPushed = totalTests > 0 && pushedCount >= totalTests && rejectedCount === 0;
+            return {
+                ...sampleDoc,
+                resultSummary: {
+                    totalTests,
+                    pushedCount,
+                    rejectedCount,
+                    draftCount,
+                    allPushed,
+                    primaryTestId: nextActionable?.testId || null,
+                    primaryTestName: nextActionable?.testName || '',
+                    primaryResultId: nextActionable?.resultId || null,
+                    primaryResultStatus: nextActionable?.resultStatus || 'PENDING',
+                    tests: testStates
+                }
+            };
+        };
+
+        const enrichedBenchRaw = samples.map(enrichWithResultSummary);
+        const activeBenchSamples = status
+            ? enrichedBenchRaw
+            : enrichedBenchRaw.filter((s) => s.status !== 'PROCESSING_COMPLETED' || !s.resultSummary.allPushed);
+        const enrichedInbound = inboundSamples.map(enrichWithResultSummary);
+        const enrichedPhysicalAll = allPhysicalSamples.map(enrichWithResultSummary);
+        const allTubes = [...enrichedPhysicalAll, ...pendingOrderTubes];
 
         res.json({
             success: true,
-            samples,
-            inboundSamples,
+            samples: activeBenchSamples,
+            inboundSamples: enrichedInbound,
             allTubes,
             instruments,
             benchMetrics: {
@@ -1411,10 +1488,10 @@ router.get('/processing-queue', verifyToken, verifySampleAccess, async (req, res
                 awaitingIntake: awaitingIntakeCount,
                 instrumentsConfigured: instruments.length,
                 instrumentsReady: instrumentsReadyCount,
-                activeQueueCount: inboundSamples.length + samples.length,
+                activeQueueCount: enrichedInbound.length + activeBenchSamples.length,
                 allTubesCount: allTubes.length
             },
-            total: samples.length
+            total: activeBenchSamples.length
         });
     } catch (error) {
         console.error('[lab sample] processing queue error:', error);
@@ -1476,6 +1553,11 @@ router.post(['/samples/:id/bench-stage', '/:id/bench-stage'], verifyToken, verif
         sample.status = targetStage;
 
         if (targetStage === 'RECEIVED_AT_PROCESSING_LAB') {
+            if (!sample.receivedAt) {
+                sample.receivedBy = req.user._id;
+                sample.receivedByName = req.user.name || 'Lab Staff';
+                sample.receivedAt = new Date();
+            }
             if (sample.processingLocationId) sample.currentLocationId = sample.processingLocationId;
             await LabSampleTransfer.updateMany(
                 { hospitalId, status: 'DISPATCHED', 'samples.sampleId': sample._id, 'samples.1': { $exists: false } },
@@ -1491,6 +1573,11 @@ router.post(['/samples/:id/bench-stage', '/:id/bench-stage'], verifyToken, verif
         } else if (targetStage === 'ACCEPTED') {
             sample.sampleCondition = sampleCondition || 'Normal';
             sample.accessionNotes = notes || sample.accessionNotes || 'Verified & accepted at Technical Bench';
+            if (!sample.receivedAt) {
+                sample.receivedBy = req.user._id;
+                sample.receivedByName = req.user.name || 'Lab Technician';
+                sample.receivedAt = new Date();
+            }
             sample.accessionedBy = req.user._id;
             sample.accessionedByName = req.user.name || 'Lab Technician';
             sample.accessionedAt = new Date();
@@ -1860,6 +1947,9 @@ router.post(['/transfers/:id/receive', '/:id/receive'], verifyToken, verifySampl
         for (const s of samples) {
             const prev = s.status;
             s.status = 'RECEIVED_AT_PROCESSING_LAB';
+            s.receivedBy = req.user._id;
+            s.receivedByName = req.user.name || 'Lab Receiving Officer';
+            s.receivedAt = new Date();
             s.currentLocationId = transfer.destinationLocationId;
             await s.save();
 

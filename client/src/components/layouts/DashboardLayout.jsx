@@ -449,6 +449,13 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
         if (pathname.includes('/patient/')) return 'Patient Profile';
         if (pathname === '/reception/dashboard') return 'Reception Dashboard';
         if (pathname === '/reception/patients') return 'Patient Search';
+        if (pathname === '/assistant/dashboard') return 'Doctor Assistant Dashboard';
+        if (pathname === '/assistant/queue') return 'Patient Preparation Queue';
+        if (pathname.startsWith('/assistant/preparation/')) return 'Patient Preparation';
+        if (pathname === '/ot/dashboard' || pathname === '/ot-dashboard') return 'OT Command Center';
+        if (pathname === '/ot/planned') return 'Planned Surgeries';
+        if (pathname === '/ot/schedule') return 'OT Surgery Schedule';
+        if (pathname === '/ot/rooms') return 'OT Rooms Live Suite Board';
         if (pathname === '/hospitaladmin') return 'Hospital Overview';
         if (pathname === '/supremeadmin') return 'System Overview';
         const lastPart = pathname.split('/').filter(Boolean).pop();
@@ -470,7 +477,23 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
                         <span className="ca-bc-tag">{getCentralAdminTag()}</span>
                     </div>
                 ) : (
-                    <div className="breadcrumb-wrap flex flex-nowrap whitespace-nowrap overflow-x-auto overflow-y-hidden items-center">
+                    <div className="breadcrumb-wrap flex flex-nowrap whitespace-nowrap overflow-x-auto overflow-y-hidden items-center" style={{ gap: '6px' }}>
+                        {(branding?.logoUrl || branding?.logo) && (
+                            <img
+                                src={branding.logoUrl || branding.logo}
+                                alt={hospitalName || 'Hospital'}
+                                onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                style={{ height: '26px', width: 'auto', maxWidth: '88px', objectFit: 'contain', borderRadius: '4px', flexShrink: 0 }}
+                            />
+                        )}
+                        {hospitalName && (
+                            <>
+                                <span style={{ fontWeight: 800, color: '#0f172a', fontSize: '0.9rem' }}>
+                                    {hospitalName}
+                                </span>
+                                <span className="path-slash" style={{ opacity: 0.45 }}>|</span>
+                            </>
+                        )}
                         <span className="curr-page-name capitalize">
                             {getPageTitle(location.pathname)}
                         </span>
@@ -629,15 +652,11 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
 const DashboardLayout = ({ children }) => {
     const { user } = useAuth();
     const location = useLocation();
-    const roleRaw = (user?.roleName || user?._roleData?.name || user?.role || '').toLowerCase().trim();
-    const roleClean = roleRaw.replace(/\s+/g, '');
-    const isLabAdminRole = roleClean === 'labadmin' || roleClean === 'lab' || roleRaw === 'laboratory administrator';
-    const isSampleCollectionRole = roleRaw.includes('phlebotomist') || roleRaw.includes('sample collector') || roleRaw === 'sample collection';
-    const isLabTechnicianRole = (roleRaw.includes('lab technician') || roleClean === 'labtechnician' || roleClean === 'technician') && !isLabAdminRole;
-    const isPathologistRole = roleRaw.includes('pathologist') && !isLabAdminRole;
+    // All LMS routes (/lab and /lab/*) use the unified white-label LabAdminShell
+    // Hospital and Clinic dashboards outside /lab remain completely unaffected.
     const useDedicatedLabAdminShell = (
-        ((isLabAdminRole || isSampleCollectionRole || isLabTechnicianRole || isPathologistRole) && location.pathname.startsWith('/lab')) ||
-        location.pathname === '/lab/dashboard'
+        location.pathname === '/lab' ||
+        location.pathname.startsWith('/lab/')
     );
 
     const isFullBleed = location.pathname.includes('/patient') || 

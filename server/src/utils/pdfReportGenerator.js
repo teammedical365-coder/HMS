@@ -1,344 +1,483 @@
 const PDFDocument = require('pdfkit');
-const QRCode = require('qrcode');
+const axios = require('axios');
 
 /**
- * High-fidelity Vector PDF Report Generator for Medical365 LMS Phase 8
- * Generates print-ready A4 diagnostic laboratory reports with:
- * - Hospital header & accreditation branding
- * - Patient demographics and order metadata
- * - Diagnostic test & parameter tables with biological reference ranges
- * - Color-coded abnormal (amber) and critical (red) flags
- * - Watermarking for non-released reports (PRELIMINARY, SUPERSEDED, etc.)
- * - Pathologist verification credentials and signature block
- * - Security verification QR code linking to verified portal check
- * - Multi-page numbering ("Page X of Y")
+ * Professional Diagnostic Pathology PDF Report Generator (A4 Selectable Vector PDF)
+ * Matches Clinical Pathology Reference Layout:
+ * - Dynamic white-label Laboratory Logo & Laboratory Name
+ * - DIAGNOSTIC PATHOLOGY REPORT title + Code-128 vector barcode + unique Ref number
+ * - Two-column Patient & Specimen/Timestamp metadata block
+ * - Department section banner (DEPARTMENT OF ...)
+ * - Multi-page A4 results table with repeated column headers across page breaks:
+ *   | Test / Investigation Name | Result | Unit | Biological Ref. Interval |
+ * - Abnormal (LOW / HIGH) & Panic (CRITICAL LOW / CRITICAL HIGH) visual indicators
+ * - Draft vs Digitally Verified Pathologist signature block & END OF DIAGNOSTIC REPORT footer
  */
 
-/**
- * Format date nicely for report display
- */
-function formatDate(date) {
-  if (!date) return 'N/A';
+// Code-128B pattern table (values 0..106) for sharp native vector barcodes
+const CODE128_PATTERNS = [
+  '11011001100','11001101100','11001100110','10010011000','10010001100','10001001100','10011001000','10011000100',
+  '10001100100','11001001000','11001000100','11000100100','10110011100','10011011100','10011001110','10111001100',
+  '10011101100','10011100110','11001110010','11001011100','11001001110','11011100100','11001110100','11101101110',
+  '11101001100','11100101100','11100100110','11101100100','11100110100','11100110010','11011011000','11011000110',
+  '11000110110','10100011000','10001011000','10001000110','10110001000','10001101000','10001100010','11010001000',
+  '11000101000','11000100010','10110111000','10110001110','10001101110','10111011000','10111000110','10001110110',
+  '11101110110','11010001110','11000101110','11011101000','11011100010','11011101110','11101011000','11101000110',
+  '11100010110','11101101000','11101100010','11100011010','11101111010','11001000010','11110001010','10100110000',
+  '10100001100','10010110000','10010000110','10000101100','10000100110','10110010000','10110000100','10011010000',
+  '10011000010','10000110100','10000110010','11000010010','11001010000','11110111010','11000010100','10001111010',
+  '10100111100','10010111100','10010011110','10111100100','10011110100','10011110010','11110100100','11110010100',
+  '11110010010','11011011110','11011110110','11110110110','10101111000','10100011110','10001011110','10111101000',
+  '10111100010','11110101000','11110100010','10111011110','10111101110','11101011110','11110101110','11010000100',
+  '11010010000','11010011100','1100011101011'
+];
+
+function encodeCode128B(text) {
+  const clean = String(text || 'REP-0001').replace(/[^\x20-\x7E]/g, '').slice(0, 28) || 'REP-0001';
+  const codes = [104]; // Start Code B
+  let checksum = 104;
+  for (let i = 0; i < clean.length; i++) {
+    const val = clean.charCodeAt(i) - 32;
+    codes.push(val);
+    checksum += val * (i + 1);
+  }
+  codes.push(checksum % 103);
+  codes.push(106); // Stop
+  return codes.map((c) => CODE128_PATTERNS[c] || '').join('');
+}
+
+function drawCode128Barcode(doc, text, x, y, width, height) {
+  const bits = encodeCode128B(text);
+  if (!bits) return;
+  const moduleWidth = width / bits.length;
+  doc.save();
+  doc.fillColor('#0f172a');
+  let i = 0;
+  while (i < bits.length) {
+    if (bits[i] === '1') {
+      let run = 1;
+      while (i + run < bits.length && bits[i + run] === '1') run++;
+      doc.rect(x + i * moduleWidth, y, run * moduleWidth, height).fill();
+      i += run;
+    } else {
+      i++;
+    }
+  }
+  doc.restore();
+}
+
+function formatReportDateTime(date) {
+  if (!date) return '—';
   try {
     const d = new Date(date);
-    if (isNaN(d.getTime())) return 'N/A';
-    return d.toLocaleString('en-IN', {
-      year: 'numeric',
-      month: 'short',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true
-    });
-  } catch (err) {
-    return 'N/A';
+    if (isNaN(d.getTime())) return '—';
+    const day = String(d.getDate()).padStart(2, '0');
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const mon = months[d.getMonth()];
+    const yr = d.getFullYear();
+    let hrs = d.getHours();
+    const mins = String(d.getMinutes()).padStart(2, '0');
+    const ampm = hrs >= 12 ? 'pm' : 'am';
+    hrs = hrs % 12 || 12;
+    return `${day} ${mon} ${yr}, ${String(hrs).padStart(2, '0')}:${mins} ${ampm}`;
+  } catch (_) {
+    return '—';
   }
 }
 
-/**
- * Generate a PDF Buffer from lab report data and template
- * @param {Object} report Report document or populated plain object
- * @param {Object} [template] Optional LabReportTemplate object
- * @param {Object} [options] Optional flags (e.g. verificationUrl)
- * @returns {Promise<Buffer>}
- */
+function sanitizePdfUnit(u) {
+  return String(u || '')
+    .replace(/μ/g, '\u00B5') // Greek mu -> Latin-1 micro sign supported by Helvetica
+    .trim();
+}
+
+function formatRefInterval(param) {
+  const snap = param.referenceRangeSnapshot || {};
+  if (snap.normalMin != null && snap.normalMax != null) {
+    return `${snap.normalMin} - ${snap.normalMax}`;
+  }
+  if (param.referenceRangeText && param.referenceRangeText !== 'Not Configured' && param.referenceRangeText !== 'No Matching Interval') {
+    const unitStr = sanitizePdfUnit(param.unit);
+    let txt = sanitizePdfUnit(param.referenceRangeText);
+    if (unitStr && txt.endsWith(` ${unitStr}`)) {
+      txt = txt.slice(0, -unitStr.length).trim();
+    }
+    return txt;
+  }
+  return '—';
+}
+
+async function fetchLogoBufferSafe(logoUrl) {
+  if (!logoUrl || typeof logoUrl !== 'string') return null;
+  const trimmed = logoUrl.trim();
+  const dataUriMatch = trimmed.match(/^data:image\/(png|jpe?g);base64,(.+)$/i);
+  if (dataUriMatch) {
+    try {
+      return Buffer.from(dataUriMatch[2], 'base64');
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const res = await axios.get(trimmed, { responseType: 'arraybuffer', timeout: 3500 });
+    const ct = String(res.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('png') || ct.includes('jpeg') || ct.includes('jpg')) {
+      return Buffer.from(res.data);
+    }
+  } catch (_) {
+    // Non-fatal fallback to text lab name if remote logo cannot be fetched
+  }
+  return null;
+}
+
 async function generateReportPDF(report, template = {}, options = {}) {
-  return new Promise(async (resolve, reject) => {
+  const hospitalHeader = template?.hospitalHeader || {};
+  const logoBuffer = options.logoBuffer || await fetchLogoBufferSafe(hospitalHeader.logoUrl || report.logoUrl);
+
+  return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({
         size: 'A4',
-        margins: { top: 36, bottom: 45, left: 36, right: 36 },
+        margins: { top: 34, bottom: 42, left: 34, right: 34 },
         bufferPages: true,
         info: {
-          Title: `Medical365 Lab Report - ${report.reportNumber || 'DRAFT'}`,
-          Author: 'Medical365 LIS',
+          Title: `Diagnostic Pathology Report - ${report.reportNumber || 'DRAFT'}`,
+          Author: hospitalHeader.name || report.hospitalName || 'Diagnostic Laboratory',
           Subject: `Diagnostic Pathology Report for ${report.patientSnapshot?.name || 'Patient'}`,
-          Keywords: 'Lab Report, Pathology, Diagnostics, Medical365'
+          Keywords: 'Pathology, Diagnostic Report, Laboratory'
         }
       });
 
       const chunks = [];
-      doc.on('data', chunk => chunks.push(chunk));
+      doc.on('data', (chunk) => chunks.push(chunk));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
-      doc.on('error', err => reject(err));
+      doc.on('error', (err) => reject(err));
 
-      const primaryColor = template?.primaryColor || '#0284c7';
-      const accentColor = template?.accentColor || '#0f172a';
-      const hospitalHeader = template?.hospitalHeader || {};
+      const pageLeft = 34;
+      const pageRight = doc.page.width - 34; // 561.28 on A4 (595.28w)
+      const contentWidth = pageRight - pageLeft;
 
-      const hospitalName = hospitalHeader.name || report.hospitalName || 'Medical365 Diagnostic Centre';
-      const hospitalTagline = hospitalHeader.tagline || 'Excellence in Healthcare & Clinical Pathology';
-      const hospitalAddress = hospitalHeader.address || '100 Medical Boulevard, Healthcare City';
-      const hospitalContact = `Phone: ${hospitalHeader.phone || '+91 98765 43210'} | Email: ${hospitalHeader.email || 'lab@medical365.com'}`;
-      const accreditationText = hospitalHeader.accreditationText || 'NABL (ISO 15189:2022) & CAP Certified Reference Laboratory';
-
-      // Verification QR Code Generation
-      const qrContent = options.verificationUrl || `https://medical365.app/verify/report/${report._id || report.reportNumber}`;
-      let qrBuffer = null;
-      try {
-        qrBuffer = await QRCode.toBuffer(qrContent, {
-          width: 80,
-          margin: 1,
-          color: { dark: '#0f172a', light: '#ffffff' }
-        });
-      } catch (e) {
-        qrBuffer = null;
-      }
-
-      // Check report status for watermark
-      const status = report.reportStatus || 'GENERATED';
-      let watermarkText = null;
-      if (status === 'SUPERSEDED') watermarkText = 'SUPERSEDED - AMENDED';
-      else if (status === 'REJECTED') watermarkText = 'REJECTED / VOID';
-      else if (status === 'CANCELLED') watermarkText = 'CANCELLED';
-      else if (status !== 'RELEASED' && status !== 'APPROVED') watermarkText = 'PRELIMINARY REPORT';
-
-      // --- 1. HEADER SECTION ---
-      doc.save();
-      // Top colored banner bar
-      doc.rect(0, 0, doc.page.width, 6).fill(primaryColor);
-
-      // Hospital Header Text
-      doc.fillColor(primaryColor).fontSize(16).font('Helvetica-Bold').text(hospitalName, 36, 18);
-      doc.fillColor('#64748b').fontSize(8).font('Helvetica').text(hospitalTagline, 36, 36);
-      doc.fillColor('#475569').fontSize(7.5).text(hospitalAddress, 36, 47);
-      doc.fillColor('#475569').fontSize(7.5).text(hospitalContact, 36, 57);
-
-      // Accreditation badge on top right
-      doc.rect(370, 16, 189, 46).fillAndStroke('#f8fafc', '#cbd5e1');
-      doc.fillColor('#0369a1').fontSize(7.5).font('Helvetica-Bold').text('ACCREDITATION & QUALITY ASSURANCE', 376, 22);
-      doc.fillColor('#475569').fontSize(7).font('Helvetica').text(accreditationText, 376, 33, { width: 177 });
-
-      // Title Bar
-      doc.rect(36, 70, 523, 20).fill('#f1f5f9');
-      const repTitle = report.supersededBy ? 'AMENDED DIAGNOSTIC REPORT' : 'DIAGNOSTIC PATHOLOGY REPORT';
-      doc.fillColor(accentColor).fontSize(10).font('Helvetica-Bold').text(repTitle, 44, 75);
-
-      const statusBadge = `STATUS: ${status}`;
-      doc.fillColor(status === 'RELEASED' ? '#166534' : '#b45309').fontSize(8).font('Helvetica-Bold')
-        .text(statusBadge, 400, 76, { align: 'right', width: 150 });
-
-      // --- 2. PATIENT & ORDER DEMOGRAPHICS BOX ---
-      const demoY = 96;
-      doc.rect(36, demoY, 523, 62).fillAndStroke('#ffffff', '#e2e8f0');
+      const labName = String(hospitalHeader.name || report.hospitalName || 'Medical365 Laboratory').toUpperCase();
+      const status = String(report.reportStatus || 'GENERATED').toUpperCase();
+      const isFinalized = status === 'APPROVED' || status === 'RELEASED';
 
       const pat = report.patientSnapshot || {};
       const refDoc = report.referringDoctor || {};
+      const firstTest = (Array.isArray(report.tests) && report.tests[0]) || {};
 
-      // Left Column: Patient Details
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('PATIENT NAME', 44, demoY + 6);
-      doc.fillColor('#0f172a').fontSize(9).font('Helvetica-Bold').text((pat.name || 'N/A').toUpperCase(), 44, demoY + 16);
+      const barcodeValue = firstTest.barcode || report.orderNumber || report.reportNumber || 'LAB-REPORT';
+      const reportRef = report.reportNumber || 'DRAFT';
+      const mrnVal = pat.mrn || pat.uhid || report.patientId || 'N/A';
+      const ageUnitShort = String(pat.ageUnit || 'Years').toUpperCase().startsWith('D')
+        ? 'D'
+        : String(pat.ageUnit || 'Years').toUpperCase().startsWith('M')
+          ? 'M'
+          : 'Y';
+      const ageGenderStr = `${pat.age != null ? pat.age : '—'} ${ageUnitShort} / ${String(pat.gender || 'OTHER').toUpperCase()}`;
 
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('AGE / GENDER', 44, demoY + 30);
-      const ageStr = `${pat.age || 0} ${pat.ageUnit || 'Years'} / ${pat.gender || 'Unknown'}`;
-      doc.fillColor('#0f172a').fontSize(8).font('Helvetica').text(ageStr, 44, demoY + 40);
+      const consultDocName = report.consultingDoctorName || refDoc.consultingName || refDoc.name || 'Attending Clinician';
+      const referByDocName = refDoc.name || report.referringDoctorName || 'Self / Direct';
+      const specimenDisplay = firstTest.sampleType || 'Clinical Specimen';
+      const collectedAtStr = formatReportDateTime(firstTest.collectedAt || report.collectedAt);
+      const receivedAtStr = formatReportDateTime(firstTest.receivedAt || firstTest.collectedAt || report.createdAt);
+      const reportedAtStr = isFinalized
+        ? formatReportDateTime(report.releasedAt || report.approvedAt || firstTest.verifiedAt || report.generatedAt)
+        : 'DRAFT (Pending Finalization)';
 
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('PATIENT UHID / MRN', 160, demoY + 6);
-      doc.fillColor('#0f172a').fontSize(8).font('Helvetica').text(pat.uhid || pat.mrn || 'N/A', 160, demoY + 16);
-
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('PHONE NUMBER', 160, demoY + 30);
-      doc.fillColor('#0f172a').fontSize(8).font('Helvetica').text(pat.phone || 'N/A', 160, demoY + 40);
-
-      // Vertical separator
-      doc.strokeColor('#e2e8f0').moveTo(270, demoY + 4).lineTo(270, demoY + 58).stroke();
-
-      // Right Column: Order / Sample / Doctor Details
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('REPORT NUMBER', 280, demoY + 6);
-      doc.fillColor('#0284c7').fontSize(8.5).font('Helvetica-Bold').text(report.reportNumber || 'DRAFT', 280, demoY + 16);
-
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('ORDER NO / TOKEN', 280, demoY + 30);
-      doc.fillColor('#0f172a').fontSize(8).font('Helvetica').text(`${report.orderNumber || 'N/A'} (Token: ${report.tokenNumber || '-'})`, 280, demoY + 40);
-
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('REFERRING DOCTOR', 415, demoY + 6);
-      doc.fillColor('#0f172a').fontSize(8).font('Helvetica').text(refDoc.name || 'Self / Direct', 415, demoY + 16, { width: 135 });
-
-      doc.fillColor('#64748b').fontSize(7).font('Helvetica-Bold').text('REPORTED DATE', 415, demoY + 30);
-      doc.fillColor('#0f172a').fontSize(8).font('Helvetica').text(formatDate(report.releasedAt || report.approvedAt || report.generatedAt), 415, demoY + 40);
-
-      // Amendment notification banner if amended
-      let curY = demoY + 68;
-      if (report.revisionNumber > 1 || report.amendmentReason) {
-        doc.rect(36, curY, 523, 20).fillAndStroke('#fef3c7', '#fde68a');
-        doc.fillColor('#92400e').fontSize(7.5).font('Helvetica-Bold')
-          .text(`REVISION ${report.revisionNumber}: AMENDED REPORT. Reason: ${report.amendmentReason || 'Clinical revision'}. Original Report: ${report.originalReportId || 'Previous'}`, 44, curY + 5, { width: 507 });
-        curY += 25;
-      }
-
-      // --- 3. TEST RESULTS & PARAMETERS ---
-      doc.restore();
-
-      const tests = Array.isArray(report.tests) ? report.tests : [];
-
-      for (const t of tests) {
-        // Check if page overflow
-        if (curY > 670) {
-          doc.addPage();
-          curY = 36;
+      const drawTopReportHeader = () => {
+        let headerY = 30;
+        let nameX = pageLeft;
+        if (logoBuffer) {
+          try {
+            doc.image(logoBuffer, pageLeft, headerY - 4, { fit: [34, 30] });
+            nameX = pageLeft + 40;
+          } catch (_) {
+            nameX = pageLeft;
+          }
         }
 
-        // Test Section Header
-        doc.rect(36, curY, 523, 22).fill('#f8fafc');
-        doc.fillColor(primaryColor).fontSize(9.5).font('Helvetica-Bold').text((t.testName || 'Test').toUpperCase(), 44, curY + 6);
-        
-        let metaRight = [];
-        if (t.barcode) metaRight.push(`Barcode: ${t.barcode}`);
-        if (t.sampleType) metaRight.push(`Sample: ${t.sampleType}`);
-        if (t.methodology) metaRight.push(`Method: ${t.methodology}`);
-        doc.fillColor('#64748b').fontSize(7.5).font('Helvetica').text(metaRight.join(' | '), 300, curY + 7, { align: 'right', width: 250 });
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(14)
+          .text(labName, nameX, headerY + 3, { width: 155, lineBreak: false, ellipsis: true });
 
+        const reportHeading = report.supersededBy ? 'AMENDED PATHOLOGY REPORT' : 'DIAGNOSTIC PATHOLOGY REPORT';
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(11.5)
+          .text(reportHeading, pageLeft + 160, headerY + 5, { width: 225, align: 'center' });
+
+        // Top-right barcode + Ref number
+        const bcWidth = 128;
+        const bcX = pageRight - bcWidth;
+        drawCode128Barcode(doc, barcodeValue, bcX, headerY - 6, bcWidth, 22);
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(6.8)
+          .text(barcodeValue, bcX, headerY + 18, { width: bcWidth, align: 'center' });
+        doc.fillColor('#334155').font('Helvetica').fontSize(7.8)
+          .text(`Ref: ${reportRef}`, bcX - 10, headerY + 28, { width: bcWidth + 10, align: 'right' });
+
+        const ruleY = headerY + 42;
+        doc.lineWidth(0.9).strokeColor('#1e293b').moveTo(pageLeft, ruleY).lineTo(pageRight, ruleY).stroke();
+        return ruleY + 8;
+      };
+
+      const drawPatientMetadataBlock = (startY) => {
+        const leftLabelX = pageLeft + 10;
+        const leftValX = pageLeft + 92;
+        const rightLabelX = pageLeft + 272;
+        const rightValX = pageLeft + 358;
+        const rowH = 13.5;
+
+        const leftRows = [
+          ['Patient Name', pat.name || 'N/A', true],
+          ['Patient MRN', mrnVal, false],
+          ['Age / Gender', ageGenderStr, false],
+          ['Doctor / Consult', consultDocName, false],
+          ['Refer By Doctor', referByDocName, true]
+        ];
+        const rightRows = [
+          ['Order / Lab No', report.orderNumber || 'N/A', false],
+          ['Sample / Specimen', specimenDisplay, false],
+          ['Collected On', collectedAtStr, false],
+          ['Received On', receivedAtStr, false],
+          ['Reported On', reportedAtStr, isFinalized]
+        ];
+
+        for (let i = 0; i < leftRows.length; i++) {
+          const ry = startY + i * rowH;
+          const [lLbl, lVal, lBold] = leftRows[i];
+          const [rLbl, rVal, rBold] = rightRows[i];
+
+          doc.fillColor('#334155').font('Helvetica').fontSize(8.2).text(lLbl, leftLabelX, ry);
+          doc.fillColor('#0f172a').font(lBold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8.3)
+            .text(`: ${lVal}`, leftValX, ry, { width: 172, lineBreak: false, ellipsis: true });
+
+          doc.fillColor('#334155').font('Helvetica').fontSize(8.2).text(rLbl, rightLabelX, ry);
+          doc.fillColor('#0f172a').font(rBold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8.3)
+            .text(`: ${rVal}`, rightValX, ry, { width: 196, lineBreak: false, ellipsis: true });
+        }
+
+        const bottomRuleY = startY + leftRows.length * rowH + 6;
+        doc.lineWidth(0.7).strokeColor('#94a3b8').moveTo(pageLeft, bottomRuleY).lineTo(pageRight, bottomRuleY).stroke();
+        return bottomRuleY + 8;
+      };
+
+      // Column X positions matching Chonexa Lab 4-column table
+      const colTestX = pageLeft + 4;
+      const colTestW = 248;
+      const colResultX = pageLeft + 260;
+      const colResultW = 72;
+      const colUnitX = pageLeft + 340;
+      const colUnitW = 68;
+      const colRefX = pageLeft + 414;
+      const colRefW = contentWidth - 418;
+
+      const drawDepartmentBanner = (y, deptName) => {
+        const cleanDept = String(deptName || report.department || 'CLINICAL PATHOLOGY').toUpperCase();
+        const heading = cleanDept.startsWith('DEPARTMENT OF') ? cleanDept : `DEPARTMENT OF ${cleanDept}`;
+        doc.lineWidth(0.8).strokeColor('#1e293b').moveTo(pageLeft, y).lineTo(pageRight, y).stroke();
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(9.2)
+          .text(heading, pageLeft, y + 5, { width: contentWidth, align: 'center' });
+        doc.lineWidth(0.8).strokeColor('#1e293b').moveTo(pageLeft, y + 19).lineTo(pageRight, y + 19).stroke();
+        return y + 23;
+      };
+
+      const drawTableColumnHeaders = (y) => {
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(8.4);
+        doc.text('Test / Investigation Name', colTestX, y + 3, { width: colTestW });
+        doc.text('Result', colResultX, y + 3, { width: colResultW, align: 'center' });
+        doc.text('Unit', colUnitX, y + 3, { width: colUnitW });
+        doc.text('Biological Ref. Interval', colRefX, y + 3, { width: colRefW });
+        doc.lineWidth(1).strokeColor('#0f172a').moveTo(pageLeft, y + 16).lineTo(pageRight, y + 16).stroke();
+        return y + 22;
+      };
+
+      let curY = drawTopReportHeader();
+      curY = drawPatientMetadataBlock(curY);
+
+      if (report.revisionNumber > 1 || report.amendmentReason) {
+        doc.rect(pageLeft, curY, contentWidth, 18).fillAndStroke('#fef3c7', '#f59e0b');
+        doc.fillColor('#92400e').font('Helvetica-Bold').fontSize(7.6)
+          .text(`AMENDED REPORT (Revision #${report.revisionNumber || 2}): ${report.amendmentReason || 'Audited clinical correction'}`, pageLeft + 8, curY + 5, { width: contentWidth - 16 });
         curY += 24;
+      }
 
-        // Table Column Headers
-        doc.rect(36, curY, 523, 16).fill('#0f172a');
-        doc.fillColor('#ffffff').fontSize(7.5).font('Helvetica-Bold');
-        doc.text('INVESTIGATION / PARAMETER', 44, curY + 4);
-        doc.text('OBSERVED VALUE', 230, curY + 4);
-        doc.text('UNIT', 320, curY + 4);
-        doc.text('REFERENCE INTERVAL', 370, curY + 4);
-        doc.text('STATUS / FLAG', 485, curY + 4);
+      const tests = Array.isArray(report.tests) ? report.tests : [];
+      let activeDept = '';
 
-        curY += 18;
+      const ensureSpace = (neededHeight, repeatTableHeader = false) => {
+        if (curY + neededHeight > doc.page.height - 135) {
+          doc.addPage();
+          curY = drawTopReportHeader();
+          if (repeatTableHeader) {
+            if (activeDept) curY = drawDepartmentBanner(curY, activeDept);
+            curY = drawTableColumnHeaders(curY);
+          }
+        }
+      };
+
+      for (const t of tests) {
+        const dept = String(t.department || report.department || 'Clinical Pathology').trim();
+        ensureSpace(70, false);
+
+        if (dept.toUpperCase() !== activeDept.toUpperCase()) {
+          activeDept = dept;
+          curY = drawDepartmentBanner(curY, activeDept);
+          curY = drawTableColumnHeaders(curY);
+        }
+
+        // Panel section heading (e.g. "CBC (Complete Blood Count)")
+        const panelHeading = t.testCode && !String(t.testName || '').includes(t.testCode)
+          ? `${t.testName} (${t.testCode})`
+          : (t.testName || 'Diagnostic Panel');
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(8.8)
+          .text(panelHeading, colTestX, curY, { underline: true, width: colTestW + 120 });
+        curY += 16;
 
         const params = Array.isArray(t.parameters) ? t.parameters : [];
         if (params.length === 0) {
-          doc.fillColor('#64748b').fontSize(8).font('Helvetica-Oblique').text('No discrete parameters recorded for this test.', 44, curY + 4);
-          curY += 16;
+          ensureSpace(20, true);
+          doc.fillColor('#334155').font('Helvetica').fontSize(8.3)
+            .text(t.overallRemarks || 'See clinical impression below', colTestX + 6, curY, { width: contentWidth - 12 });
+          curY += 18;
+        } else {
+          for (const p of params) {
+            ensureSpace(20, true);
+
+            const flag = String(p.abnormalFlag || 'NORMAL').toUpperCase();
+            const isCrit = Boolean(p.criticalFlag) || flag.includes('CRITICAL');
+            const isLow = flag === 'LOW';
+            const isHigh = flag === 'HIGH';
+            const isAbn = flag === 'ABNORMAL';
+
+            if (isCrit) {
+              doc.save();
+              doc.rect(pageLeft, curY - 2, contentWidth, 16).fill('#fef2f2');
+              doc.restore();
+            }
+
+            // 1. Parameter Name
+            doc.fillColor('#0f172a').font('Helvetica').fontSize(8.4)
+              .text(p.parameterName || 'Parameter', colTestX + 4, curY + 1, { width: colTestW - 6 });
+
+            // 2. Result Value + Flag
+            let valDisplay = p.enteredValue != null && String(p.enteredValue).trim() !== '' ? String(p.enteredValue) : '—';
+            let flagSuffix = '';
+            if (isCrit) flagSuffix = flag.includes('LOW') ? ' [CRIT L]' : flag.includes('HIGH') ? ' [CRIT H]' : ' [CRIT]';
+            else if (isLow) flagSuffix = ' (L)';
+            else if (isHigh) flagSuffix = ' (H)';
+            else if (isAbn) flagSuffix = ' *';
+
+            const resultColor = isCrit ? '#b91c1c' : (isLow || isHigh || isAbn) ? '#92400e' : '#0f172a';
+            doc.fillColor(resultColor).font('Helvetica-Bold').fontSize(8.5)
+              .text(`${valDisplay}${flagSuffix}`, colResultX, curY + 1, { width: colResultW, align: 'center' });
+
+            // 3. Unit
+            doc.fillColor('#334155').font('Helvetica').fontSize(8.2)
+              .text(sanitizePdfUnit(p.unit) || '—', colUnitX, curY + 1, { width: colUnitW });
+
+            // 4. Biological Reference Interval
+            doc.fillColor('#1e293b').font('Helvetica').fontSize(8.2)
+              .text(formatRefInterval(p), colRefX, curY + 1, { width: colRefW });
+
+            const rowLineY = curY + 14;
+            doc.lineWidth(0.35).strokeColor('#e2e8f0').moveTo(pageLeft, rowLineY).lineTo(pageRight, rowLineY).stroke();
+            curY += 17;
+          }
         }
 
-        for (let i = 0; i < params.length; i++) {
-          const p = params[i];
-          if (curY > 700) {
-            doc.addPage();
-            curY = 36;
-          }
-
-          // Alternating row background
-          if (i % 2 === 0) {
-            doc.rect(36, curY - 2, 523, 16).fill('#fbfcfd');
-          }
-
-          const isCritical = p.criticalFlag || p.abnormalFlag === 'CRITICAL_LOW' || p.abnormalFlag === 'CRITICAL_HIGH';
-          const isAbnormal = isCritical || p.abnormalFlag === 'ABNORMAL' || p.abnormalFlag === 'HIGH' || p.abnormalFlag === 'LOW';
-
-          // Parameter Name
-          doc.fillColor(isCritical ? '#991b1b' : '#1e293b').fontSize(8).font(isCritical ? 'Helvetica-Bold' : 'Helvetica')
-            .text(p.parameterName || '-', 44, curY + 2, { width: 180, ellipsis: true });
-
-          // Observed Value
-          const valStr = p.enteredValue || (p.numericValue !== null && p.numericValue !== undefined ? String(p.numericValue) : '-');
-          doc.fillColor(isCritical ? '#b91c1c' : (isAbnormal ? '#b45309' : '#0f172a'))
-            .fontSize(8.5).font(isAbnormal ? 'Helvetica-Bold' : 'Helvetica')
-            .text(valStr, 230, curY + 2, { width: 85 });
-
-          // Unit
-          doc.fillColor('#475569').fontSize(7.5).font('Helvetica').text(p.unit || '-', 320, curY + 2, { width: 45 });
-
-          // Reference Interval
-          doc.fillColor('#475569').fontSize(7.5).font('Helvetica').text(p.referenceRangeText || 'As per age/sex', 370, curY + 2, { width: 110 });
-
-          // Flag / Status
-          if (isCritical) {
-            doc.fillColor('#dc2626').fontSize(7.5).font('Helvetica-Bold').text('* CRITICAL *', 485, curY + 2);
-          } else if (isAbnormal) {
-            doc.fillColor('#d97706').fontSize(7.5).font('Helvetica-Bold').text(p.abnormalFlag || 'ABNORMAL', 485, curY + 2);
-          } else {
-            doc.fillColor('#16a34a').fontSize(7.5).font('Helvetica').text('NORMAL', 485, curY + 2);
-          }
-
-          curY += 16;
+        if (t.clinicalNotes || t.overallRemarks) {
+          ensureSpace(22, false);
+          const noteStr = [t.overallRemarks, t.clinicalNotes].filter(Boolean).join(' | ');
+          doc.fillColor('#475569').font('Helvetica-Oblique').fontSize(7.6)
+            .text(`Note: ${noteStr}`, colTestX + 4, curY + 1, { width: contentWidth - 10 });
+          curY += 15;
         }
 
-        // Test remarks / notes if present
-        if (t.overallRemarks || t.clinicalNotes) {
-          const notes = [t.overallRemarks, t.clinicalNotes].filter(Boolean).join(' | ');
-          doc.fillColor('#64748b').fontSize(7).font('Helvetica-Oblique').text(`Note: ${notes}`, 44, curY + 2, { width: 507 });
-          curY += 14;
-        }
-
-        curY += 8;
+        curY += 4;
       }
 
-      // --- 4. OVERALL INTERPRETATION / CLINICAL NOTES ---
+      // Closing table rule
+      doc.lineWidth(1).strokeColor('#0f172a').moveTo(pageLeft, curY).lineTo(pageRight, curY).stroke();
+      curY += 14;
+
       if (report.overallInterpretation || report.clinicalNotes) {
-        if (curY > 660) {
-          doc.addPage();
-          curY = 36;
-        }
-        doc.rect(36, curY, 523, 30).fillAndStroke('#f8fafc', '#e2e8f0');
-        doc.fillColor('#0369a1').fontSize(8).font('Helvetica-Bold').text('CLINICAL IMPRESSION & INTERPRETATION:', 44, curY + 4);
-        const interpText = [report.overallInterpretation, report.clinicalNotes].filter(Boolean).join('\n');
-        doc.fillColor('#334155').fontSize(7.5).font('Helvetica').text(interpText, 44, curY + 14, { width: 507 });
-        curY += 36;
+        ensureSpace(40, false);
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(8.4).text('Clinical Interpretation / Pathologist Notes:', pageLeft, curY);
+        curY += 12;
+        doc.fillColor('#334155').font('Helvetica').fontSize(8)
+          .text([report.overallInterpretation, report.clinicalNotes].filter(Boolean).join('\n'), pageLeft, curY, { width: contentWidth });
+        curY = doc.y + 12;
       }
 
-      // End of Test Results marker
-      doc.strokeColor('#cbd5e1').moveTo(36, curY + 2).lineTo(559, curY + 2).stroke();
-      doc.fillColor('#94a3b8').fontSize(7).font('Helvetica-Bold').text('*** END OF REPORT ***', 36, curY + 6, { align: 'center', width: 523 });
-      curY += 18;
-
-      // Ensure space for Sign-off block
-      if (curY > 680) {
+      // --- FOOTER & DIGITAL VERIFICATION BLOCK ---
+      if (curY > doc.page.height - 125) {
         doc.addPage();
-        curY = 36;
+        curY = drawTopReportHeader() + 12;
       }
 
-      // --- 5. SIGN-OFF, QR CODE & DISCLAIMER SECTION ---
-      const sigY = Math.max(curY + 10, doc.page.height - 130);
-      const sigConfig = template?.signatureConfig || {};
+      const sigBlockY = Math.max(curY + 20, doc.page.height - 135);
 
-      // QR Code on bottom left
-      if (qrBuffer) {
-        doc.image(qrBuffer, 44, sigY - 10, { width: 65, height: 65 });
-        doc.fillColor('#64748b').fontSize(6).font('Helvetica').text('Scan to Verify Online', 40, sigY + 57, { width: 75, align: 'center' });
-      }
+      // Left disclaimer
+      const disclaimerText = isFinalized
+        ? '* Computer generated diagnostic medical report. Valid without physical signature if digitally verified.'
+        : '* PRELIMINARY / DRAFT REPORT — Pending final Pathologist verification and clinical release.';
+      doc.fillColor('#64748b').font('Helvetica-Oblique').fontSize(7.6)
+        .text(disclaimerText, pageLeft, sigBlockY + 12, { width: 255 });
 
-      // Legal Disclaimer in Center
-      const disclaimer = template?.disclaimer || 'Clinical correlation is advised. Partial reproduction prohibited.';
-      const footerMsg = template?.footerText || 'This is an electronically validated diagnostic report.';
-      doc.fillColor('#64748b').fontSize(6.5).font('Helvetica')
-        .text(disclaimer, 130, sigY + 10, { width: 230 });
-      doc.fillColor('#94a3b8').fontSize(6).font('Helvetica')
-        .text(footerMsg, 130, sigY + 36, { width: 230 });
+      // Right Pathologist signature block
+      const sigX = pageRight - 195;
+      doc.lineWidth(0.8).strokeColor('#0f172a').moveTo(sigX + 25, sigBlockY).lineTo(pageRight, sigBlockY).stroke();
 
-      // Pathologist Signature on Right
-      doc.strokeColor('#0f172a').moveTo(390, sigY + 24).lineTo(540, sigY + 24).stroke();
+      const rawPathologistName = report.approvedByName || report.releasedByName || firstTest.verifiedByName || template?.signatureConfig?.signatoryName || 'Authorized Pathologist';
+      const formattedPathologist = /^dr\.?\s/i.test(rawPathologistName) || !isFinalized
+        ? rawPathologistName
+        : `Dr. ${rawPathologistName}`;
+      const designation = template?.signatureConfig?.designation || 'Consultant Pathologist & Laboratory Director';
 
-      const signatoryName = report.approvedByName || report.releasedByName || sigConfig.signatoryName || 'Dr. Sarah Jenkins, MD, FRCPath';
-      const signatoryDesignation = sigConfig.signatoryDesignation || 'Chief Pathologist & Lab Director';
-      const signatoryReg = sigConfig.signatoryRegistration || 'MCI-REG-847291';
+      doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(9.2)
+        .text(isFinalized ? formattedPathologist : 'Pending Pathologist Sign-Off', sigX, sigBlockY + 6, { width: 195, align: 'right' });
+      doc.fillColor('#334155').font('Helvetica').fontSize(7.8)
+        .text(designation, sigX, sigBlockY + 19, { width: 195, align: 'right' });
+      doc.fillColor('#64748b').font('Helvetica').fontSize(7.4)
+        .text(
+          isFinalized
+            ? `Digitally Verified: ${formatReportDateTime(report.approvedAt || report.releasedAt || firstTest.verifiedAt || report.updatedAt)}`
+            : `Status: ${status}`,
+          sigX,
+          sigBlockY + 30,
+          { width: 195, align: 'right' }
+        );
 
-      doc.fillColor('#0f172a').fontSize(8.5).font('Helvetica-Bold').text(signatoryName, 380, sigY + 28, { width: 170, align: 'center' });
-      doc.fillColor('#475569').fontSize(7).font('Helvetica').text(signatoryDesignation, 380, sigY + 40, { width: 170, align: 'center' });
-      doc.fillColor('#64748b').fontSize(6.5).font('Helvetica').text(`Reg No: ${signatoryReg}`, 380, sigY + 50, { width: 170, align: 'center' });
+      // End of report marker
+      doc.fillColor('#64748b').font('Helvetica-Bold').fontSize(7.6)
+        .text('***  E N D   O F   D I A G N O S T I C   R E P O R T  ***', pageLeft, sigBlockY + 52, {
+          width: contentWidth,
+          align: 'center'
+        });
 
-      // --- 6. WATERMARK & MULTI-PAGE NUMBERING ---
-      const range = doc.bufferedPageRange();
-      for (let i = 0; i < range.count; i++) {
+      // Multi-page footers & draft watermark across all buffered pages
+      const pageRange = doc.bufferedPageRange();
+      const portalFooterLeft = hospitalHeader.websiteUrl || options.portalUrl || template?.footerText || `${labName} — Diagnostic Pathology Portal`;
+
+      for (let i = pageRange.start; i < pageRange.start + pageRange.count; i++) {
         doc.switchToPage(i);
 
-        // Watermark if applicable
-        if (watermarkText) {
+        if (!isFinalized || status === 'SUPERSEDED') {
+          const wm = status === 'SUPERSEDED' ? 'SUPERSEDED' : 'DRAFT REPORT';
           doc.save();
-          doc.fillColor('#94a3b8', 0.12);
-          doc.fontSize(44).font('Helvetica-Bold');
-          doc.rotate(-35, { origin: [doc.page.width / 2, doc.page.height / 2] });
-          doc.text(watermarkText, 50, doc.page.height / 2 - 20, {
-            align: 'center',
-            width: doc.page.width
-          });
+          doc.opacity(0.07);
+          doc.translate(doc.page.width / 2, doc.page.height / 2);
+          doc.rotate(-38);
+          doc.font('Helvetica-Bold').fontSize(54).fillColor('#64748b')
+            .text(wm, -210, -25, { width: 420, align: 'center' });
           doc.restore();
         }
 
-        // Bottom colored line
-        doc.rect(0, doc.page.height - 4, doc.page.width, 4).fill(primaryColor);
-
-        // Page Numbering Footer
-        doc.fillColor('#64748b').fontSize(7.5).font('Helvetica').text(
-          `Page ${i + 1} of ${range.count}  |  Report ID: ${report.reportNumber || 'DRAFT'}  |  Generated by Medical365 LIS`,
-          36,
-          doc.page.height - 18,
-          { align: 'center', width: doc.page.width - 72 }
-        );
+        const bottomY = doc.page.height - 26;
+        doc.fillColor('#475569').font('Helvetica').fontSize(7.5)
+          .text(portalFooterLeft, pageLeft, bottomY, { width: contentWidth - 70, lineBreak: false });
+        doc.fillColor('#0f172a').font('Helvetica').fontSize(7.5)
+          .text(`${i + 1}/${pageRange.count}`, pageRight - 55, bottomY, { width: 55, align: 'right', lineBreak: false });
       }
 
       doc.end();
@@ -348,6 +487,4 @@ async function generateReportPDF(report, template = {}, options = {}) {
   });
 }
 
-module.exports = {
-  generateReportPDF
-};
+module.exports = { generateReportPDF };

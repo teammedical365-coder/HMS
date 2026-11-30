@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { labAPI } from '../../utils/api';
+import { downloadPdfBlob, extractBlobErrorMessage, printPdfBlob } from '../../utils/labPdfActions';
 import LabLayout from '../../components/lab/LabLayout';
 import LabResultModal from './LabResultModal';
 import {
     FiSearch, FiRefreshCw, FiCheckCircle, FiAlertTriangle,
-    FiClock, FiEye, FiFileText, FiX, FiRotateCcw, FiXCircle
+    FiClock, FiEye, FiFileText, FiX, FiRotateCcw, FiXCircle, FiDownload, FiPrinter
 } from 'react-icons/fi';
+import toast from 'react-hot-toast';
 import './LabResultEntry.css';
 
 const formatDateTime = (val) => {
@@ -38,6 +40,32 @@ const LabResultDashboard = () => {
     const [department, setDepartment] = useState('');
     const [statusFilter, setStatusFilter] = useState(() => initialParams.get('status') || '');
     const [activeResultId, setActiveResultId] = useState(null);
+    const [downloadingId, setDownloadingId] = useState(null);
+
+    const handleDownloadVerifiedPdf = async (r) => {
+        setDownloadingId(r._id);
+        try {
+            const blob = await labAPI.results.getResultPdfBlob(r._id, 'attachment');
+            downloadPdfBlob(blob, `${r.linkedReport?.reportNumber || r.orderNumber || 'Diagnostic_Report'}.pdf`);
+            toast.success('Finalized report PDF downloaded');
+        } catch (e) {
+            toast.error(await extractBlobErrorMessage(e, 'Failed to download PDF'));
+        } finally {
+            setDownloadingId(null);
+        }
+    };
+
+    const handlePrintVerifiedPdf = async (r) => {
+        setDownloadingId(r._id);
+        try {
+            const blob = await labAPI.results.getResultPdfBlob(r._id, 'inline');
+            printPdfBlob(blob);
+        } catch (e) {
+            toast.error(await extractBlobErrorMessage(e, 'Failed to open printable PDF'));
+        } finally {
+            setDownloadingId(null);
+        }
+    };
 
     useEffect(() => {
         const sp = new URLSearchParams(location.search);
@@ -282,14 +310,38 @@ const LabResultDashboard = () => {
                                                     </span>
                                                 </td>
                                                 <td style={{ textAlign: 'right' }}>
-                                                    <button
-                                                        type="button"
-                                                        className="lre-btn lre-btn-secondary lre-btn-sm"
-                                                        onClick={() => setActiveResultId(r._id)}
-                                                    >
-                                                        <FiEye size={13} />
-                                                        <span>Inspect &amp; Audit</span>
-                                                    </button>
+                                                    <div style={{ display: 'inline-flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                                                        <button
+                                                            type="button"
+                                                            className="lre-btn lre-btn-secondary lre-btn-sm"
+                                                            onClick={() => setActiveResultId(r._id)}
+                                                        >
+                                                            <FiEye size={13} />
+                                                            <span>View</span>
+                                                        </button>
+                                                        {r.resultStatus === 'VERIFIED' && (
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-secondary lre-btn-sm"
+                                                                    onClick={() => handlePrintVerifiedPdf(r)}
+                                                                    disabled={downloadingId === r._id}
+                                                                >
+                                                                    <FiPrinter size={13} />
+                                                                    <span>Print</span>
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-primary lre-btn-sm"
+                                                                    onClick={() => handleDownloadVerifiedPdf(r)}
+                                                                    disabled={downloadingId === r._id}
+                                                                >
+                                                                    <FiDownload size={13} />
+                                                                    <span>{downloadingId === r._id ? '...' : 'Download PDF'}</span>
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </div>
                                                 </td>
                                             </tr>
                                         );

@@ -306,7 +306,7 @@ const OTSchedulePage = () => {
 
                                 {/* Column 4: Actions & Step Progression */}
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' }}>
-                                    <div style={{ display: 'flex', gap: '6px' }}>
+                                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                                         <button
                                             onClick={() => {
                                                 setSelectedSurgery(s);
@@ -316,12 +316,26 @@ const OTSchedulePage = () => {
                                         >
                                             View
                                         </button>
-                                        <button
-                                            onClick={() => handleCancelSurgery(s._id)}
-                                            style={{ padding: '6px 10px', background: '#fff', border: '1px solid #fca5a5', borderRadius: '6px', fontSize: '0.78rem', fontWeight: 600, color: '#dc2626', cursor: 'pointer' }}
-                                        >
-                                            Cancel
-                                        </button>
+                                        {['SCHEDULED', 'ADMITTED', 'PRE_OP', 'READY_FOR_OT'].includes(s.status) && (
+                                            <button
+                                                onClick={() => {
+                                                    setActivePlanToSchedule(s);
+                                                    setShowScheduleModal(true);
+                                                }}
+                                                style={{ padding: '6px 10px', background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: '6px', fontSize: '0.78rem', fontWeight: 700, color: '#6d28d9', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                                title="Edit Schedule & Anesthesia Details"
+                                            >
+                                                <FiEdit2 size={12} /> Edit
+                                            </button>
+                                        )}
+                                        {!['COMPLETED', 'SURGERY_COMPLETED', 'CANCELLED'].includes(s.status) && (
+                                            <button
+                                                onClick={() => handleCancelSurgery(s._id)}
+                                                style={{ padding: '6px 10px', background: '#fff', border: '1px solid #fca5a5', borderRadius: '6px', fontSize: '0.78rem', fontWeight: 600, color: '#dc2626', cursor: 'pointer' }}
+                                            >
+                                                Cancel
+                                            </button>
+                                        )}
                                     </div>
 
                                     {/* Next Step Progression Action */}
@@ -407,6 +421,10 @@ const OTSchedulePage = () => {
                 onClose={() => {
                     setShowDetailsModal(false);
                     setSelectedSurgery(null);
+                }}
+                onOpenScheduleModal={(plan) => {
+                    setActivePlanToSchedule(plan);
+                    setShowScheduleModal(true);
                 }}
             />
 

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { labAPI } from '../../utils/api';
+import { downloadPdfBlob, extractBlobErrorMessage, printPdfBlob } from '../../utils/labPdfActions';
 import { useAuth } from '../../store/hooks';
 import { useBranding } from '../../context/BrandingContext';
 import LabLayout from '../../components/lab/LabLayout';
@@ -8,8 +9,9 @@ import LabResultModal from './LabResultModal';
 import {
     FiCheckCircle, FiAlertOctagon, FiClock, FiRefreshCw,
     FiAlertTriangle, FiCheckSquare, FiRotateCcw, FiXCircle,
-    FiCalendar, FiArrowRight, FiEye
+    FiCalendar, FiArrowRight, FiEye, FiDownload, FiPrinter
 } from 'react-icons/fi';
+import toast from 'react-hot-toast';
 import './LabResultEntry.css';
 
 const getTimeGreeting = () => {
@@ -54,6 +56,8 @@ const LabVerificationDashboard = () => {
     const [stats, setStats] = useState(null);
     const [queue, setQueue] = useState([]);
     const [criticalAlerts, setCriticalAlerts] = useState([]);
+    const [finalizedReports, setFinalizedReports] = useState([]);
+    const [downloadingId, setDownloadingId] = useState(null);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState(null);
@@ -65,15 +69,17 @@ const LabVerificationDashboard = () => {
         setError(null);
 
         try {
-            const [statsRes, queueRes, alertsRes] = await Promise.all([
+            const [statsRes, queueRes, alertsRes, finalizedRes] = await Promise.all([
                 labAPI.results.getDashboardStats(),
                 labAPI.results.getVerificationQueue(),
-                labAPI.results.getCriticalAlerts({ alertStatus: 'PENDING' })
+                labAPI.results.getCriticalAlerts({ alertStatus: 'PENDING' }),
+                labAPI.results.getHistoryList({ status: 'VERIFIED' }).catch(() => ({ results: [] }))
             ]);
 
             if (statsRes?.success) setStats(statsRes.stats);
             if (queueRes?.success) setQueue(queueRes.queue || []);
             if (alertsRes?.success) setCriticalAlerts(alertsRes.alerts || []);
+            if (finalizedRes?.success) setFinalizedReports((finalizedRes.results || []).slice(0, 12));
         } catch (err) {
             console.error('Failed to load Pathologist dashboard:', err);
             setError(err?.response?.data?.message || err?.message || 'Unable to load Pathologist verification overview.');
@@ -86,6 +92,32 @@ const LabVerificationDashboard = () => {
     useEffect(() => {
         loadPathologistData(false);
     }, [loadPathologistData]);
+
+
+    const handleDirectDownload = async (item) => {
+        setDownloadingId(item._id);
+        try {
+            const blob = await labAPI.results.getResultPdfBlob(item._id, 'attachment');
+            downloadPdfBlob(blob, `${item.linkedReport?.reportNumber || item.orderNumber || 'Diagnostic_Report'}.pdf`);
+            toast.success('Finalized report PDF downloaded');
+        } catch (e) {
+            toast.error(await extractBlobErrorMessage(e, 'Failed to download PDF'));
+        } finally {
+            setDownloadingId(null);
+        }
+    };
+
+    const handleDirectPrint = async (item) => {
+        setDownloadingId(item._id);
+        try {
+            const blob = await labAPI.results.getResultPdfBlob(item._id, 'inline');
+            printPdfBlob(blob);
+        } catch (e) {
+            toast.error(await extractBlobErrorMessage(e, 'Failed to open printable report'));
+        } finally {
+            setDownloadingId(null);
+        }
+    };
 
     const userName = user?.name || 'Pathologist';
     const hospitalLabel = brandingHospitalName || 'Medical 365';
@@ -367,6 +399,118 @@ const LabVerificationDashboard = () => {
                                                         <FiCheckSquare size={13} />
                                                         <span>Review &amp; Verify</span>
                                                     </button>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </section>
+
+                {/* Finalized Diagnostic Reports — Direct Pathologist Download & Print */}
+                <section className="lre-table-card" style={{ marginTop: '20px' }}>
+                    <div className="lre-card-head">
+                        <div>
+                            <h2 className="lre-card-title">Finalized Diagnostic Reports ({finalizedReports.length})</h2>
+                            <p className="lre-card-sub">
+                                Digitally verified pathology reports ready for immediate PDF download, printing, or audited amendment
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            className="lre-btn lre-btn-secondary lre-btn-sm"
+                            onClick={() => navigate('/lab/results/history?status=VERIFIED')}
+                        >
+                            <span>View All Finalized Reports</span>
+                            <FiArrowRight size={13} />
+                        </button>
+                    </div>
+
+                    {finalizedReports.length === 0 ? (
+                        <div className="lre-empty-box" style={{ padding: '28px 16px' }}>
+                            <p style={{ margin: 0, color: '#64748b' }}>No finalized reports yet. Approved reports appear here with one-click PDF download.</p>
+                        </div>
+                    ) : (
+                        <div className="lre-table-scroll">
+                            <table className="lre-table">
+                                <thead>
+                                    <tr>
+                                        <th>Patient / MRN</th>
+                                        <th>Report / Order No.</th>
+                                        <th>Test / Panel</th>
+                                        <th>Department</th>
+                                        <th>Finalized By</th>
+                                        <th>Finalized On</th>
+                                        <th>Status</th>
+                                        <th style={{ textAlign: 'right' }}>Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {finalizedReports.map((item) => {
+                                        const mrn = item.patientSnapshot?.mrn || item.patientSnapshot?.uhid || 'N/A';
+                                        const busy = downloadingId === item._id;
+                                        return (
+                                            <tr key={String(item._id)}>
+                                                <td>
+                                                    <div style={{ fontWeight: 800, color: '#0f172a' }}>{item.patientSnapshot?.name || 'Patient'}</div>
+                                                    <div style={{ fontSize: '11.5px', color: '#64748b' }}>
+                                                        MRN: {mrn} &bull; {item.patientSnapshot?.age ?? '—'}y / {item.patientSnapshot?.gender || '—'}
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <div className="lre-mono" style={{ fontWeight: 700, color: '#0f172a' }}>
+                                                        {item.linkedReport?.reportNumber || 'FINALIZED'}
+                                                    </div>
+                                                    <div style={{ fontSize: '11px', color: '#64748b' }}>Order: {item.orderNumber}</div>
+                                                </td>
+                                                <td>
+                                                    <div style={{ fontWeight: 700, color: '#1d4ed8' }}>{item.testName}</div>
+                                                    <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                                        {item.testCode}{item.revisionNumber > 1 ? ` • Rev #${item.revisionNumber}` : ''}
+                                                    </div>
+                                                </td>
+                                                <td>{item.department || 'General Pathology'}</td>
+                                                <td style={{ fontWeight: 600, color: '#15803d' }}>{item.verifiedByName || 'Pathologist'}</td>
+                                                <td style={{ whiteSpace: 'nowrap', fontSize: '12px', color: '#475569' }}>
+                                                    {formatSubmissionTime(item.verifiedAt || item.updatedAt)}
+                                                </td>
+                                                <td>
+                                                    <span className="lre-badge lre-badge-verified">FINALIZED</span>
+                                                </td>
+                                                <td style={{ textAlign: 'right' }}>
+                                                    <div style={{ display: 'inline-flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                                                        <button
+                                                            type="button"
+                                                            className="lre-btn lre-btn-secondary lre-btn-sm"
+                                                            onClick={() => setActiveResultId(item._id)}
+                                                            title="View / Amend Report"
+                                                        >
+                                                            <FiEye size={13} />
+                                                            <span>View</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            className="lre-btn lre-btn-secondary lre-btn-sm"
+                                                            onClick={() => handleDirectPrint(item)}
+                                                            disabled={busy}
+                                                            title="Print Finalized PDF"
+                                                        >
+                                                            <FiPrinter size={13} />
+                                                            <span>Print</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            className="lre-btn lre-btn-primary lre-btn-sm"
+                                                            onClick={() => handleDirectDownload(item)}
+                                                            disabled={busy}
+                                                            title="Download Finalized PDF"
+                                                        >
+                                                            <FiDownload size={13} />
+                                                            <span>{busy ? '...' : 'Download PDF'}</span>
+                                                        </button>
+                                                    </div>
                                                 </td>
                                             </tr>
                                         );

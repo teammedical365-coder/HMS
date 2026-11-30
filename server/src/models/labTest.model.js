@@ -17,8 +17,12 @@ const referenceRangeSchema = new mongoose.Schema({
     },
     gender: {
         type: String,
-        enum: ['Male', 'Female', 'Other', 'Any'],
-        default: 'Any'
+        enum: ['Male', 'Female', 'Both', 'Other', 'Any', 'MALE', 'FEMALE', 'BOTH'],
+        default: 'Both'
+    },
+    ageBracketLabel: {
+        type: String,
+        default: ''
     },
     normalMin: {
         type: Number,
@@ -65,8 +69,13 @@ const testParameterSchema = new mongoose.Schema({
     },
     dataType: {
         type: String,
-        enum: ['Numeric', 'Text', 'Choice'],
+        enum: ['Numeric', 'Text', 'Choice', 'NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'],
         default: 'Numeric'
+    },
+    resultType: {
+        type: String,
+        enum: ['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'],
+        default: 'NUMERIC'
     },
     decimalPlaces: {
         type: Number,
@@ -149,6 +158,10 @@ const labTestSchema = new mongoose.Schema({
         default: 'General'
     },
     description: {
+        type: String,
+        default: ''
+    },
+    referenceSummary: {
         type: String,
         default: ''
     },

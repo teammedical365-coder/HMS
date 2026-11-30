@@ -5,8 +5,7 @@ import toast from 'react-hot-toast';
 import './DoctorAssistantQueue.css';
 import './DoctorAssistantDashboard.css';
 import {
-    FiSearch, FiFilter, FiCalendar, FiRefreshCw, FiUserCheck,
-    FiCheckCircle, FiClock, FiActivity, FiUsers, FiArrowLeft
+    FiSearch, FiCalendar, FiRefreshCw, FiUsers, FiArrowLeft
 } from 'react-icons/fi';
 
 const DoctorAssistantQueue = () => {
@@ -225,7 +224,11 @@ const DoctorAssistantQueue = () => {
                                             <div className="da-patient-cell">
                                                 <span className="da-patient-name">{item.patient.name}</span>
                                                 <span className="da-patient-uhid">
-                                                    UHID: {item.patient.uhid} {item.patient.age ? `• ${item.patient.age}y` : ''} {item.patient.gender ? `• ${item.patient.gender}` : ''} {item.patient.phone ? `• ${item.patient.phone}` : ''}
+                                                    UHID: {item.patient.uhid}
+                                                    {item.patient.mrn && item.patient.mrn !== item.patient.uhid && item.patient.mrn !== 'N/A' ? ` • MRN: ${item.patient.mrn}` : ''}
+                                                    {item.patient.age ? ` • ${item.patient.age}y` : ''}
+                                                    {item.patient.gender && item.patient.gender !== 'N/A' ? ` • ${item.patient.gender}` : ''}
+                                                    {item.patient.phone ? ` • ${item.patient.phone}` : ''}
                                                 </span>
                                             </div>
                                         </td>
@@ -271,7 +274,7 @@ const DoctorAssistantQueue = () => {
                                             ) : (
                                                 <button
                                                     className="da-action-btn view"
-                                                    onClick={() => navigate(`/assistant/preparation/${item.appointmentId}`)}
+                                                    onClick={() => navigate(`/assistant/preparation/${item.appointmentId}?mode=view`)}
                                                 >
                                                     View Prep
                                                 </button>

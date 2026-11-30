@@ -10,16 +10,19 @@ const reportParameterSchema = new mongoose.Schema({
   parameterId: { type: mongoose.Schema.Types.ObjectId, default: null },
   parameterCode: { type: String, default: '', trim: true },
   parameterName: { type: String, required: true, trim: true },
-  dataType: { type: String, enum: ['Numeric', 'Text', 'Choice'], default: 'Numeric' },
+  dataType: { type: String, enum: ['Numeric', 'Text', 'Choice', 'NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'], default: 'Numeric' },
+  resultType: { type: String, enum: ['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'], default: 'NUMERIC' },
   enteredValue: { type: String, default: '', trim: true },
   numericValue: { type: Number, default: null },
   unit: { type: String, default: '', trim: true },
   referenceRangeText: { type: String, default: '' },
+  rangeWarning: { type: String, default: '' },
   referenceRangeSnapshot: {
     minAge: { type: Number, default: 0 },
     maxAge: { type: Number, default: 120 },
     ageUnit: { type: String, default: 'Years' },
-    gender: { type: String, default: 'Any' },
+    ageBracketLabel: { type: String, default: '' },
+    gender: { type: String, default: 'Both' },
     normalMin: { type: Number, default: null },
     normalMax: { type: Number, default: null },
     criticalLow: { type: Number, default: null },
@@ -29,7 +32,7 @@ const reportParameterSchema = new mongoose.Schema({
   },
   abnormalFlag: {
     type: String,
-    enum: ['NORMAL', 'LOW', 'HIGH', 'ABNORMAL', 'CRITICAL_LOW', 'CRITICAL_HIGH', 'NOT_APPLICABLE', 'RANGE_NOT_CONFIGURED'],
+    enum: ['NORMAL', 'LOW', 'HIGH', 'ABNORMAL', 'CRITICAL LOW', 'CRITICAL HIGH', 'CRITICAL_LOW', 'CRITICAL_HIGH', 'NOT_APPLICABLE', 'RANGE_NOT_CONFIGURED'],
     default: 'NORMAL'
   },
   criticalFlag: { type: Boolean, default: false },
@@ -56,7 +59,10 @@ const reportTestSchema = new mongoose.Schema({
   hasAbnormalParameters: { type: Boolean, default: false },
   hasCriticalParameters: { type: Boolean, default: false },
   overallRemarks: { type: String, default: '' },
-  clinicalNotes: { type: String, default: '' }
+  clinicalNotes: { type: String, default: '' },
+  analyzerName: { type: String, default: '' },
+  reagentLotNumber: { type: String, default: '' },
+  benchNotes: { type: String, default: '' }
 }, { _id: true });
 
 const deliveryAuditSchema = new mongoose.Schema({
@@ -187,6 +193,14 @@ const labReportSchema = new mongoose.Schema({
   clinicalNotes: {
     type: String,
     default: ''
+  },
+  qualityNotes: {
+    type: String,
+    default: ''
+  },
+  finalizedSnapshot: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null
   },
   templateId: {
     type: mongoose.Schema.Types.ObjectId,

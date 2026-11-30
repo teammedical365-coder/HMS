@@ -641,9 +641,15 @@ const AdminDoctors = () => {
                                     name="specialty"
                                     value={formData.specialty}
                                     onChange={handleChange}
-                                    placeholder="e.g. IVF Specialist"
+                                    placeholder="e.g. Anesthesiology, General Surgery"
                                     className="ad-input-control"
+                                    list="doctor-specialty-options"
                                 />
+                                <datalist id="doctor-specialty-options">
+                                    {['Anesthesiology', 'General Surgery', 'Orthopedics', 'Obstetrics & Gynecology', 'Cardiothoracic Surgery', 'Neurosurgery', 'Urology', 'ENT', 'Ophthalmology', 'Internal Medicine', 'Pediatrics', 'IVF Specialist'].map(sp => (
+                                        <option key={sp} value={sp} />
+                                    ))}
+                                </datalist>
                             </div>
                         </div>
 

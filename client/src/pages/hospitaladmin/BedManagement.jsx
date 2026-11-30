@@ -3,8 +3,10 @@ import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
 import { bedAPI } from '../../utils/api';
 import { FiPlus, FiTrash2, FiEdit2, FiSearch, FiCheckCircle, FiX, FiRefreshCw } from 'react-icons/fi';
+import OTRoomManagement from './OTRoomManagement';
 
-const BedManagement = () => {
+const BedManagement = ({ onOpenOTRooms }) => {
+    const [showOTRoomsInline, setShowOTRoomsInline] = useState(false);
     const [beds, setBeds] = useState([]);
     const [loading, setLoading] = useState(false);
     const [isRefreshing, setIsRefreshing] = useState(false);
@@ -150,6 +152,10 @@ const BedManagement = () => {
     const uniqueWards = Array.from(new Set(beds.map(b => b.ward).filter(Boolean)));
     const occupancyRate = totalBeds > 0 ? Math.round((occupiedBeds / totalBeds) * 100) : 0;
 
+    if (showOTRoomsInline) {
+        return <OTRoomManagement onOpenBeds={() => setShowOTRoomsInline(false)} />;
+    }
+
     return (
         <div className="ha-bed-wrapper">
             {/* 1. Hero Banner */}
@@ -181,7 +187,15 @@ const BedManagement = () => {
                                 <FiRefreshCw size={15} />
                                 <span>Refresh</span>
                             </button>
-                            <button 
+                            <button
+                                type="button"
+                                onClick={() => (onOpenOTRooms ? onOpenOTRooms() : setShowOTRoomsInline(true))}
+                                style={{ padding: '10px 16px', background: '#f5f3ff', color: '#6d28d9', border: '1px solid #ddd6fe', borderRadius: '10px', fontWeight: 700, fontSize: '0.86rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                                title="Manage Operation Theatre Rooms inside Hospital Admin"
+                            >
+                                🚪 Configure OT Rooms
+                            </button>
+                    <button 
                                 type="button"
                                 onClick={() => handleOpenModal()}
                                 className="ha-btn-bed-add"

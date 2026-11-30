@@ -18,6 +18,43 @@ const surgeryPlanSchema = new mongoose.Schema({
     surgeryDate: { type: Date },
     startTime: { type: String },
     endTime: { type: String },
+    estimatedDurationMinutes: { type: Number, default: 120 },
+    anesthesia: {
+        anesthesiaType: {
+            type: String,
+            enum: [
+                '',
+                'General Anesthesia (GA)',
+                'Spinal Anesthesia',
+                'Epidural Anesthesia',
+                'Local Anesthesia',
+                'Regional Anesthesia',
+                'Sedation',
+                'Other'
+            ],
+            default: ''
+        },
+        anesthesiologistId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        anesthesiologistName: { type: String, default: '' },
+        anesthesiaNotes: { type: String, default: '' },
+        asaClassification: {
+            type: String,
+            enum: ['', 'ASA I', 'ASA II', 'ASA III', 'ASA IV', 'ASA V', 'ASA VI'],
+            default: ''
+        },
+        specialInstructions: { type: String, default: '' },
+        preAnesthesiaAssessment: {
+            status: {
+                type: String,
+                enum: ['Pending', 'Completed'],
+                default: 'Pending'
+            },
+            notes: { type: String, default: '' },
+            assessedAt: { type: Date, default: null },
+            assessedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+            assessedByName: { type: String, default: '' }
+        }
+    },
     priority: { type: String, enum: ['Normal', 'High', 'Emergency'], default: 'Normal' },
     admissionRequired: { type: Boolean, default: false },
     admissionDate: { type: Date },

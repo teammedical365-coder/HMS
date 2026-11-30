@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
+import toast from 'react-hot-toast';
 import { labAPI } from '../../utils/api';
+import { downloadPdfBlob, extractBlobErrorMessage, printPdfBlob } from '../../utils/labPdfActions';
 import LabLayout from '../../components/lab/LabLayout';
 import LabResultModal from './LabResultModal';
 import {
     FiSearch, FiRefreshCw, FiCheckCircle, FiAlertTriangle,
-    FiCheckSquare, FiX
+    FiCheckSquare, FiX, FiDownload, FiPrinter, FiEye
 } from 'react-icons/fi';
 import './LabResultEntry.css';
 
@@ -40,6 +42,34 @@ const LabVerificationPage = () => {
     const [criticalOnly, setCriticalOnly] = useState(false);
 
     const [activeResultId, setActiveResultId] = useState(null);
+    const [pdfLoadingId, setPdfLoadingId] = useState(null);
+
+    const handleDownloadPdf = async (resItem) => {
+        if (!resItem?._id) return;
+        setPdfLoadingId(resItem._id);
+        try {
+            const blob = await labAPI.results.getResultPdfBlob(resItem._id, 'attachment');
+            downloadPdfBlob(blob, `${resItem.linkedReport?.reportNumber || resItem.orderNumber || 'Diagnostic_Report'}.pdf`);
+            toast.success('Diagnostic PDF downloaded');
+        } catch (err) {
+            toast.error(await extractBlobErrorMessage(err, 'Failed to download report PDF'));
+        } finally {
+            setPdfLoadingId(null);
+        }
+    };
+
+    const handlePrintPdf = async (resItem) => {
+        if (!resItem?._id) return;
+        setPdfLoadingId(resItem._id);
+        try {
+            const blob = await labAPI.results.getResultPdfBlob(resItem._id, 'inline');
+            printPdfBlob(blob);
+        } catch (err) {
+            toast.error(await extractBlobErrorMessage(err, 'Failed to open printable PDF'));
+        } finally {
+            setPdfLoadingId(null);
+        }
+    };
 
     useEffect(() => {
         const sp = new URLSearchParams(location.search);
@@ -58,13 +88,21 @@ const LabVerificationPage = () => {
             if (q && q.trim()) params.search = q.trim();
             if (department) params.department = department;
             if (priority) params.priority = priority;
-            if (statusFilter) params.status = statusFilter;
             if (abnormalOnly) params.abnormalOnly = 'true';
             if (criticalOnly) params.criticalOnly = 'true';
 
-            const res = await labAPI.results.getVerificationQueue(params);
-            if (res?.success) {
-                setQueue(res.queue || []);
+            if (statusFilter === 'VERIFIED') {
+                params.status = 'VERIFIED';
+                const histRes = await labAPI.results.getHistoryList(params);
+                if (histRes?.success) {
+                    setQueue(histRes.results || []);
+                }
+            } else {
+                if (statusFilter) params.status = statusFilter;
+                const res = await labAPI.results.getVerificationQueue(params);
+                if (res?.success) {
+                    setQueue(res.queue || []);
+                }
             }
         } catch (err) {
             console.error('Failed to load verification queue:', err);
@@ -104,7 +142,15 @@ const LabVerificationPage = () => {
                             Inspect submitted laboratory findings, verify biological reference intervals, request corrections, or authorize clinical release.
                         </p>
                     </div>
-                    <div className="lre-header-actions">
+                    <div className="lre-header-actions" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            className={`lre-btn ${statusFilter === 'VERIFIED' ? 'lre-btn-primary' : 'lre-btn-secondary'}`}
+                            onClick={() => setStatusFilter(prev => prev === 'VERIFIED' ? '' : 'VERIFIED')}
+                        >
+                            <FiCheckCircle size={14} />
+                            <span>{statusFilter === 'VERIFIED' ? 'Showing Finalized Reports' : 'Finalized Reports (PDF)'}</span>
+                        </button>
                         <button
                             type="button"
                             className="lre-btn lre-btn-secondary"
@@ -186,9 +232,10 @@ const LabVerificationPage = () => {
                             onChange={(e) => setStatusFilter(e.target.value)}
                             aria-label="Filter by review status"
                         >
-                            <option value="">All Eligible</option>
+                            <option value="">All Pending Review</option>
                             <option value="SUBMITTED">Submitted</option>
                             <option value="UNDER_REVIEW">Under Review</option>
+                            <option value="VERIFIED">Finalized / Verified</option>
                         </select>
 
                         <label className="lre-check-pill" style={{ color: '#92400e' }}>
@@ -312,7 +359,13 @@ const LabVerificationPage = () => {
 
                                                 <td>
                                                     <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
-                                                        <span className={`lre-badge ${res.resultStatus === 'UNDER_REVIEW' ? 'lre-badge-review' : 'lre-badge-submitted'}`}>
+                                                        <span className={`lre-badge ${
+                                                            res.resultStatus === 'VERIFIED'
+                                                                ? 'lre-badge-verified'
+                                                                : res.resultStatus === 'UNDER_REVIEW'
+                                                                    ? 'lre-badge-review'
+                                                                    : 'lre-badge-submitted'
+                                                        }`}>
                                                             {String(res.resultStatus).replace(/_/g, ' ')}
                                                         </span>
                                                         {res.hasCriticalParameters && (
@@ -324,15 +377,47 @@ const LabVerificationPage = () => {
                                                     </div>
                                                 </td>
 
-                                                <td style={{ textAlign: 'right' }}>
-                                                    <button
-                                                        type="button"
-                                                        className={`lre-btn lre-btn-sm ${res.hasCriticalParameters ? 'lre-btn-danger' : 'lre-btn-success'}`}
-                                                        onClick={() => setActiveResultId(res._id)}
-                                                    >
-                                                        <FiCheckSquare size={13} />
-                                                        <span>Review &amp; Verify</span>
-                                                    </button>
+                                                <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                                    <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'flex-end' }}>
+                                                        {res.resultStatus === 'VERIFIED' ? (
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-sm lre-btn-secondary"
+                                                                    onClick={() => setActiveResultId(res._id)}
+                                                                >
+                                                                    <FiEye size={13} />
+                                                                    <span>View</span>
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-sm lre-btn-primary"
+                                                                    onClick={() => handleDownloadPdf(res)}
+                                                                    disabled={pdfLoadingId === res._id}
+                                                                >
+                                                                    <FiDownload size={13} />
+                                                                    <span>PDF</span>
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-sm lre-btn-secondary"
+                                                                    onClick={() => handlePrintPdf(res)}
+                                                                    disabled={pdfLoadingId === res._id}
+                                                                >
+                                                                    <FiPrinter size={13} />
+                                                                </button>
+                                                            </>
+                                                        ) : (
+                                                            <button
+                                                                type="button"
+                                                                className={`lre-btn lre-btn-sm ${res.hasCriticalParameters ? 'lre-btn-danger' : 'lre-btn-success'}`}
+                                                                onClick={() => setActiveResultId(res._id)}
+                                                            >
+                                                                <FiCheckSquare size={13} />
+                                                                <span>Review &amp; Verify</span>
+                                                            </button>
+                                                        )}
+                                                    </div>
                                                 </td>
                                             </tr>
                                         );

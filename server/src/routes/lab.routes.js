@@ -30,6 +30,8 @@ const verifyLab = async (req, res, next) => {
         roleName.includes('pathologist') ||
         roleName.includes('phlebotomist') ||
         roleName.includes('sample collector') ||
+        roleName.includes('sample collection') ||
+        roleName.includes('technician') ||
         roleName.includes('admin')
     );
 
@@ -38,8 +40,15 @@ const verifyLab = async (req, res, next) => {
         permissions.includes('lab_view') ||
         permissions.includes('lab_manage') ||
         permissions.includes('orders:view') ||
+        permissions.includes('orders:create') ||
         permissions.includes('samples:view') ||
-        permissions.includes('reports:view')
+        permissions.includes('results:view') ||
+        permissions.includes('results:enter') ||
+        permissions.includes('results:verify') ||
+        permissions.includes('reports:view') ||
+        permissions.includes('billing:view') ||
+        permissions.includes('patients:view') ||
+        permissions.includes('settings:view')
     );
 
     if (!isLmsRole && !hasLmsPermission) {
@@ -587,15 +596,18 @@ router.get('/dashboard/summary', verifyToken, verifyLab, async (req, res) => {
         endOfToday.setHours(23, 59, 59, 999);
         const todayRange = { $gte: startOfToday, $lte: endOfToday };
 
-        // Lab Profile & Hospital Identity
-        const [labProfile, hosp, assignedLocation, activeProcessingLab] = await Promise.all([
-            Lab.findOne({
+        // Lab Profile & Hospital Identity (strictly tenant-scoped when hospitalId is present)
+        const labProfileQuery = hid
+            ? { hospitalId: hid }
+            : {
                 $or: [
                     ...(req.user.email ? [{ email: req.user.email }] : []),
-                    ...(req.user.id ? [{ userId: req.user.id }] : []),
-                    ...(hid ? [{ hospitalId: hid }] : [])
+                    ...(req.user.id ? [{ userId: req.user.id }] : [])
                 ]
-            }).lean(),
+            };
+
+        const [labProfile, hosp, assignedLocation, activeProcessingLab] = await Promise.all([
+            (hid || req.user.email || req.user.id) ? Lab.findOne(labProfileQuery).lean() : Promise.resolve(null),
             hid ? Hospital.findById(hid).select('name slug logo branding').lean() : Promise.resolve(null),
             req.user.locationId
                 ? LabLocation.findById(req.user.locationId).select('locationName locationCode locationType isProcessingLab address instruments').lean()
@@ -605,8 +617,9 @@ router.get('/dashboard/summary', verifyToken, verifyLab, async (req, res) => {
                 : Promise.resolve(null)
         ]);
 
-        const hospitalName = hosp?.branding?.appName || hosp?.name || 'Medical 365';
+        const hospitalName = hosp?.branding?.appName || hosp?.name || labProfile?.name || 'Medical 365';
         const resolvedLogoUrl = hosp?.branding?.logoUrl || hosp?.branding?.logo || hosp?.logo || '';
+        const resolvedDarkLogoUrl = hosp?.branding?.darkLogoUrl || '';
 
         // Parallel real-time counts across Phase 3–8 LMS models + legacy LabReport
         const [
@@ -950,6 +963,8 @@ router.get('/dashboard/summary', verifyToken, verifyLab, async (req, res) => {
                 hospitalName,
                 labName: hospitalName,
                 logoUrl: resolvedLogoUrl,
+                darkLogoUrl: resolvedDarkLogoUrl,
+                hasCustomLogo: Boolean(resolvedLogoUrl),
                 assignedLocation,
                 todaySummary,
                 overview,

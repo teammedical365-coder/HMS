@@ -1,6 +1,7 @@
 import React from 'react';
 import { useAuth } from '../../store/hooks';
-import { FiMenu, FiMapPin, FiShield } from 'react-icons/fi';
+import { useBranding } from '../../context/BrandingContext';
+import { FiMenu, FiMapPin } from 'react-icons/fi';
 
 const ROLE_BADGE_CONFIG = {
     'pathologist': { label: 'Pathologist', icon: '🔬', bg: '#f5f3ff', color: '#6d28d9', border: '#ddd6fe' },

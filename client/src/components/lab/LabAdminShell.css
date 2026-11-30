@@ -32,7 +32,7 @@
 .lms-sidebar-brand {
     height: 68px;
     padding: 0 18px;
-    border-bottom: 1px solid #f1f5f9;
+    border-bottom: 1px solid #e2e8f0;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -49,12 +49,51 @@
 }
 
 .lms-brand-logo {
-    height: 36px;
-    max-width: 48px;
+    height: 34px;
+    max-width: 44px;
     width: auto;
     object-fit: contain;
     flex-shrink: 0;
     border-radius: 6px;
+}
+
+.lms-brand-logo-default {
+    height: 24px;
+    max-width: 88px;
+    width: auto;
+    border-radius: 0;
+}
+
+.lms-topbar-mobile-brand {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding-right: 10px;
+    border-right: 1px solid #e2e8f0;
+    min-width: 0;
+}
+
+.lms-topbar-mobile-brand img {
+    height: 24px;
+    max-width: 64px;
+    width: auto;
+    object-fit: contain;
+}
+
+.lms-topbar-mobile-brand span {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 130px;
+}
+
+@media (max-width: 1024px) {
+    .lms-topbar-mobile-brand {
+        display: inline-flex;
+    }
 }
 
 .lms-brand-meta {
@@ -93,14 +132,32 @@
     cursor: pointer;
 }
 
-/* ── Sidebar Navigation Links ─────────────────────────────────────────────── */
-.lms-sidebar-nav {
+/* ── Sidebar Scrollable Body & Navigation Links ───────────────────────────── */
+.lms-sidebar-scroll {
     flex: 1;
-    padding: 16px 12px;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    overflow-y: auto;
+    padding-bottom: 12px;
+}
+
+.lms-sidebar-scroll::-webkit-scrollbar {
+    width: 5px;
+}
+
+.lms-sidebar-scroll::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 999px;
+}
+
+.lms-sidebar-nav {
+    flex: 0 0 auto;
+    padding: 14px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
 }
 
 .lms-nav-link {

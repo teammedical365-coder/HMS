@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
 import { useAppDispatch } from '../../store/hooks';
 import { updateUser as updateUserAction } from '../../store/slices/authSlice';
 import { adminAPI, uploadAPI, hospitalAPI, aiWalletAPI, labAPI } from '../../utils/api';
 import BedManagement from './BedManagement';
+import OTRoomManagement from './OTRoomManagement';
 import OTDashboard from './OTDashboard';
 import '../administration/SuperAdmin.css';
 import '../centraladmin/CentralAdminDashboard.css';
@@ -183,8 +184,18 @@ const LMS_STANDARD_DEPARTMENTS = [
 
 const HospitalAdminDashboard = () => {
     const navigate = useNavigate();
+    const location = useLocation();
     const dispatch = useAppDispatch();
-    const [activeTab, setActiveTab] = useState('overview');
+    const [activeTab, setActiveTab] = useState(() => {
+        const sp = new URLSearchParams(window.location.search);
+        return sp.get('tab') || 'overview';
+    });
+
+    useEffect(() => {
+        const sp = new URLSearchParams(location.search);
+        const tabParam = sp.get('tab');
+        if (tabParam) setActiveTab(tabParam);
+    }, [location.search]);
 
     // My Profile state
     const [profileFile, setProfileFile] = useState(null);
@@ -968,6 +979,7 @@ const HospitalAdminDashboard = () => {
         { id: 'departments', label: 'Departments' },
         { id: 'facilities', label: 'Facilities' },
         { id: 'beds', label: 'Beds' },
+        { id: 'otrooms', label: 'OT Rooms' },
         { id: 'labpricing', label: 'Lab Pricing' },
         { id: 'aiwallet', label: 'AI Intelligence' },
         { id: 'accounts', label: 'Accounts' },
@@ -1361,6 +1373,12 @@ const HospitalAdminDashboard = () => {
                                     {tab.id === 'beds' && (
                                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                                             <path d="M2 4v16 M2 8h18a2 2 0 0 1 2 2v10 M2 17h20 M6 8v9" />
+                                        </svg>
+                                    )}
+                                    {tab.id === 'otrooms' && (
+                                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                            <rect x="3" y="3" width="18" height="18" rx="2" />
+                                            <path d="M12 8v8 M8 12h8" />
                                         </svg>
                                     )}
                                     {tab.id === 'labpricing' && (
@@ -2795,7 +2813,12 @@ const HospitalAdminDashboard = () => {
 
                 {/* ===================== BEDS TAB ===================== */}
                 {activeTab === 'beds' && (
-                    <BedManagement />
+                    <BedManagement onOpenOTRooms={() => setActiveTab('otrooms')} />
+                )}
+
+                {/* ===================== OT ROOMS TAB (HOSPITAL ADMIN ONLY) ===================== */}
+                {activeTab === 'otrooms' && (
+                    <OTRoomManagement onOpenBeds={() => setActiveTab('beds')} />
                 )}
 
                 {/* ===================== OPERATION THEATRE TAB ===================== */}

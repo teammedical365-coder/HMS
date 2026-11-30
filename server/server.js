@@ -178,14 +178,13 @@ ensurePortAvailableSync(PORT);
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server is running on port ${PORT} [mode: ${DEPLOYMENT_MODE}] and listening on all interfaces (0.0.0.0)`);
 
-    // 5. Post-startup services (guaranteed execution after DB is fully connected)
-    (async () => {
-        try {
-            await dbPromise;
-        } catch (dbErr) {
-            console.error('❌ [Startup Error] Post-startup initialization skipped: DB connection failed:', dbErr.message);
-            return;
-        }
+    // 5. Post-startup services (guaranteed execution only when DB is connected)
+    let postStartupInitialized = false;
+    const runPostStartupServices = async () => {
+        if (postStartupInitialized) return;
+        const mongoose = require('mongoose');
+        if (mongoose.connection.readyState !== 1) return;
+        postStartupInitialized = true;
 
         // Ensure all hospitals have an initialized AI Wallet
         try {
@@ -212,6 +211,26 @@ server.listen(PORT, '0.0.0.0', () => {
             const tunnelClient = require('./src/utils/tunnelClient');
             tunnelClient.setApp(app);
             tunnelClient.connect();
+        }
+    };
+
+    (async () => {
+        try {
+            await dbPromise;
+        } catch (dbErr) {
+            console.error('❌ [Startup Error] Initial DB connection failed:', dbErr.message);
+        }
+
+        const mongoose = require('mongoose');
+        if (mongoose.connection.readyState === 1) {
+            await runPostStartupServices();
+        } else {
+            console.warn('⏳ [Startup] Waiting for MongoDB connection before starting background workers...');
+            mongoose.connection.once('connected', () => {
+                runPostStartupServices().catch((err) => {
+                    console.error('❌ [Startup Error] Deferred post-startup initialization failed:', err.message);
+                });
+            });
         }
     })();
 });

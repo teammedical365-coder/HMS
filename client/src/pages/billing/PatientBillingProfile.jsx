@@ -338,6 +338,7 @@ const PatientBillingProfile = () => {
     const [error, setError] = useState('');
     const [patient, setPatient] = useState(null);
     const [billing, setBilling] = useState(null);
+    const [insurancePolicies, setInsurancePolicies] = useState([]);
     const [selected, setSelected] = useState({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [] });
     const [admissionPayAmounts, setAdmissionPayAmounts] = useState({});
     const [wristbandModal, setWristbandModal] = useState({ open: false, admissionId: null, admission: null });
@@ -1689,6 +1690,7 @@ const PatientBillingProfile = () => {
             setPatient(null);
         }
         setBilling(null);
+        setInsurancePolicies([]);
 
         setSelected({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [] });
         setAdmissionPayAmounts({});
@@ -1697,6 +1699,7 @@ const PatientBillingProfile = () => {
             const res = await billingAPI.getPatientBills(identifier);
             if (res && res.success) {
                 setPatient(res.patient || initialPat);
+                setInsurancePolicies(Array.isArray(res.insurancePolicies) ? res.insurancePolicies : (res.patient?.insurancePolicies || []));
                 const fetchedBilling = res.billing || {};
                 if (initialTxn && res?.patient?._id) {
                     const txnPatId = (typeof initialTxn.patientId === 'object' && initialTxn.patientId !== null)
@@ -2340,10 +2343,10 @@ const PatientBillingProfile = () => {
                     )}
 
                     {/* Patient Insurance / TPA / Government Scheme Reference Banner (Read-only, never auto-deducts billing) */}
-                    {data?.insurancePolicies?.length > 0 && (
+                    {insurancePolicies?.length > 0 && (
                         <div className="no-print">
                             <PatientPolicySummaryBanner
-                                policies={data.insurancePolicies}
+                                policies={insurancePolicies}
                                 contextLabel="Patient Insurance / TPA / Health Policy"
                             />
                         </div>

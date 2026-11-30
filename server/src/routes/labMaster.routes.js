@@ -122,7 +122,7 @@ router.post('/tests', requireManageMaster, async (req, res) => {
         const hospitalId = isCentral ? (req.body.hospitalId || null) : hid;
 
         const {
-            testName, name, testCode, code, shortName, department, category, description,
+            testName, name, testCode, code, shortName, department, category, description, referenceSummary,
             specimenType, containerType, requiredVolume, fastingRequired, fastingInstructions,
             turnaroundTime, tatUnit, standardPrice, price, parameters = [], isActive = true
         } = req.body;
@@ -150,32 +150,58 @@ router.post('/tests', requireManageMaster, async (req, res) => {
             }
         }
 
-        // Validate parameter reference ranges
-        const validatedParams = (parameters || []).map((p, idx) => ({
-            parameterName: String(p.parameterName || '').trim(),
-            parameterCode: String(p.parameterCode || '').trim().toUpperCase() || `P_${idx + 1}`,
-            unit: String(p.unit || '').trim(),
-            dataType: ['Numeric', 'Text', 'Choice'].includes(p.dataType) ? p.dataType : 'Numeric',
-            decimalPlaces: Number(p.decimalPlaces) || 0,
-            displayOrder: Number(p.displayOrder) || (idx + 1),
-            isRequired: p.isRequired !== false,
-            defaultValue: String(p.defaultValue || ''),
-            choices: Array.isArray(p.choices) ? p.choices.filter(Boolean) : [],
-            referenceRanges: Array.isArray(p.referenceRanges) ? p.referenceRanges.map(r => ({
-                minAge: Number(r.minAge) || 0,
-                maxAge: Number(r.maxAge) || 120,
-                ageUnit: ['Days', 'Months', 'Years'].includes(r.ageUnit) ? r.ageUnit : 'Years',
-                gender: ['Male', 'Female', 'Other', 'Any'].includes(r.gender) ? r.gender : 'Any',
-                normalMin: r.normalMin !== null && r.normalMin !== undefined && r.normalMin !== '' ? Number(r.normalMin) : null,
-                normalMax: r.normalMax !== null && r.normalMax !== undefined && r.normalMax !== '' ? Number(r.normalMax) : null,
-                criticalLow: r.criticalLow !== null && r.criticalLow !== undefined && r.criticalLow !== '' ? Number(r.criticalLow) : null,
-                criticalHigh: r.criticalHigh !== null && r.criticalHigh !== undefined && r.criticalHigh !== '' ? Number(r.criticalHigh) : null,
-                unit: String(r.unit || p.unit || '').trim(),
-                interpretationNotes: String(r.interpretationNotes || '')
-            })) : [],
-            isActive: p.isActive !== false
-        }));
+        const normalizeParamPayload = (p, idx) => {
+            const rawRt = String(p.resultType || p.dataType || 'NUMERIC').trim().toUpperCase();
+            const resultType = ['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'].includes(rawRt)
+                ? rawRt
+                : (rawRt === 'CHOICE' ? 'DROPDOWN' : 'NUMERIC');
+            const dataType = resultType === 'NUMERIC'
+                ? 'Numeric'
+                : (['QUALITATIVE', 'DROPDOWN', 'BOOLEAN'].includes(resultType) ? 'Choice' : 'Text');
+            let choices = Array.isArray(p.choices) ? p.choices.map(c => String(c).trim()).filter(Boolean) : [];
+            if (resultType === 'QUALITATIVE' && choices.length === 0) {
+                choices = ['Negative', 'Positive', 'Non-Reactive', 'Reactive'];
+            } else if (resultType === 'BOOLEAN' && choices.length === 0) {
+                choices = ['No', 'Yes'];
+            }
+            return {
+                ...(p._id ? { _id: p._id } : {}),
+                parameterName: String(p.parameterName || '').trim(),
+                parameterCode: String(p.parameterCode || '').trim().toUpperCase() || `P_${idx + 1}`,
+                unit: String(p.unit || '').trim(),
+                dataType,
+                resultType,
+                decimalPlaces: Number(p.decimalPlaces) || 0,
+                displayOrder: Number(p.displayOrder) || (idx + 1),
+                isRequired: p.isRequired !== false,
+                defaultValue: String(p.defaultValue || ''),
+                choices,
+                referenceRanges: Array.isArray(p.referenceRanges) ? p.referenceRanges.map(r => {
+                    const gRaw = String(r.gender || 'Both').trim();
+                    const gender = ['Male', 'Female', 'Both', 'Other', 'Any', 'MALE', 'FEMALE', 'BOTH'].includes(gRaw) ? gRaw : 'Both';
+                    return {
+                        ...(r._id ? { _id: r._id } : {}),
+                        minAge: r.minAge !== '' && r.minAge != null ? Number(r.minAge) : 0,
+                        maxAge: r.maxAge !== '' && r.maxAge != null ? Number(r.maxAge) : 120,
+                        ageUnit: ['Days', 'Months', 'Years'].includes(r.ageUnit) ? r.ageUnit : 'Years',
+                        ageBracketLabel: String(r.ageBracketLabel || '').trim(),
+                        gender,
+                        normalMin: r.normalMin !== null && r.normalMin !== undefined && r.normalMin !== '' ? Number(r.normalMin) : null,
+                        normalMax: r.normalMax !== null && r.normalMax !== undefined && r.normalMax !== '' ? Number(r.normalMax) : null,
+                        criticalLow: r.criticalLow !== null && r.criticalLow !== undefined && r.criticalLow !== '' ? Number(r.criticalLow) : null,
+                        criticalHigh: r.criticalHigh !== null && r.criticalHigh !== undefined && r.criticalHigh !== '' ? Number(r.criticalHigh) : null,
+                        unit: String(r.unit || p.unit || '').trim(),
+                        interpretationNotes: String(r.interpretationNotes || '')
+                    };
+                }) : [],
+                isActive: p.isActive !== false
+            };
+        };
 
+        // Validate parameter reference ranges
+        const validatedParams = (parameters || []).map(normalizeParamPayload);
+
+        const summaryVal = String(referenceSummary !== undefined ? referenceSummary : (description || '')).trim();
         const newTest = new LabTest({
             name: finalName,
             testName: finalName,
@@ -184,7 +210,8 @@ router.post('/tests', requireManageMaster, async (req, res) => {
             shortName: String(shortName || '').trim(),
             department: String(department || 'General Pathology').trim(),
             category: String(category || 'General').trim(),
-            description: String(description || '').trim(),
+            description: String(description || summaryVal || '').trim(),
+            referenceSummary: summaryVal,
             specimenType: String(specimenType || 'Whole Blood').trim(),
             containerType: String(containerType || 'EDTA Tube').trim(),
             requiredVolume: String(requiredVolume || '2-3 ml').trim(),
@@ -278,32 +305,57 @@ router.put('/tests/:id', requireManageMaster, async (req, res) => {
         }
 
         if (Array.isArray(parameters)) {
-            test.parameters = parameters.map((p, idx) => ({
-                _id: p._id || new mongoose.Types.ObjectId(),
-                parameterName: String(p.parameterName || '').trim(),
-                parameterCode: String(p.parameterCode || '').trim().toUpperCase() || `P_${idx + 1}`,
-                unit: String(p.unit || '').trim(),
-                dataType: ['Numeric', 'Text', 'Choice'].includes(p.dataType) ? p.dataType : 'Numeric',
-                decimalPlaces: Number(p.decimalPlaces) || 0,
-                displayOrder: Number(p.displayOrder) || (idx + 1),
-                isRequired: p.isRequired !== false,
-                defaultValue: String(p.defaultValue || ''),
-                choices: Array.isArray(p.choices) ? p.choices.filter(Boolean) : [],
-                referenceRanges: Array.isArray(p.referenceRanges) ? p.referenceRanges.map(r => ({
-                    _id: r._id || new mongoose.Types.ObjectId(),
-                    minAge: Number(r.minAge) || 0,
-                    maxAge: Number(r.maxAge) || 120,
-                    ageUnit: ['Days', 'Months', 'Years'].includes(r.ageUnit) ? r.ageUnit : 'Years',
-                    gender: ['Male', 'Female', 'Other', 'Any'].includes(r.gender) ? r.gender : 'Any',
-                    normalMin: r.normalMin !== null && r.normalMin !== undefined && r.normalMin !== '' ? Number(r.normalMin) : null,
-                    normalMax: r.normalMax !== null && r.normalMax !== undefined && r.normalMax !== '' ? Number(r.normalMax) : null,
-                    criticalLow: r.criticalLow !== null && r.criticalLow !== undefined && r.criticalLow !== '' ? Number(r.criticalLow) : null,
-                    criticalHigh: r.criticalHigh !== null && r.criticalHigh !== undefined && r.criticalHigh !== '' ? Number(r.criticalHigh) : null,
-                    unit: String(r.unit || p.unit || '').trim(),
-                    interpretationNotes: String(r.interpretationNotes || '')
-                })) : [],
-                isActive: p.isActive !== false
-            }));
+            test.parameters = parameters.map((p, idx) => {
+                const rawRt = String(p.resultType || p.dataType || 'NUMERIC').trim().toUpperCase();
+                const resultType = ['NUMERIC', 'TEXT', 'QUALITATIVE', 'DROPDOWN', 'BOOLEAN'].includes(rawRt)
+                    ? rawRt
+                    : (rawRt === 'CHOICE' ? 'DROPDOWN' : 'NUMERIC');
+                const dataType = resultType === 'NUMERIC'
+                    ? 'Numeric'
+                    : (['QUALITATIVE', 'DROPDOWN', 'BOOLEAN'].includes(resultType) ? 'Choice' : 'Text');
+                let choices = Array.isArray(p.choices) ? p.choices.map(c => String(c).trim()).filter(Boolean) : [];
+                if (resultType === 'QUALITATIVE' && choices.length === 0) {
+                    choices = ['Negative', 'Positive', 'Non-Reactive', 'Reactive'];
+                } else if (resultType === 'BOOLEAN' && choices.length === 0) {
+                    choices = ['No', 'Yes'];
+                }
+                return {
+                    _id: p._id || new mongoose.Types.ObjectId(),
+                    parameterName: String(p.parameterName || '').trim(),
+                    parameterCode: String(p.parameterCode || '').trim().toUpperCase() || `P_${idx + 1}`,
+                    unit: String(p.unit || '').trim(),
+                    dataType,
+                    resultType,
+                    decimalPlaces: Number(p.decimalPlaces) || 0,
+                    displayOrder: Number(p.displayOrder) || (idx + 1),
+                    isRequired: p.isRequired !== false,
+                    defaultValue: String(p.defaultValue || ''),
+                    choices,
+                    referenceRanges: Array.isArray(p.referenceRanges) ? p.referenceRanges.map(r => {
+                        const gRaw = String(r.gender || 'Both').trim();
+                        const gender = ['Male', 'Female', 'Both', 'Other', 'Any', 'MALE', 'FEMALE', 'BOTH'].includes(gRaw) ? gRaw : 'Both';
+                        return {
+                            _id: r._id || new mongoose.Types.ObjectId(),
+                            minAge: r.minAge !== '' && r.minAge != null ? Number(r.minAge) : 0,
+                            maxAge: r.maxAge !== '' && r.maxAge != null ? Number(r.maxAge) : 120,
+                            ageUnit: ['Days', 'Months', 'Years'].includes(r.ageUnit) ? r.ageUnit : 'Years',
+                            ageBracketLabel: String(r.ageBracketLabel || '').trim(),
+                            gender,
+                            normalMin: r.normalMin !== null && r.normalMin !== undefined && r.normalMin !== '' ? Number(r.normalMin) : null,
+                            normalMax: r.normalMax !== null && r.normalMax !== undefined && r.normalMax !== '' ? Number(r.normalMax) : null,
+                            criticalLow: r.criticalLow !== null && r.criticalLow !== undefined && r.criticalLow !== '' ? Number(r.criticalLow) : null,
+                            criticalHigh: r.criticalHigh !== null && r.criticalHigh !== undefined && r.criticalHigh !== '' ? Number(r.criticalHigh) : null,
+                            unit: String(r.unit || p.unit || '').trim(),
+                            interpretationNotes: String(r.interpretationNotes || '')
+                        };
+                    }) : [],
+                    isActive: p.isActive !== false
+                };
+            });
+        }
+        if (req.body.referenceSummary !== undefined) {
+            test.referenceSummary = String(req.body.referenceSummary || '').trim();
+            if (!req.body.description) test.description = test.referenceSummary;
         }
 
         test.updatedBy = req.user._id;

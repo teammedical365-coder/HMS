@@ -4,6 +4,7 @@
  * Routes by path SUFFIX (ABDM sends the same callback under several prefixes).
  * Includes a recovery worker so a restart never loses a callback.
  */
+const mongoose = require('mongoose');
 const AbdmInbox = require('../../models/abdmInbox.model');
 const Hospital = require('../../models/hospital.model');
 const hip = require('./hip.service');
@@ -72,7 +73,10 @@ async function processInbox(id) {
 
 /** Call once from server.js after the DB connects. */
 function startInboxWorker({ intervalMs = 30000 } = {}) {
+    let running = false;
     const timer = setInterval(async () => {
+        if (running || mongoose.connection.readyState !== 1) return;
+        running = true;
         try {
             const now = Date.now();
             // free callbacks stuck in PROCESSING (crash mid-flight)
@@ -90,6 +94,8 @@ function startInboxWorker({ intervalMs = 30000 } = {}) {
             for (const d of due) await processInbox(d._id);
         } catch (err) {
             console.error('[ABDM] inbox worker error:', err.message);
+        } finally {
+            running = false;
         }
     }, intervalMs);
     if (timer.unref) timer.unref();

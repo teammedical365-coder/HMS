@@ -48,7 +48,14 @@ const verifyReportAccess = (req, res, next) => {
     return res.status(403).json({ success: false, message: 'Access denied: Insufficient report permissions' });
   }
 
-  req.hospitalId = req.user.hospitalId || req.headers['x-hospital-id'] || null;
+  const isCentral = roleName === 'centraladmin' || roleName === 'superadmin';
+  req.hospitalId = isCentral
+    ? (req.user.hospitalId || req.headers['x-hospital-id'] || null)
+    : (req.user.hospitalId || (req.tenant ? req.tenant._id : null));
+
+  if (!req.hospitalId && !isCentral) {
+    return res.status(403).json({ success: false, message: 'Hospital tenant context required' });
+  }
   next();
 };
 
@@ -58,7 +65,8 @@ const verifyApprovalPermission = (req, res, next) => {
   const roleName = String(roleData?.name || user.role || '').toLowerCase();
   const perms = roleData?.permissions || [];
 
-  const canApprove = (
+  const isPureTechnician = roleName.includes('tech') && !roleName.includes('pathologist') && !roleName.includes('admin') && !perms.includes('*');
+  const canApprove = !isPureTechnician && (
     perms.includes('*') ||
     roleName.includes('admin') ||
     roleName.includes('pathologist') ||
@@ -123,6 +131,8 @@ async function resolveHospitalPdfBranding(hospitalId, template = null) {
   tplObj.hospitalHeader = {
     ...tplHeader,
     name: hosp?.branding?.appName || hosp?.name || tplHeader.name || 'Medical 365',
+    logoUrl: hosp?.branding?.logoUrl || hosp?.branding?.logo || hosp?.logo || tplHeader.logoUrl || '',
+    websiteUrl: hosp?.branding?.websiteUrl || hosp?.website || '',
     tagline: hosp?.branding?.tagline || tplHeader.tagline || 'Diagnostic Pathology & Laboratory Services',
     address: hospAddress || tplHeader.address || '',
     phone: hosp?.phone || tplHeader.phone || '',
@@ -616,22 +626,32 @@ router.get('/:id/preview', async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid report ID format' });
     }
-    const report = await LabReport.findOne({
-      _id: req.params.id,
-      hospitalId: req.hospitalId
-    }).lean();
+    const roleLower = String(req.user?._roleData?.name || req.user?.role || '').toLowerCase();
+    const isCentral = roleLower === 'centraladmin' || roleLower === 'superadmin';
+    const report = await LabReport.findOne(
+      req.hospitalId ? { _id: req.params.id, hospitalId: req.hospitalId } : (isCentral ? { _id: req.params.id } : { _id: req.params.id, hospitalId: req.hospitalId })
+    ).lean();
 
     if (!report) {
       return res.status(404).json({ success: false, message: 'Lab report not found' });
     }
 
-    const template = await LabReportTemplate.findOne({
-      hospitalId: req.hospitalId,
-      isDefault: true
-    }).lean();
-    const mergedTemplate = await resolveHospitalPdfBranding(req.hospitalId, template);
+    if (roleLower.includes('reception') && report.reportStatus !== 'RELEASED') {
+      return res.status(403).json({ success: false, message: 'Only released diagnostic reports can be accessed by front desk.' });
+    }
 
-    const pdfBuffer = await generateReportPDF(report, mergedTemplate);
+    const effHospId = report.hospitalId || req.hospitalId;
+    const template = effHospId ? await LabReportTemplate.findOne({
+      hospitalId: effHospId,
+      isDefault: true
+    }).lean() : null;
+    const mergedTemplate = await resolveHospitalPdfBranding(effHospId, template);
+
+    const renderSource = (report.reportStatus === 'RELEASED' && report.finalizedSnapshot)
+      ? { ...report, ...report.finalizedSnapshot, reportStatus: report.reportStatus, reportNumber: report.reportNumber }
+      : report;
+
+    const pdfBuffer = await generateReportPDF(renderSource, mergedTemplate);
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${report.reportNumber || 'Report'}.pdf"`);
@@ -651,22 +671,39 @@ router.get('/:id/download', async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid report ID format' });
     }
-    const report = await LabReport.findOne({
-      _id: req.params.id,
-      hospitalId: req.hospitalId
-    });
+    const roleLower = String(req.user?._roleData?.name || req.user?.role || '').toLowerCase();
+    const isCentral = roleLower === 'centraladmin' || roleLower === 'superadmin';
+    const report = await LabReport.findOne(
+      req.hospitalId ? { _id: req.params.id, hospitalId: req.hospitalId } : (isCentral ? { _id: req.params.id } : { _id: req.params.id, hospitalId: req.hospitalId })
+    );
 
     if (!report) {
       return res.status(404).json({ success: false, message: 'Lab report not found' });
     }
 
-    const template = await LabReportTemplate.findOne({
-      hospitalId: req.hospitalId,
-      isDefault: true
-    }).lean();
-    const mergedTemplate = await resolveHospitalPdfBranding(req.hospitalId, template);
+    if (!['APPROVED', 'RELEASED', 'SUPERSEDED'].includes(report.reportStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Only Pathologist-approved or released diagnostic reports can be downloaded as official PDFs.'
+      });
+    }
+    if (roleLower.includes('reception') && report.reportStatus !== 'RELEASED') {
+      return res.status(403).json({ success: false, message: 'Front desk may only download officially released diagnostic reports.' });
+    }
 
-    const pdfBuffer = await generateReportPDF(report.toObject(), mergedTemplate);
+    const effHospId = report.hospitalId || req.hospitalId;
+    const template = effHospId ? await LabReportTemplate.findOne({
+      hospitalId: effHospId,
+      isDefault: true
+    }).lean() : null;
+    const mergedTemplate = await resolveHospitalPdfBranding(effHospId, template);
+
+    const plainReport = report.toObject();
+    const renderSource = (report.reportStatus === 'RELEASED' && plainReport.finalizedSnapshot)
+      ? { ...plainReport, ...plainReport.finalizedSnapshot, reportStatus: plainReport.reportStatus, reportNumber: plainReport.reportNumber }
+      : plainReport;
+
+    const pdfBuffer = await generateReportPDF(renderSource, mergedTemplate);
 
     // Increment download metrics
     report.downloadCount = (report.downloadCount || 0) + 1;
@@ -757,16 +794,95 @@ router.post('/:id/approve', verifyApprovalPermission, async (req, res) => {
       });
     }
 
+    const { clinicalFindings = '', qualityNotes = '', authorizationConfirmed = true } = req.body || {};
+    const effectiveFindings = String(clinicalFindings || report.overallInterpretation || report.clinicalNotes || '').trim();
+    if (!effectiveFindings) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pathologist Clinical Findings & Interpretation is required before approving and signing.'
+      });
+    }
+    if (authorizationConfirmed === false) {
+      return res.status(400).json({
+        success: false,
+        message: 'Consultant Pathologist Authorization confirmation is required.'
+      });
+    }
+
+    // Verify all analytes across tests are complete
+    for (const testItem of (report.tests || [])) {
+      for (const param of (testItem.parameters || [])) {
+        if (param.enteredValue == null || String(param.enteredValue).trim() === '') {
+          return res.status(400).json({
+            success: false,
+            message: `Analyte "${param.parameterName}" in "${testItem.testName}" is incomplete and cannot be approved.`
+          });
+        }
+      }
+    }
+
+    // Enforce independent sign-off against underlying LabTestResults
+    const testResultIds = (report.tests || []).map((t) => t.testResultId).filter(Boolean);
+    const liveResults = testResultIds.length > 0
+      ? await LabTestResult.find({ _id: { $in: testResultIds }, hospitalId: req.hospitalId })
+      : [];
+    const roleData = req.user._roleData;
+    const roleName = String(roleData?.name || req.user.role || '').toLowerCase();
+    const perms = roleData?.permissions || [];
+    const isAdmin = perms.includes('*') || roleName.includes('admin') || roleName === 'superadmin';
+
+    for (const lr of liveResults) {
+      const sameUser = (lr.enteredBy && String(lr.enteredBy) === String(req.user._id))
+        || (lr.submittedBy && String(lr.submittedBy) === String(req.user._id));
+      if (sameUser && !isAdmin) {
+        return res.status(403).json({
+          success: false,
+          message: 'Clinical Safety Violation: Submitting technician cannot approve their own diagnostic results.'
+        });
+      }
+    }
+
+    const cleanQualityNotes = String(qualityNotes || report.qualityNotes || '').trim();
+    const now = new Date();
+
+    // Mark all linked LabTestResults VERIFIED with Pathologist attribution
+    for (const lr of liveResults) {
+      if (lr.resultStatus !== 'VERIFIED') {
+        lr.resultStatus = 'VERIFIED';
+        lr.verifiedBy = req.user._id;
+        lr.verifiedByName = req.user.name || 'Pathologist';
+        lr.verifiedAt = now;
+        lr.clinicalFindings = effectiveFindings;
+        lr.qualityNotes = cleanQualityNotes;
+        lr.overallRemarks = effectiveFindings;
+        if (cleanQualityNotes) lr.clinicalNotes = cleanQualityNotes;
+        await lr.save();
+      }
+    }
+
+    const prevStatus = report.reportStatus;
+    report.overallInterpretation = effectiveFindings;
+    report.clinicalNotes = effectiveFindings;
+    report.qualityNotes = cleanQualityNotes;
     report.reportStatus = 'APPROVED';
+    report.reviewedBy = report.reviewedBy || req.user._id;
+    report.reviewedByName = report.reviewedByName || req.user.name || 'Pathologist';
+    report.reviewedAt = report.reviewedAt || now;
     report.approvedBy = req.user._id;
     report.approvedByName = req.user.name || 'Pathologist';
-    report.approvedAt = new Date();
+    report.approvedAt = now;
+    report.tests = (report.tests || []).map((t) => ({
+      ...(t.toObject ? t.toObject() : t),
+      verifiedAt: t.verifiedAt || now,
+      verifiedBy: t.verifiedBy || req.user._id,
+      verifiedByName: t.verifiedByName || req.user.name || 'Pathologist'
+    }));
     report.auditHistory.push({
       action: 'APPROVED',
       performedBy: req.user._id,
       performedByName: req.user.name || 'Pathologist',
-      timestamp: new Date(),
-      details: { previousStatus: report.reportStatus }
+      timestamp: now,
+      details: { previousStatus: prevStatus, authorizationConfirmed: true }
     });
 
     await report.save();
@@ -827,6 +943,23 @@ router.post('/:id/reject', verifyApprovalPermission, async (req, res) => {
 
     await report.save();
 
+    // Sync underlying LabTestResults back to REJECTED so technician can correct and re-push
+    const testResultIds = (report.tests || []).map((t) => t.testResultId).filter(Boolean);
+    if (testResultIds.length > 0) {
+      await LabTestResult.updateMany(
+        { _id: { $in: testResultIds }, hospitalId: req.hospitalId, resultStatus: { $ne: 'VERIFIED' } },
+        {
+          $set: {
+            resultStatus: 'REJECTED',
+            rejectionReason: reason.trim(),
+            rejectedBy: req.user._id,
+            rejectedByName: req.user.name || 'Pathologist',
+            rejectedAt: new Date()
+          }
+        }
+      ).catch(() => {});
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Report rejected and returned to technician with remarks',
@@ -853,24 +986,53 @@ router.post('/:id/release', verifyApprovalPermission, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Lab report not found' });
     }
 
-    if (report.reportStatus !== 'APPROVED' && report.reportStatus !== 'UNDER_REVIEW' && report.reportStatus !== 'GENERATED') {
+    if (report.reportStatus !== 'APPROVED' || !report.approvedBy) {
       return res.status(400).json({
         success: false,
-        message: `Report in status ${report.reportStatus} cannot be released.`
+        message: `Cannot release report in status "${report.reportStatus}". Pathologist Approval & Sign-Off must be completed first.`
       });
     }
 
-    // Verify results are still valid in DB
+    if (!String(report.overallInterpretation || report.clinicalNotes || '').trim()
+      && !(report.tests || []).some((t) => String(t.overallRemarks || '').trim())) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot release report: Clinical Findings & Interpretation must be recorded prior to release.'
+      });
+    }
+
+    for (const testItem of (report.tests || [])) {
+      for (const param of (testItem.parameters || [])) {
+        if (param.enteredValue == null || String(param.enteredValue).trim() === '') {
+          return res.status(400).json({
+            success: false,
+            message: `Cannot release report: Parameter "${param.parameterName}" has an empty value.`
+          });
+        }
+      }
+    }
+
+    // Verify linked test results belong to same hospital/patient and are VERIFIED
     const testResultIds = report.tests.map(t => t.testResultId).filter(Boolean);
     if (testResultIds.length > 0) {
-      const liveResults = await LabTestResult.find({ _id: { $in: testResultIds } }).lean();
+      const liveResults = await LabTestResult.find({ _id: { $in: testResultIds }, hospitalId: req.hospitalId }).lean();
+      if (liveResults.length !== testResultIds.length) {
+        return res.status(400).json({
+          success: false,
+          message: 'Cannot release report: Linked result tenant ownership validation failed.'
+        });
+      }
       const nonVerified = liveResults.filter(r => r.resultStatus !== 'VERIFIED');
       if (nonVerified.length > 0) {
         return res.status(400).json({
           success: false,
-          message: 'Cannot release report: One or more test results have been unverified or modified.'
+          message: 'Cannot release report: One or more test results have not been verified by Pathologist.'
         });
       }
+    }
+
+    if (!report.reportNumber) {
+      report.reportNumber = await getNextReportNumber(report.hospitalId);
     }
 
     // Generate or ensure patient access token
@@ -880,17 +1042,32 @@ router.post('/:id/release', verifyApprovalPermission, async (req, res) => {
     expiresAt.setDate(expiresAt.getDate() + 30);
     report.accessTokenExpiresAt = expiresAt;
 
+    const releaseNow = new Date();
     report.reportStatus = 'RELEASED';
     report.releasedBy = req.user._id;
     report.releasedByName = req.user.name || 'Pathologist';
-    report.releasedAt = new Date();
+    report.releasedAt = releaseNow;
 
-    // Auto-approve if not explicitly set
-    if (!report.approvedBy) {
-      report.approvedBy = req.user._id;
-      report.approvedByName = req.user.name || 'Pathologist';
-      report.approvedAt = new Date();
-    }
+    // Persist immutable diagnostic snapshot on official clinical release
+    const reportObj = report.toObject();
+    report.finalizedSnapshot = {
+      reportNumber: reportObj.reportNumber,
+      orderNumber: reportObj.orderNumber,
+      hospitalId: reportObj.hospitalId,
+      department: reportObj.department,
+      reportType: reportObj.reportType,
+      revisionNumber: reportObj.revisionNumber || 1,
+      patientSnapshot: reportObj.patientSnapshot,
+      referringDoctor: reportObj.referringDoctor,
+      tests: reportObj.tests,
+      overallInterpretation: reportObj.overallInterpretation,
+      clinicalNotes: reportObj.clinicalNotes,
+      qualityNotes: reportObj.qualityNotes || '',
+      approvedByName: reportObj.approvedByName,
+      approvedAt: reportObj.approvedAt,
+      releasedByName: report.releasedByName,
+      releasedAt: releaseNow
+    };
 
     report.auditHistory.push({
       action: 'RELEASED',

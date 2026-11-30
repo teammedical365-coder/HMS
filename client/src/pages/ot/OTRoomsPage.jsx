@@ -1,21 +1,25 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { FiBox, FiClock, FiActivity, FiCheckCircle, FiAlertTriangle, FiEye, FiCalendar } from 'react-icons/fi';
+import { Link } from 'react-router-dom';
+import { FiBox, FiClock, FiActivity, FiCheckCircle, FiAlertTriangle } from 'react-icons/fi';
 import { otAPI } from '../../utils/api';
+import { useAuth } from '../../store/hooks';
 import socket from '../../utils/socket';
 import OTHeader from './OTHeader';
 import { SurgeryDetailsModal } from './OTModals';
 
 const OTRoomsPage = () => {
+    const { user } = useAuth();
+    const roleClean = String(user?.role || '').toLowerCase().replace(/\s+/g, '');
+    const isHospitalAdmin = ['hospitaladmin', 'centraladmin', 'superadmin', 'admin'].includes(roleClean);
+
     const [rooms, setRooms] = useState([]);
-    const [summary, setSummary] = useState({ available: 0, inOt: 0, delayed: 0, scheduled: 0, total: 0 });
+    const [summary, setSummary] = useState({ available: 0, inOt: 0, delayed: 0, scheduled: 0, maintenance: 0, total: 0 });
     const [loading, setLoading] = useState(true);
     const [lastUpdated, setLastUpdated] = useState(null);
 
-    // Filters & Search
     const [searchQuery, setSearchQuery] = useState('');
-    const [activeFilter, setActiveFilter] = useState('ALL'); // ALL, AVAILABLE, SCHEDULED, IN_OT, DELAYED, MAINTENANCE
+    const [activeFilter, setActiveFilter] = useState('ALL');
 
-    // Modals
     const [selectedSurgery, setSelectedSurgery] = useState(null);
     const [showDetailsModal, setShowDetailsModal] = useState(false);
 
@@ -53,10 +57,13 @@ const OTRoomsPage = () => {
         if (searchQuery) {
             const q = searchQuery.toLowerCase();
             const rName = (r.name || '').toLowerCase();
+            const rCode = (r.roomNumber || '').toLowerCase();
+            const rType = (r.roomType || '').toLowerCase();
+            const rDept = (r.department || '').toLowerCase();
             const proc = (r.currentSurgery?.procedure || r.nextSurgery?.procedure || '').toLowerCase();
             const sName = (r.currentSurgery?.surgeon || '').toLowerCase();
             const pName = (r.currentSurgery?.patientName || '').toLowerCase();
-            if (!rName.includes(q) && !proc.includes(q) && !sName.includes(q) && !pName.includes(q)) {
+            if (!rName.includes(q) && !rCode.includes(q) && !rType.includes(q) && !rDept.includes(q) && !proc.includes(q) && !sName.includes(q) && !pName.includes(q)) {
                 return false;
             }
         }
@@ -66,7 +73,7 @@ const OTRoomsPage = () => {
         if (activeFilter === 'SCHEDULED') return st === 'SCHEDULED';
         if (activeFilter === 'IN_OT') return st === 'IN OT' || st === 'IN_OT';
         if (activeFilter === 'DELAYED') return st === 'DELAYED';
-        if (activeFilter === 'MAINTENANCE') return st === 'MAINTENANCE' || st === 'UNAVAILABLE';
+        if (activeFilter === 'MAINTENANCE') return ['MAINTENANCE', 'UNAVAILABLE', 'INACTIVE'].includes(st);
 
         return true;
     });
@@ -74,8 +81,8 @@ const OTRoomsPage = () => {
     return (
         <div style={{ maxWidth: '1440px', margin: '0 auto', padding: '16px', fontFamily: "'Inter', sans-serif" }}>
             <OTHeader
-                title="OT Rooms & Live Suite Board"
-                subtitle="Live status, capacity, intraoperative monitoring, and real-time equipment allocation for all OT suites."
+                title="OT Rooms Live Suite Board"
+                subtitle="Monitor real-time surgical occupancy, active procedures, and upcoming queued cases across Operation Theatre suites."
                 lastUpdated={lastUpdated}
                 loading={loading}
                 onRefresh={fetchRoomsData}
@@ -88,8 +95,8 @@ const OTRoomsPage = () => {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '14px', marginBottom: '20px' }}>
                 <div style={{ background: '#fff', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <div>
-                        <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 700, textTransform: 'uppercase' }}>Total Rooms</div>
-                        <div style={{ fontSize: '1.6rem', fontWeight: 800, color: '#0f172a' }}>{rooms.length}</div>
+                        <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 700, textTransform: 'uppercase' }}>Active OT Suites</div>
+                        <div style={{ fontSize: '1.6rem', fontWeight: 800, color: '#0f172a' }}>{summary.total}</div>
                     </div>
                     <FiBox style={{ fontSize: '1.8rem', color: '#64748b' }} />
                 </div>
@@ -104,7 +111,7 @@ const OTRoomsPage = () => {
 
                 <div style={{ background: '#fef2f2', padding: '16px', borderRadius: '12px', border: '1px solid #fecaca', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <div>
-                        <div style={{ fontSize: '0.78rem', color: '#991b1b', fontWeight: 700, textTransform: 'uppercase' }}>In OT (Active)</div>
+                        <div style={{ fontSize: '0.78rem', color: '#991b1b', fontWeight: 700, textTransform: 'uppercase' }}>In OT (Occupied)</div>
                         <div style={{ fontSize: '1.6rem', fontWeight: 800, color: '#b91c1c' }}>{summary.inOt}</div>
                     </div>
                     <FiActivity style={{ fontSize: '1.8rem', color: '#ef4444' }} />
@@ -128,101 +135,141 @@ const OTRoomsPage = () => {
             </div>
 
             {/* Filter Tabs */}
-            <div style={{ background: '#fff', padding: '14px 18px', borderRadius: '12px', border: '1px solid #e2e8f0', marginBottom: '20px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {[
-                    { id: 'ALL', label: `All Rooms (${rooms.length})` },
-                    { id: 'AVAILABLE', label: `Available (${summary.available})` },
-                    { id: 'IN_OT', label: `In OT (${summary.inOt})` },
-                    { id: 'SCHEDULED', label: `Scheduled (${summary.scheduled})` },
-                    { id: 'DELAYED', label: `Delayed (${summary.delayed})` },
-                    { id: 'MAINTENANCE', label: 'Maintenance' }
-                ].map(f => (
-                    <button
-                        key={f.id}
-                        onClick={() => setActiveFilter(f.id)}
-                        style={{
-                            padding: '8px 16px',
-                            borderRadius: '8px',
-                            fontSize: '0.85rem',
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                            border: 'none',
-                            background: activeFilter === f.id ? '#0f172a' : '#f1f5f9',
-                            color: activeFilter === f.id ? '#ffffff' : '#475569',
-                            transition: 'all 0.2s'
-                        }}
+            <div style={{ background: '#fff', padding: '14px 18px', borderRadius: '12px', border: '1px solid #e2e8f0', marginBottom: '20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    {[
+                        { id: 'ALL', label: `All Rooms (${rooms.length})` },
+                        { id: 'AVAILABLE', label: `Available (${summary.available})` },
+                        { id: 'IN_OT', label: `In OT (${summary.inOt})` },
+                        { id: 'SCHEDULED', label: `Scheduled (${summary.scheduled})` },
+                        { id: 'DELAYED', label: `Delayed (${summary.delayed})` },
+                        { id: 'MAINTENANCE', label: `Maintenance / Inactive (${summary.maintenance || 0})` }
+                    ].map(f => (
+                        <button
+                            key={f.id}
+                            onClick={() => setActiveFilter(f.id)}
+                            style={{
+                                padding: '8px 16px',
+                                borderRadius: '8px',
+                                fontSize: '0.85rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                border: 'none',
+                                background: activeFilter === f.id ? '#0f172a' : '#f1f5f9',
+                                color: activeFilter === f.id ? '#ffffff' : '#475569'
+                            }}
+                        >
+                            {f.label}
+                        </button>
+                    ))}
+                </div>
+
+                {isHospitalAdmin && (
+                    <Link
+                        to="/hospitaladmin?tab=otrooms"
+                        style={{ padding: '8px 14px', background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '0.82rem', fontWeight: 700, textDecoration: 'none' }}
                     >
-                        {f.label}
-                    </button>
-                ))}
+                        Manage OT Rooms in Hospital Admin →
+                    </Link>
+                )}
             </div>
 
             {/* Room Grid */}
             {filteredRooms.length === 0 ? (
                 <div style={{ background: '#fff', borderRadius: '14px', border: '1px solid #e2e8f0', padding: '60px 20px', textAlign: 'center', color: '#64748b' }}>
                     <FiBox style={{ fontSize: '3rem', color: '#cbd5e1', marginBottom: '12px' }} />
-                    <h3 style={{ margin: '0 0 6px', color: '#1e293b', fontSize: '1.2rem' }}>No OT Rooms Match Filter</h3>
-                    <p style={{ margin: 0, fontSize: '0.9rem', color: '#94a3b8' }}>
-                        Try changing your filter or search query.
+                    <h3 style={{ margin: '0 0 6px', color: '#1e293b', fontSize: '1.2rem' }}>
+                        {rooms.length === 0 ? 'No OT Rooms Configured Yet' : 'No OT Rooms Match Filter'}
+                    </h3>
+                    <p style={{ margin: '0 0 16px', fontSize: '0.9rem', color: '#94a3b8' }}>
+                        {rooms.length === 0
+                            ? 'OT Rooms are added and managed exclusively by Hospital Admin under Hospital Admin → OT Rooms.'
+                            : 'Try changing your filter or search query.'}
                     </p>
+                    {rooms.length === 0 && isHospitalAdmin && (
+                        <Link
+                            to="/hospitaladmin?tab=otrooms"
+                            style={{ padding: '10px 20px', background: '#7c3aed', color: '#fff', borderRadius: '10px', fontSize: '0.9rem', fontWeight: 700, textDecoration: 'none', display: 'inline-block' }}
+                        >
+                            Open Hospital Admin → OT Rooms
+                        </Link>
+                    )}
                 </div>
             ) : (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '18px' }}>
                     {filteredRooms.map(room => {
-                        const isOccupied = room.status === 'In OT' || room.status === 'IN_OT';
-                        const isAvailable = room.status === 'Available' || room.status === 'AVAILABLE';
-                        const isDelayed = room.status === 'Delayed';
-                        const isScheduled = room.status === 'Scheduled';
+                        const st = (room.status || '').toUpperCase();
+                        const isOccupied = st === 'IN OT' || st === 'IN_OT';
+                        const isAvailable = st === 'AVAILABLE';
+                        const isDelayed = st === 'DELAYED';
+                        const isInactive = room.isActive === false || st === 'INACTIVE';
+                        const isMaint = st === 'MAINTENANCE' || st === 'UNAVAILABLE';
 
                         return (
                             <div
                                 key={room._id}
                                 style={{
-                                    background: isOccupied ? '#fff5f5' : (isAvailable ? '#fafffd' : '#ffffff'),
+                                    background: isInactive ? '#f8fafc' : (isOccupied ? '#fff5f5' : (isAvailable ? '#fafffd' : '#ffffff')),
                                     borderRadius: '14px',
                                     border: `1.5px solid ${isOccupied ? '#fca5a5' : (isAvailable ? '#86efac' : (isDelayed ? '#fde68a' : '#cbd5e1'))}`,
+                                    opacity: isInactive ? 0.8 : 1,
                                     boxShadow: isOccupied ? '0 4px 12px rgba(239,68,68,0.1)' : '0 2px 5px rgba(0,0,0,0.03)',
                                     padding: '20px',
                                     display: 'flex',
                                     flexDirection: 'column',
-                                    justifyContent: 'space-between',
-                                    position: 'relative'
+                                    justifyContent: 'space-between'
                                 }}
                             >
                                 <div>
-                                    {/* Header: Room Name + Status Badge */}
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px', gap: '8px' }}>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                             <span style={{ fontSize: '1.4rem' }}>🚪</span>
                                             <div>
-                                                <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: '#0f172a' }}>
-                                                    {room.name}
-                                                </h3>
-                                                <span style={{ fontSize: '0.78rem', color: '#64748b' }}>
-                                                    {room.roomType || 'General OT Suite'}
-                                                </span>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                                    <h3 style={{ margin: 0, fontSize: '1.12rem', fontWeight: 800, color: '#0f172a' }}>
+                                                        {room.name}
+                                                    </h3>
+                                                    {room.roomNumber && (
+                                                        <span style={{ fontSize: '0.72rem', fontWeight: 700, background: '#f1f5f9', color: '#475569', padding: '2px 6px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
+                                                            {room.roomNumber}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div style={{ fontSize: '0.78rem', color: '#64748b', marginTop: '2px' }}>
+                                                    {room.roomType || 'General OT'} • {room.department || 'General Surgery'}
+                                                    {room.location ? ` • 📍 ${room.location}` : ''}
+                                                </div>
                                             </div>
                                         </div>
 
                                         <span style={{
                                             padding: '4px 12px',
                                             borderRadius: '16px',
-                                            fontSize: '0.78rem',
+                                            fontSize: '0.75rem',
                                             fontWeight: 800,
-                                            background: isOccupied ? '#fee2e2' : (isAvailable ? '#dcfce7' : (isDelayed ? '#fef3c7' : '#eff6ff')),
-                                            color: isOccupied ? '#b91c1c' : (isAvailable ? '#15803d' : (isDelayed ? '#b45309' : '#1d4ed8')),
-                                            border: `1px solid ${isOccupied ? '#fca5a5' : (isAvailable ? '#bbf7d0' : (isDelayed ? '#fde68a' : '#bfdbfe'))}`
+                                            background: isOccupied ? '#fee2e2' : (isAvailable ? '#dcfce7' : (isDelayed ? '#fef3c7' : (isMaint || isInactive ? '#f1f5f9' : '#eff6ff'))),
+                                            color: isOccupied ? '#b91c1c' : (isAvailable ? '#15803d' : (isDelayed ? '#b45309' : (isMaint || isInactive ? '#475569' : '#1d4ed8'))),
+                                            border: `1px solid ${isOccupied ? '#fca5a5' : (isAvailable ? '#bbf7d0' : (isDelayed ? '#fde68a' : '#cbd5e1'))}`
                                         }}>
                                             {room.status}
                                         </span>
                                     </div>
 
-                                    {/* Active In-OT Surgery Card */}
+                                    {Array.isArray(room.equipment) && room.equipment.length > 0 && (
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', marginBottom: '12px' }}>
+                                            {room.equipment.map((eq, i) => (
+                                                <span key={i} style={{ fontSize: '0.72rem', fontWeight: 600, background: '#f5f3ff', color: '#5b21b6', border: '1px solid #ddd6fe', padding: '2px 8px', borderRadius: '10px' }}>
+                                                    {eq}
+                                                </span>
+                                            ))}
+                                        </div>
+                                    )}
+
                                     {room.currentSurgery ? (
                                         <div style={{ background: '#ffffff', border: '1px solid #fecaca', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
                                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                                                 <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#dc2626', textTransform: 'uppercase' }}>
-                                                    🔴 ACTIVE SURGERY IN PROGRESS
+                                                    {isOccupied ? '🔴 ACTIVE SURGERY IN PROGRESS' : '⚠️ DELAYED SURGERY'}
                                                 </span>
                                                 {room.currentSurgery.elapsedTime && (
                                                     <span style={{ fontSize: '0.8rem', fontWeight: 800, color: '#b91c1c', background: '#fee2e2', padding: '2px 8px', borderRadius: '4px' }}>
@@ -230,16 +277,15 @@ const OTRoomsPage = () => {
                                                     </span>
                                                 )}
                                             </div>
-
                                             <div style={{ fontSize: '1rem', fontWeight: 800, color: '#0f172a' }}>
                                                 {room.currentSurgery.procedure}
                                             </div>
-
                                             <div style={{ fontSize: '0.85rem', color: '#334155', marginTop: '4px' }}>
                                                 Patient: <strong>{room.currentSurgery.patientName || 'Patient'}</strong>
                                             </div>
                                             <div style={{ fontSize: '0.82rem', color: '#64748b', marginTop: '2px' }}>
                                                 Surgeon: <strong>Dr. {(room.currentSurgery.surgeon || 'Doctor').replace(/^Dr\.?\s*/i, '')}</strong>
+                                                {room.currentSurgery.anesthesiaType ? ` • ${room.currentSurgery.anesthesiaType}` : ''}
                                             </div>
                                             {room.currentSurgery.startTime && (
                                                 <div style={{ fontSize: '0.78rem', color: '#64748b', marginTop: '4px' }}>
@@ -251,7 +297,15 @@ const OTRoomsPage = () => {
                                         <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
                                             {isAvailable ? (
                                                 <div style={{ color: '#16a34a', fontWeight: 600, fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                    <FiCheckCircle /> Available for immediate scheduling
+                                                    <FiCheckCircle /> Available for surgery scheduling
+                                                </div>
+                                            ) : isInactive ? (
+                                                <div style={{ color: '#64748b', fontSize: '0.85rem' }}>
+                                                    Inactive — excluded from surgery scheduling dropdowns.
+                                                </div>
+                                            ) : isMaint ? (
+                                                <div style={{ color: '#b45309', fontSize: '0.85rem', fontWeight: 600 }}>
+                                                    🛠️ Under Maintenance / Temporarily Unavailable
                                                 </div>
                                             ) : (
                                                 <div style={{ color: '#64748b', fontSize: '0.85rem' }}>
@@ -261,7 +315,6 @@ const OTRoomsPage = () => {
                                         </div>
                                     )}
 
-                                    {/* Next Scheduled Surgery Preview */}
                                     {room.nextSurgery && (
                                         <div style={{ fontSize: '0.82rem', color: '#475569', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '8px 12px', borderRadius: '8px', marginBottom: '12px' }}>
                                             <span style={{ fontWeight: 700, color: '#1d4ed8' }}>Next in Queue: </span>
@@ -270,27 +323,25 @@ const OTRoomsPage = () => {
                                     )}
                                 </div>
 
-                                {/* Bottom Actions */}
-                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '12px', borderTop: '1px solid #f1f5f9' }}>
-                                    {room.currentSurgery?.rawSurgery && (
+                                {room.currentSurgery?.rawSurgery && (
+                                    <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: '12px', borderTop: '1px solid #f1f5f9' }}>
                                         <button
                                             onClick={() => {
                                                 setSelectedSurgery(room.currentSurgery.rawSurgery);
                                                 setShowDetailsModal(true);
                                             }}
-                                            style={{ padding: '7px 14px', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '0.82rem', fontWeight: 700, color: '#334155', cursor: 'pointer' }}
+                                            style={{ padding: '7px 14px', background: '#0f172a', border: 'none', borderRadius: '6px', fontSize: '0.8rem', fontWeight: 700, color: '#fff', cursor: 'pointer' }}
                                         >
-                                            View Active Surgery
+                                            View Surgery
                                         </button>
-                                    )}
-                                </div>
+                                    </div>
+                                )}
                             </div>
                         );
                     })}
                 </div>
             )}
 
-            {/* Modals */}
             <SurgeryDetailsModal
                 open={showDetailsModal}
                 surgery={selectedSurgery}

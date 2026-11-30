@@ -4,7 +4,8 @@ const brandingSchema = new mongoose.Schema({
     // Identity
     appName:    { type: String, default: '' },   // e.g. "AKG Medical Suite"
     tagline:    { type: String, default: '' },   // e.g. "Caring for Every Life"
-    logoUrl:    { type: String, default: '' },   // hosted image URL
+    logoUrl:    { type: String, default: '' },   // hosted image URL (light/default)
+    darkLogoUrl:{ type: String, default: '' },   // optional dark-theme logo URL
     faviconUrl: { type: String, default: '' },
     // Color Palette
     primaryColor:    { type: String, default: '#14b8a6' }, // teal

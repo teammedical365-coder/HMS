@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { assistantAPI } from '../../utils/api';
 import toast from 'react-hot-toast';
 import './DoctorAssistantPreparation.css';
@@ -7,14 +7,16 @@ import './DoctorAssistantDashboard.css';
 import DynamicQuestionForm from '../../components/DynamicQuestionForm';
 import { MASTER_DEFAULT_QUESTION_LIBRARY, resolveDepartmentKey } from '../../config/masterQuestionLibrary';
 import {
-    FiUserCheck, FiHeart, FiActivity, FiFileText, FiBookOpen,
-    FiPaperclip, FiCheckSquare, FiSave, FiArrowLeft, FiClock,
-    FiAlertCircle, FiCheck, FiPlus, FiTrash2, FiUploadCloud
+    FiHeart, FiActivity, FiFileText, FiBookOpen,
+    FiPaperclip, FiCheckSquare, FiSave, FiArrowLeft,
+    FiAlertCircle, FiCheck, FiCheckCircle, FiPlus, FiTrash2, FiUploadCloud, FiEdit2, FiEye
 } from 'react-icons/fi';
 
 const DoctorAssistantPreparation = () => {
     const { appointmentId } = useParams();
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const [isViewOnly, setIsViewOnly] = useState(() => searchParams.get('mode') === 'view');
 
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -269,10 +271,33 @@ const DoctorAssistantPreparation = () => {
 
     // Mark Ready for Doctor
     const handleMarkReady = async () => {
+        if (isCompleted || isViewOnly) {
+            toast.error('Switch to Edit Mode to update preparation status');
+            return;
+        }
         // Quick verification of required items
-        if (!vitals.bp && !vitals.pulse && !vitals.temperature && !vitals.weight) {
+        if (!vitals.bp && !vitals.pulse && !vitals.temperature && !vitals.weight && !vitals.spo2) {
             toast.error('Please record patient vitals before marking ready for doctor');
             setActiveTab('vitals');
+            return;
+        }
+        if (!clinicalHistory.chiefComplaint || !clinicalHistory.chiefComplaint.trim()) {
+            toast.error('Please enter the Chief Complaint before marking ready for doctor');
+            setActiveTab('history');
+            return;
+        }
+
+        // Validate any required questions in active department protocol
+        const allQuestions = Object.values(effectiveDepartmentQuestions || {}).flat();
+        const missingRequired = allQuestions.find(q => {
+            if (!q || !q.required) return false;
+            const qKey = q.id || q.key || q.question;
+            const val = questionnaireAnswers?.[qKey];
+            return val === undefined || val === null || String(val).trim() === '';
+        });
+        if (missingRequired) {
+            toast.error(`Please complete required question: "${missingRequired.question || missingRequired.label || 'Required field'}"`);
+            setActiveTab('questions');
             return;
         }
 
@@ -294,7 +319,7 @@ const DoctorAssistantPreparation = () => {
                 toast.error(res.message || 'Failed to mark ready');
             }
         } catch (error) {
-            toast.error('Error updating status');
+            toast.error(error?.response?.data?.message || 'Error updating status');
         } finally {
             setMarkingReady(false);
         }
@@ -305,6 +330,7 @@ const DoctorAssistantPreparation = () => {
     const progress = preparation?.progressPercentage || 0;
     const isReady = preparation?.status === 'ready_for_doctor';
     const isCompleted = preparation?.status === 'completed' || appointment?.status === 'completed';
+    const effectiveReadOnly = isCompleted || isViewOnly;
 
     const effectiveDepartmentQuestions = useMemo(() => {
         const availableMaster = Object.keys(MASTER_DEFAULT_QUESTION_LIBRARY);
@@ -322,15 +348,45 @@ const DoctorAssistantPreparation = () => {
     const questionCategories = Object.keys(effectiveDepartmentQuestions || {});
 
     return (
-        <div className="dap-container">
+        <div className={`dap-container ${effectiveReadOnly ? 'dap-readonly-scope' : ''}`}>
+            {effectiveReadOnly && (
+                <style>{`.dap-readonly-scope .dap-form-panel input, .dap-readonly-scope .dap-form-panel textarea, .dap-readonly-scope .dap-form-panel select, .dap-readonly-scope .dap-form-panel button, .dap-readonly-scope .dap-footer-actions button { pointer-events: none; opacity: 0.72; }`}</style>
+            )}
             {/* Top Navigation & Patient Header */}
-            <div style={{ marginBottom: '16px' }}>
-                <button
-                    className="da-btn da-btn-secondary"
-                    onClick={() => navigate('/assistant/dashboard')}
-                >
-                    <FiArrowLeft /> Back to Dashboard
-                </button>
+            <div style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    <button
+                        className="da-btn da-btn-secondary"
+                        onClick={() => navigate('/assistant/queue')}
+                    >
+                        <FiArrowLeft /> Preparation Queue
+                    </button>
+                    <button
+                        className="da-btn da-btn-secondary"
+                        onClick={() => navigate('/assistant/dashboard')}
+                    >
+                        Dashboard
+                    </button>
+                </div>
+
+                {effectiveReadOnly && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '6px 14px', borderRadius: '8px', fontSize: '0.84rem', color: '#1e40af', fontWeight: 600 }}>
+                        <FiEye />
+                        <span>{isCompleted ? 'Consultation Completed — Read-Only Summary' : 'Viewing Saved Preparation (Read-Only)'}</span>
+                        {!isCompleted && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setIsViewOnly(false);
+                                    setSearchParams({});
+                                }}
+                                style={{ marginLeft: '6px', padding: '4px 10px', background: '#2563eb', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                                <FiEdit2 size={12} /> Edit Prep
+                            </button>
+                        )}
+                    </div>
+                )}
             </div>
 
             {/* Patient Header Card */}
@@ -342,7 +398,7 @@ const DoctorAssistantPreparation = () => {
                     <div>
                         <h1 className="dap-patient-name">{patient.name || 'Unknown Patient'}</h1>
                         <div className="dap-patient-meta">
-                            <span><strong>UHID:</strong> {patient.uhid || patient.patientId || 'N/A'}</span>
+                            <span><strong>UHID / MRN:</strong> {patient.uhid || patient.mrn || patient.patientId || 'N/A'}</span>
                             <span><strong>Age/Gender:</strong> {patient.age ? `${patient.age} yrs` : 'N/A'} / {patient.gender || 'N/A'}</span>
                             <span><strong>Blood Group:</strong> {patient.bloodGroup || 'N/A'}</span>
                             <span><strong>Phone:</strong> {patient.phone || 'N/A'}</span>

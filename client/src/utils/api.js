@@ -274,6 +274,7 @@ apiClient.interceptors.response.use(
                     !url.includes('/upload') &&
                     !url.includes('/otp') &&
                     !url.includes('/login') &&
+                    response.config.responseType !== 'blob' &&
                     response.data
                 ) {
                     const cacheKey = buildCacheKey(url, response.config.params);
@@ -1180,6 +1181,10 @@ export const labAPI = {
             const qs = new URLSearchParams(params).toString();
             return (await apiClient.get(`/api/lab/results/history-list${qs ? `?${qs}` : ''}`)).data;
         },
+        getHistory: async (params = {}) => {
+            const qs = new URLSearchParams(params).toString();
+            return (await apiClient.get(`/api/lab/results/history-list${qs ? `?${qs}` : ''}`)).data;
+        },
         verifyResult: async (id, data = {}) => (await apiClient.post(`/api/lab/results/${id}/verify`, data)).data,
         rejectResult: async (id, data) => (await apiClient.post(`/api/lab/results/${id}/reject`, data)).data,
         requestCorrection: async (id, data) => (await apiClient.post(`/api/lab/results/${id}/request-correction`, data)).data,
@@ -1192,7 +1197,8 @@ export const labAPI = {
         acknowledgeCriticalAlert: async (id, data) => (await apiClient.post(`/api/lab/results/critical-alerts/${id}/acknowledge`, data)).data,
         escalateCriticalAlert: async (id, data) => (await apiClient.post(`/api/lab/results/critical-alerts/${id}/escalate`, data)).data,
         getDashboardStats: async () => (await apiClient.get('/api/lab/results/dashboard')).data,
-        getDepartmentSummary: async () => (await apiClient.get('/api/lab/results/department-summary')).data
+        getDepartmentSummary: async () => (await apiClient.get('/api/lab/results/department-summary')).data,
+        getResultPdfBlob: async (id, disposition = 'inline') => (await apiClient.get(`/api/lab/results/${id}/pdf?disposition=${disposition}`, { responseType: 'blob' })).data
     },
 
     // Phase 8: PDF Report Generation, Release & Delivery APIs
@@ -1720,8 +1726,28 @@ export const otAPI = {
         const response = await apiClient.get('/api/ot/dashboard-stats');
         return response.data;
     },
-    getRooms: async () => {
-        const response = await apiClient.get('/api/ot/rooms');
+    getRooms: async (params = {}) => {
+        const response = await apiClient.get('/api/ot/rooms', { params });
+        return response.data;
+    },
+    createRoom: async (data) => {
+        const response = await apiClient.post('/api/ot/rooms', data);
+        return response.data;
+    },
+    updateRoom: async (id, data) => {
+        const response = await apiClient.put(`/api/ot/rooms/${id}`, data);
+        return response.data;
+    },
+    updateRoomStatus: async (id, data) => {
+        const response = await apiClient.patch(`/api/ot/rooms/${id}/status`, data);
+        return response.data;
+    },
+    deleteRoom: async (id) => {
+        const response = await apiClient.delete(`/api/ot/rooms/${id}`);
+        return response.data;
+    },
+    getAnesthesiologists: async () => {
+        const response = await apiClient.get('/api/ot/anesthesiologists');
         return response.data;
     },
     createSurgeryPlan: async (data) => {

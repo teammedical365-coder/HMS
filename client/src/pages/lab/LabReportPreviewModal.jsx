@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { FiX, FiDownload, FiPrinter, FiSend, FiFileText, FiRefreshCw, FiExternalLink } from 'react-icons/fi';
 import apiClient from '../../utils/api';
+import { downloadPdfBlob, extractBlobErrorMessage } from '../../utils/labPdfActions';
 
 /**
  * LabReportPreviewModal — Phase 8
@@ -17,15 +18,17 @@ const LabReportPreviewModal = ({
     canAmend = false
 }) => {
     const [blobUrl, setBlobUrl] = useState(null);
+    const blobUrlRef = useRef(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
 
     useEffect(() => {
         if (!isOpen || !reportId) {
-            if (blobUrl) {
-                URL.revokeObjectURL(blobUrl);
-                setBlobUrl(null);
+            if (blobUrlRef.current) {
+                URL.revokeObjectURL(blobUrlRef.current);
+                blobUrlRef.current = null;
             }
+            setBlobUrl(null);
             return;
         }
 
@@ -38,21 +41,24 @@ const LabReportPreviewModal = ({
         })
             .then(res => {
                 if (!isMounted) return;
+                if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
                 const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
+                blobUrlRef.current = url;
                 setBlobUrl(url);
                 setLoading(false);
             })
-            .catch(err => {
+            .catch(async err => {
                 if (!isMounted) return;
                 console.error('Failed to load report PDF preview:', err);
-                setError(err.response?.data?.message || 'Failed to render PDF preview');
+                setError(await extractBlobErrorMessage(err, 'Failed to render PDF preview'));
                 setLoading(false);
             });
 
         return () => {
             isMounted = false;
-            if (blobUrl) {
-                URL.revokeObjectURL(blobUrl);
+            if (blobUrlRef.current) {
+                URL.revokeObjectURL(blobUrlRef.current);
+                blobUrlRef.current = null;
             }
         };
     }, [isOpen, reportId]);
@@ -64,17 +70,10 @@ const LabReportPreviewModal = ({
             const res = await apiClient.get(`/api/lab/reports/${reportId}/download`, {
                 responseType: 'blob'
             });
-            const url = URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
-            const link = document.createElement('a');
-            link.href = url;
-            link.setAttribute('download', `${reportNumber || 'Report'}.pdf`);
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            URL.revokeObjectURL(url);
+            downloadPdfBlob(res.data, `${reportNumber || 'Report'}.pdf`);
         } catch (err) {
             console.error('Download error:', err);
-            alert('Failed to download report PDF');
+            alert(await extractBlobErrorMessage(err, 'Failed to download report PDF'));
         }
     };
 
@@ -127,6 +126,16 @@ const LabReportPreviewModal = ({
                             >
                                 <FiSend className="w-3.5 h-3.5 mr-1.5" />
                                 Dispatch Delivery
+                            </button>
+                        )}
+                        {blobUrl && (
+                            <button
+                                onClick={() => window.open(blobUrl, '_blank')}
+                                className="inline-flex items-center px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 rounded-lg border border-slate-300 transition-colors"
+                                title="Open PDF in new browser tab"
+                            >
+                                <FiExternalLink className="w-3.5 h-3.5 mr-1.5" />
+                                Open Tab
                             </button>
                         )}
                         <button
