@@ -34,9 +34,16 @@ function extractNonJsonErrorMessage(raw) {
     const xmlMsg = trimmed.match(/<(?:\w+:)?description>([^<]+)<\/(?:\w+:)?description>/i)
         || trimmed.match(/<(?:\w+:)?message>([^<]+)<\/(?:\w+:)?message>/i);
     if (xmlMsg && xmlMsg[1]) return xmlMsg[1].trim();
-    // HTML error pages (e.g., AWS CloudFront / WAF 403 block)
-    const title = trimmed.match(/<title>([^<]+)<\/title>/i);
-    if (title && title[1]) return title[1].replace(/\s+/g, ' ').trim();
+    // HTML error pages (e.g., AWS CloudFront / WAF 403 block: <TITLE> + <H2>)
+    const titleMatch = trimmed.match(/<title>([^<]+)<\/title>/i);
+    const h2Match = trimmed.match(/<h2[^>]*>([^<]+)<\/h2>/i);
+    const title = titleMatch && titleMatch[1] ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+    const h2 = h2Match && h2Match[1] ? h2Match[1].replace(/\s+/g, ' ').trim() : '';
+    if (title && h2 && h2.toLowerCase() !== title.toLowerCase()) {
+        return `${title} (${h2})`;
+    }
+    if (title) return title;
+    if (h2) return h2;
     return trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220) || null;
 }
 
@@ -77,6 +84,7 @@ class AbdmClient {
         const h = {
             'Content-Type': 'application/json',
             Accept: 'application/json',
+            'User-Agent': config.userAgent || 'Medical365-HMS/1.0',
             'REQUEST-ID': uuidv4(),
             TIMESTAMP: new Date().toISOString(),
             'X-CM-ID': config.xCmId,
@@ -100,7 +108,7 @@ class AbdmClient {
                 const res = await axios.post(
                     v3Url,
                     { clientId: config.clientId, clientSecret: config.clientSecret, grantType: 'client_credentials' },
-                    { headers: v3ReqHeaders, timeout: config.timeoutMs, httpsAgent: this._agentFor(v3Url) }
+                    { headers: v3ReqHeaders, timeout: config.timeoutMs, maxRedirects: 0, httpsAgent: this._agentFor(v3Url) }
                 );
                 const data = res.data || {};
                 const token = data.accessToken || data.token;
@@ -128,7 +136,7 @@ class AbdmClient {
                     const res = await axios.post(
                         legacyUrl,
                         { clientId: config.clientId, clientSecret: config.clientSecret },
-                        { headers: legacyReqHeaders, timeout: config.timeoutMs, httpsAgent: this._agentFor(legacyUrl) }
+                        { headers: legacyReqHeaders, timeout: config.timeoutMs, maxRedirects: 0, httpsAgent: this._agentFor(legacyUrl) }
                     );
                     const data = res.data || {};
                     const token = data.accessToken || data.token;
@@ -170,6 +178,7 @@ class AbdmClient {
                 data: body,
                 headers: this.headers(token, { 'REQUEST-ID': requestId, ...extraHeaders }),
                 timeout: config.timeoutMs,
+                maxRedirects: 0,
                 httpsAgent: this._agentFor(url),
             });
             return { data: res.data, status: res.status, requestId };
@@ -352,14 +361,20 @@ class AbdmClient {
             method: ctx.method || (err && err.config && err.config.method ? String(err.config.method).toUpperCase() : null),
             url: ctx.url ? safeUrlLabel(ctx.url) : (err && err.config && err.config.url ? safeUrlLabel(err.config.url) : null),
             status,
+            contentType: resHeaders['content-type'] || null,
             requestId: ctx.requestId || (err && err.config && err.config.headers && err.config.headers['REQUEST-ID']) || null,
             xCmId: ctx.xCmId || config.xCmId || null,
             server: resHeaders.server || null,
             xCache: resHeaders['x-cache'] || null,
+            cfPop: resHeaders['x-amz-cf-pop'] || null,
             cfId: resHeaders['x-amz-cf-id'] || null,
             cfRay: resHeaders['cf-ray'] || null,
             gatewayRequestId: resHeaders['x-request-id'] || resHeaders.activityid || null,
         };
+
+        if (err && err.response) {
+            console.error('[ABDM Outbound Error]', JSON.stringify(diagnostics));
+        }
 
         // Add concise edge hint for HTTP 403 without exposing secrets
         if (status === 403 && !d) {

@@ -93,6 +93,7 @@ const config = {
     dataPushEnabled: t(e.ABDM_DATAPUSH_ENABLED) === 'true',
 
     timeoutMs: 25000,
+    userAgent: t(e.ABDM_USER_AGENT, 'Medical365-HMS/1.0'),
 
     // Paths relative to gatewayBase. VERIFY against the current swagger.
     paths: {
