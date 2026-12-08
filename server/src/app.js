@@ -444,6 +444,7 @@ app.use('/api/abdm/abha', require('./modules/abdm/abha.routes'));
 const { bridgeRouter } = require('./modules/abdm/abdm.bridge.routes');
 app.use('/api/abdm/bridge', bridgeRouter);
 app.use('/api/abdm/scan-share', require('./modules/abdm/abdm.scanShare.routes'));
+app.use('/api/abdm/hip', require('./modules/abdmHip/abdmHip.routes'));
 
 // ── Serve Frontend in Production (if client/dist exists) ──────────────────────
 const clientDistPath = path.join(__dirname, '../../client/dist');

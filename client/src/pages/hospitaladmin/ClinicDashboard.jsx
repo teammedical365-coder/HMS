@@ -10,6 +10,7 @@ import MobileDatePicker from '../../components/MobileDatePicker';
 import AbdmRegistrationWidget from '../../components/abdm/AbdmRegistrationWidget';
 import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
+import { AbdmHipDashboard } from '../../components/abdm/hip';
 
 // ─── PDF HELPERS ──────────────────────────────────────────────────────────────
 const getClinicInfo = () => {
@@ -625,6 +626,7 @@ const ClinicDashboard = () => {
                     <div style={{ display: 'grid', gap: '16px' }}>
                         <AbdmReadinessPanel mode="clinic" />
                         <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />
+                        <AbdmHipDashboard mode="clinic" />
                     </div>
                 )}
             </div>

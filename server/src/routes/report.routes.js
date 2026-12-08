@@ -11,6 +11,7 @@ const { validateMedia } = require('../services/ai/mediaValidator');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 const dns = require('dns');
 const net = require('net');
@@ -554,6 +555,22 @@ router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res
     });
 
     await newReport.save();
+
+    if (targetPatientId || appt?.clinicPatientId || appt?.userId) {
+      const resolvedPatientId = appt?.clinicPatientId || targetPatientId || appt?.userId;
+      const resolvedPatientModel = appt?.clinicPatientId ? 'ClinicPatient' : 'User';
+      if (resolvedPatientId && (newReport.hospitalId || userContext.hospitalId)) {
+        void hipAutoHook.onClinicalDocumentUploaded({
+          hospitalId: newReport.hospitalId || userContext.hospitalId,
+          sourceModel: 'Report',
+          sourceRecordId: newReport._id,
+          patientId: resolvedPatientId,
+          patientModel: resolvedPatientModel,
+          recordDate: newReport.uploadedAt || new Date(),
+          hiType: newReport.category?.toLowerCase().includes('lab') ? 'DiagnosticReport' : 'HealthDocumentRecord',
+        }).catch(() => {});
+      }
+    }
 
     // Auto-sync to Patient User profile and Appointment prescriptions
     try {

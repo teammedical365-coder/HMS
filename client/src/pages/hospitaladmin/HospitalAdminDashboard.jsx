@@ -10,6 +10,7 @@ import OTRoomManagement from './OTRoomManagement';
 import OTDashboard from './OTDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
+import { AbdmHipDashboard } from '../../components/abdm/hip';
 import '../administration/SuperAdmin.css';
 import '../centraladmin/CentralAdminDashboard.css';
 import './HospitalAdminDashboard.css';
@@ -3418,6 +3419,7 @@ const HospitalAdminDashboard = () => {
                     <div className="tab-pane" style={{ display: 'grid', gap: '16px' }}>
                         <AbdmReadinessPanel mode="hospital" />
                         <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />
+                        <AbdmHipDashboard mode="hospital" />
                     </div>
                 )}
 

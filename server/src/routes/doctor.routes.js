@@ -17,6 +17,7 @@ const ClinicPatient = require('../models/clinicPatient.model');
 const doctorOpdCtrl = require('../controllers/doctorOpd.controller');
 const appointmentQuotaService = require('../services/appointmentQuota.service');
 const { PACIFIC_DEMO_HOSPITAL_ID } = require('../config/pacificDemoConfig');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
@@ -731,6 +732,16 @@ router.patch('/appointments/:id/prescription', verifyToken, upload.single('presc
         }
 
         await appointment.save();
+
+        void hipAutoHook.onOpdConsultationCompleted({
+            hospitalId: req.user.hospitalId || appointment.hospitalId,
+            appointmentId: appointment._id,
+            patientId: appointment.clinicPatientId || appointment.userId,
+            patientModel: appointment.clinicPatientId ? 'ClinicPatient' : 'User',
+            recordDate: appointment.appointmentDate || new Date(),
+            hasConsultation: Boolean(appointment.diagnosis || appointment.doctorNotes || appointment.status === 'completed'),
+            hasPrescription: Boolean(appointment.pharmacy?.length || appointment.prescriptions?.length || appointment.prescription),
+        }).catch(() => {});
 
         const Hospital = require('../models/hospital.model');
         const h = await Hospital.findById(req.user.hospitalId || appointment.hospitalId).select('clinicType').lean();

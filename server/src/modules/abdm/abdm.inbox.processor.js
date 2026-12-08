@@ -8,6 +8,11 @@ const mongoose = require('mongoose');
 const AbdmInbox = require('../../models/abdmInbox.model');
 const Hospital = require('../../models/hospital.model');
 const hip = require('./hip.service');
+const {
+    isM2HipCallbackPath,
+    dispatch: dispatchM2HipCallback,
+} = require('../abdmHip/hipCallback.dispatcher');
+const { HipLinkToken, HipCareContext, HipSmsNotification } = require('../../models/abdmHip');
 
 const MAX_ATTEMPTS = 5;
 
@@ -33,6 +38,59 @@ async function processInbox(id) {
     if (!doc) return; // already claimed / finished
 
     try {
+        if (isM2HipCallbackPath(doc.path)) {
+            let m2Hospital = doc.hipId
+                ? await Hospital.findOne({ 'abdm.hipId': doc.hipId, isActive: true }).select('_id name clinicType abdm').lean()
+                : null;
+            let resolvedHospitalId = m2Hospital ? m2Hospital._id : null;
+            let resolvedHipId = doc.hipId || (m2Hospital && m2Hospital.abdm && m2Hospital.abdm.hipId) || null;
+
+            const corrRequestId = doc.payload && (
+                (doc.payload.response && doc.payload.response.requestId) ||
+                (doc.payload.resp && doc.payload.resp.requestId)
+            );
+            if (!resolvedHospitalId && corrRequestId) {
+                const cleanCorr = String(corrRequestId).trim();
+                const corrDoc = await HipLinkToken.findOne({ requestId: cleanCorr }).select('hospitalId hipId').lean()
+                    || await HipCareContext.findOne({ $or: [{ lastRequestId: cleanCorr }, { lastNotifyRequestId: cleanCorr }] }).select('hospitalId hipId').lean()
+                    || await HipSmsNotification.findOne({ requestId: cleanCorr }).select('hospitalId hipId').lean();
+                if (corrDoc) {
+                    resolvedHospitalId = corrDoc.hospitalId || null;
+                    resolvedHipId = resolvedHipId || corrDoc.hipId || null;
+                }
+            }
+
+            if (resolvedHospitalId && !resolvedHipId) {
+                const hospLookup = await Hospital.findById(resolvedHospitalId).select('abdm.hipId').lean();
+                resolvedHipId = (hospLookup && hospLookup.abdm && hospLookup.abdm.hipId) || null;
+            }
+
+            if (!resolvedHospitalId) {
+                await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'UNHANDLED', error: 'Unknown HIP ID', lockedAt: null } });
+                return;
+            }
+
+            const m2Meta = await dispatchM2HipCallback({
+                path: doc.path,
+                hospitalId: resolvedHospitalId,
+                hipId: resolvedHipId,
+                requestId: doc.requestId,
+                payload: doc.payload || {},
+            });
+
+            await AbdmInbox.updateOne({ _id: doc._id }, {
+                $set: {
+                    status: 'PROCESSED',
+                    processedAt: new Date(),
+                    lockedAt: null,
+                    error: null,
+                    hospitalId: resolvedHospitalId,
+                    meta: m2Meta || {},
+                },
+            });
+            return;
+        }
+
         const route = ROUTES.find(([re]) => re.test(doc.path));
         if (!route) {
             await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'UNHANDLED', error: 'No handler for path' } });

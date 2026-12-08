@@ -1,0 +1,637 @@
+'use strict';
+const mongoose = require('mongoose');
+const defaultLinkingService = require('./hipLinking.service');
+const defaultDataFlowService = require('./hipDataFlow.service');
+const defaultFhirBuilder = require('./hipFhirBuilder.service');
+const defaultPatientResolver = require('./hipPatientResolver.service');
+
+const DENIED_ROLE_COMPACTS = new Set([
+    'accountant', 'pharmacist', 'pharmacy', 'lab', 'labadmin', 'labmanager',
+    'labreceptionist', 'labtechnician', 'technician', 'pathologist',
+    'phlebotomist', 'samplecollector', 'samplecollection', 'labaccountant',
+    'cashier', 'billing', 'otmanager', 'otstaff', 'doctorassistant', 'assistant',
+    'clinicalassistant', 'patient',
+]);
+
+const ALLOWED_STAFF_ROLE_COMPACTS = new Set([
+    'hospitaladmin', 'clinicadmin', 'doctor', 'clinicdoctor',
+    'resident', 'residentdoctor', 'reception', 'receptionist',
+    'nurse', 'staffnurse', 'headnurse',
+]);
+
+const CUSTOM_HIP_PERMISSIONS = [
+    'abdm_manage', 'abha_manage', 'clinical_manage', 'visit_diagnose', 'appointment_manage',
+];
+
+function resolveNormalizedRole(user) {
+    if (!user) return '';
+    return String((user._roleData && user._roleData.name) || user.role || '')
+        .toLowerCase()
+        .trim()
+        .replace(/\s+/g, ' ');
+}
+
+function isPlatformAdmin(user) {
+    if (!user) return false;
+    if (user.isPacificDemo || user.isDemoAccount) return false;
+    if (user.hospitalId) return false;
+    if (user._roleData && user._roleData.hospitalId) return false;
+    const role = resolveNormalizedRole(user);
+    return role === 'superadmin' || role === 'centraladmin';
+}
+
+function resolveHttpErrorStatus(err) {
+    const raw = (err && (err.status || err.statusCode)) || 500;
+    if (err && (err.code === 'LINK_TOKEN_REQUIRED' || err.code === 'CARE_CONTEXT_NOT_LINKED')) return 409;
+    if (err && err.abdmDiagnostics && raw === 401) return 502;
+    return Number.isInteger(raw) && raw >= 400 && raw < 600 ? raw : 500;
+}
+
+function getDefaultModels() {
+    const {
+        HipLinkToken,
+        HipCareContext,
+        HipConsentArtefact,
+        HipDataTransferJob,
+    } = require('../../models/abdmHip');
+    return { HipLinkToken, HipCareContext, HipConsentArtefact, HipDataTransferJob };
+}
+
+function authorizeHipAccess(req, res, next) {
+    try {
+        if (!req.user) {
+            return res.status(401).json({ success: false, message: 'Authentication required' });
+        }
+
+        const role = resolveNormalizedRole(req.user);
+        const roleCompact = role.replace(/[\s_]+/g, '');
+        const perms = (req.user._roleData && Array.isArray(req.user._roleData.permissions))
+            ? req.user._roleData.permissions
+            : [];
+
+        if (isPlatformAdmin(req.user)) {
+            const targetHospitalId = req.headers['x-hospital-id']
+                || (req.query && req.query.hospitalId)
+                || (req.body && req.body.hospitalId)
+                || null;
+            if (!targetHospitalId || !mongoose.Types.ObjectId.isValid(String(targetHospitalId))) {
+                return res.status(400).json({ success: false, message: 'Valid hospitalId is required for platform admin HIP access' });
+            }
+            req.effectiveHospitalId = String(targetHospitalId).trim();
+            return next();
+        }
+
+        if (roleCompact === 'superadmin' || roleCompact === 'centraladmin') {
+            return res.status(403).json({ success: false, message: 'Invalid tenant role configuration' });
+        }
+
+        const isExplicitlyDenied =
+            DENIED_ROLE_COMPACTS.has(roleCompact) ||
+            role.includes('accountant') ||
+            role.includes('pharmac') ||
+            role.includes('patholog') ||
+            role.includes('phlebotom') ||
+            role.includes('lab') ||
+            role.includes('sample') ||
+            role.includes('billing') ||
+            role.includes('cashier');
+
+        if (isExplicitlyDenied) {
+            return res.status(403).json({ success: false, message: 'Access denied: Your role is not authorized for ABDM HIP operations' });
+        }
+
+        if (!req.user.hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital or clinic tenant context is required' });
+        }
+
+        const userHospitalId = String(req.user.hospitalId);
+        const bodyHospitalId = req.body && req.body.hospitalId ? String(req.body.hospitalId).trim() : null;
+        const queryHospitalId = req.query && req.query.hospitalId ? String(req.query.hospitalId).trim() : null;
+        if ((bodyHospitalId && bodyHospitalId !== userHospitalId) || (queryHospitalId && queryHospitalId !== userHospitalId)) {
+            return res.status(403).json({ success: false, message: 'Forbidden: Cross-tenant HIP access is not allowed' });
+        }
+
+        const isAllowedCoreRole = ALLOWED_STAFF_ROLE_COMPACTS.has(roleCompact);
+        const isAllowedAdminRole = roleCompact === 'admin' &&
+            (perms.includes('*') || perms.includes('admin_manage_roles') || perms.includes('admin_view_stats'));
+        const isAllowedCustomClinicalRole = Boolean(
+            req.user._roleData &&
+            CUSTOM_HIP_PERMISSIONS.some((p) => perms.includes(p))
+        );
+
+        if (!isAllowedCoreRole && !isAllowedAdminRole && !isAllowedCustomClinicalRole) {
+            return res.status(403).json({ success: false, message: 'Access denied: Authorized clinical, reception, or facility admin role required' });
+        }
+
+        req.effectiveHospitalId = userHospitalId;
+        return next();
+    } catch (_) {
+        return res.status(500).json({ success: false, message: 'Authorization check failed' });
+    }
+}
+
+function createAbdmHipController({
+    linkingService = defaultLinkingService,
+    dataFlowService = defaultDataFlowService,
+    fhirBuilder = defaultFhirBuilder,
+    patientResolver = defaultPatientResolver,
+    models = null,
+} = {}) {
+    let cachedModels = null;
+    const getModels = () => {
+        if (models) return models;
+        if (!cachedModels) cachedModels = getDefaultModels();
+        return cachedModels;
+    };
+
+    const resolvePatientModel = (raw) => (String(raw || '').trim() === 'ClinicPatient' ? 'ClinicPatient' : 'User');
+
+    async function listPatientCareContexts(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel(req.query.patientModel);
+            const { HipCareContext } = getModels();
+            const items = await HipCareContext.find({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel,
+            }).sort({ recordDate: -1, createdAt: -1 }).lean();
+
+            return res.json({ success: true, data: items });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function listPatientSourceRecords(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel(req.query.patientModel);
+            const rawDb = String(req.query.sourceDb || 'master').trim().toLowerCase();
+            if (!['master', 'tenant'].includes(rawDb)) {
+                return res.status(400).json({ success: false, message: "Invalid sourceDb; expected 'master' or 'tenant'" });
+            }
+            const sourceModel = String(req.query.sourceModel || 'Appointment').trim();
+            const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+
+            if (typeof patientResolver.listPatientSourceRecords !== 'function') {
+                return res.json({ success: true, records: [], data: [] });
+            }
+
+            const records = await patientResolver.listPatientSourceRecords({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel,
+                sourceDb: rawDb,
+                sourceModel,
+                limit,
+            });
+
+            if (records === null) {
+                return res.status(404).json({ success: false, message: 'Patient not found within this facility' });
+            }
+
+            return res.json({ success: true, records, data: records });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function createCareContext(req, res) {
+        try {
+            const {
+                patientId,
+                patientModel = 'User',
+                hiType,
+                sourceDb = 'master',
+                sourceModel,
+                sourceRecordId,
+                recordDate,
+                display,
+                metadata,
+            } = req.body || {};
+
+            if (!mongoose.Types.ObjectId.isValid(String(patientId || ''))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+
+            const result = await linkingService.createOrUpsertCareContext({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel: resolvePatientModel(patientModel),
+                hiType,
+                sourceDb,
+                sourceModel,
+                sourceRecordId,
+                recordDate,
+                display,
+                metadata,
+            });
+
+            return res.status(result.created ? 201 : 200).json({
+                success: true,
+                created: result.created,
+                data: result.careContext,
+            });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function getLinkTokenStatus(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel(req.query.patientModel);
+            const { HipLinkToken } = getModels();
+            const tokenDoc = await HipLinkToken.findOne({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel,
+            }).sort({ issuedAt: -1, updatedAt: -1 });
+
+            if (!tokenDoc) {
+                return res.json({
+                    success: true,
+                    data: {
+                        status: 'NOT_REQUESTED',
+                        isUsable: false,
+                        abhaAddress: null,
+                        requestId: null,
+                        issuedAt: null,
+                        expiresAt: null,
+                        lastUsedAt: null,
+                        revokedAt: null,
+                        error: null,
+                    },
+                });
+            }
+
+            return res.json({
+                success: true,
+                data: {
+                    status: tokenDoc.status || 'NOT_REQUESTED',
+                    isUsable: typeof tokenDoc.isUsable === 'function' ? tokenDoc.isUsable() : false,
+                    abhaAddress: tokenDoc.abhaAddress || null,
+                    requestId: tokenDoc.requestId || null,
+                    issuedAt: tokenDoc.issuedAt || null,
+                    expiresAt: tokenDoc.expiresAt || null,
+                    lastUsedAt: tokenDoc.lastUsedAt || null,
+                    revokedAt: tokenDoc.revokedAt || null,
+                    error: tokenDoc.error || null,
+                },
+            });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function generateLinkToken(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel((req.body && req.body.patientModel) || req.query.patientModel);
+            const forceRefresh = Boolean(req.body && req.body.forceRefresh === true);
+
+            const result = await linkingService.generateLinkToken({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel,
+                forceRefresh,
+            });
+
+            return res.status(result.reused || result.mocked ? 200 : 202).json({
+                success: true,
+                ...result,
+            });
+        } catch (err) {
+            if (err && (err.response || err.abdmDiagnostics) && !err._abdmHipUpstreamLogged) {
+                const upstreamHeaders = err.response ? err.response.headers : undefined;
+                const upstreamData = err.response ? err.response.data : err.abdmDetails;
+                let dataJson = upstreamData;
+                if (upstreamData !== undefined && upstreamData !== null && typeof upstreamData !== 'string') {
+                    try {
+                        dataJson = JSON.stringify(upstreamData);
+                    } catch (_) {
+                        dataJson = String(upstreamData);
+                    }
+                }
+                console.error('[ABDM-HIP link-token/generate] Upstream ABDM HTTP error:', {
+                    method: (err.config && err.config.method ? String(err.config.method).toUpperCase() : null)
+                        || (err.abdmDiagnostics && err.abdmDiagnostics.method)
+                        || 'POST',
+                    url: (err.config && err.config.url)
+                        || (err.abdmDiagnostics && err.abdmDiagnostics.url)
+                        || undefined,
+                    message: err.message,
+                    status: err.response ? err.response.status : err.status,
+                    headers: upstreamHeaders,
+                    data: upstreamData,
+                    dataJson,
+                });
+            }
+
+            const errorBody = {
+                success: false,
+                code: err.code || 'HIP_ERROR',
+                message: err.message,
+            };
+            const abdmStatus = err?.response?.status ?? (err?.abdmDiagnostics ? err.status : undefined);
+            const abdmError = err?.response?.data ?? err?.abdmDetails;
+            if (abdmStatus !== undefined) errorBody.abdmStatus = abdmStatus;
+            if (abdmError !== undefined) errorBody.abdmError = abdmError;
+            return res.status(resolveHttpErrorStatus(err)).json(errorBody);
+        }
+    }
+
+    async function linkPatientCareContexts(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel((req.body && req.body.patientModel) || req.query.patientModel);
+            const careContextRefs = Array.isArray(req.body && req.body.careContextRefs)
+                ? req.body.careContextRefs
+                : null;
+
+            const result = await linkingService.linkCareContexts({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel,
+                careContextRefs,
+            });
+
+            if (result.requested === 0) {
+                return res.status(200).json({ success: true, ...result });
+            }
+            if (result.mocked) {
+                return res.status(200).json({
+                    success: true,
+                    linkStatus: result.linkStatus || 'LINKED',
+                    ...result,
+                });
+            }
+            return res.status(202).json({
+                success: true,
+                linkStatus: 'LINK_REQUESTED',
+                ...result,
+            });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function notifyContextUpdate(req, res) {
+        try {
+            const { referenceNumber } = req.params;
+            if (!referenceNumber || !String(referenceNumber).trim()) {
+                return res.status(400).json({ success: false, message: 'referenceNumber is required' });
+            }
+
+            const result = await linkingService.notifyCareContextUpdated({
+                hospitalId: req.effectiveHospitalId,
+                careContextReference: referenceNumber,
+                date: req.body && req.body.date,
+            });
+
+            return res.status(202).json({ success: true, ...result });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function sendSmsDeepLink(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel((req.body && req.body.patientModel) || req.query.patientModel);
+            const careContextInfo = (req.body && req.body.careContextInfo) || '';
+
+            const result = await linkingService.sendSmsDeepLink({
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                patientModel,
+                careContextInfo,
+            });
+
+            return res.status(202).json({ success: true, ...result });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function listConsents(req, res) {
+        try {
+            const { HipConsentArtefact } = getModels();
+            const query = { hospitalId: req.effectiveHospitalId };
+            if (req.query.status) query.status = String(req.query.status).toUpperCase().trim();
+            if (req.query.abhaAddress) query.patientAbhaAddress = String(req.query.abhaAddress).toLowerCase().trim();
+
+            const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+            const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+
+            const [items, total] = await Promise.all([
+                HipConsentArtefact.find(query)
+                    .sort({ createdAt: -1 })
+                    .skip((page - 1) * limit)
+                    .limit(limit)
+                    .lean(),
+                HipConsentArtefact.countDocuments(query),
+            ]);
+
+            return res.json({ success: true, data: items, pagination: { page, limit, total } });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function listDataTransfers(req, res) {
+        try {
+            const { HipDataTransferJob } = getModels();
+            const query = { hospitalId: req.effectiveHospitalId };
+            if (req.query.status) query.status = String(req.query.status).toUpperCase().trim();
+            if (req.query.consentId) query.consentId = String(req.query.consentId).trim();
+
+            const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+            const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+
+            const [items, total] = await Promise.all([
+                HipDataTransferJob.find(query)
+                    .sort({ createdAt: -1 })
+                    .skip((page - 1) * limit)
+                    .limit(limit)
+                    .lean(),
+                HipDataTransferJob.countDocuments(query),
+            ]);
+
+            return res.json({ success: true, data: items, pagination: { page, limit, total } });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function previewFhirBundle(req, res) {
+        try {
+            const { patientId, referenceNumber } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            if (!referenceNumber || !String(referenceNumber).trim()) {
+                return res.status(400).json({ success: false, message: 'referenceNumber is required' });
+            }
+
+            const { HipCareContext } = getModels();
+            const ccQuery = {
+                hospitalId: req.effectiveHospitalId,
+                patientId,
+                referenceNumber: String(referenceNumber).trim(),
+            };
+            if (req.query && req.query.patientModel) {
+                ccQuery.patientModel = resolvePatientModel(req.query.patientModel);
+            }
+            const cc = await HipCareContext.findOne(ccQuery);
+            if (!cc) {
+                return res.status(404).json({ success: false, code: 'CARE_CONTEXT_NOT_FOUND', message: 'Care context not found for patient' });
+            }
+
+            const hospital = await patientResolver.resolveActiveHospitalById(req.effectiveHospitalId);
+            const patient = await patientResolver.resolvePatientById({
+                hospitalId: req.effectiveHospitalId,
+                patientId: cc.patientId,
+                patientModel: cc.patientModel,
+            });
+            if (!patient) {
+                return res.status(404).json({ success: false, code: 'PATIENT_NOT_FOUND', message: 'Patient record not found' });
+            }
+
+            const sourceRecord = await patientResolver.resolveClinicalSourceRecord({
+                hospitalId: req.effectiveHospitalId,
+                sourceDb: cc.sourceDb,
+                sourceModel: cc.sourceModel,
+                sourceRecordId: cc.sourceRecordId,
+                patientId: cc.patientId,
+                patientModel: cc.patientModel,
+            });
+            if (!sourceRecord) {
+                return res.status(404).json({ success: false, code: 'SOURCE_RECORD_NOT_FOUND', message: 'Clinical source record not found' });
+            }
+
+            const bundle = fhirBuilder.buildFhirBundle({
+                hiType: cc.hiType,
+                hospital: hospital || { _id: req.effectiveHospitalId, abdm: { hipId: cc.hipId } },
+                patient,
+                practitioner: {
+                    name: sourceRecord.doctorName || sourceRecord.referringDoctor?.name || undefined,
+                    doctorId: sourceRecord.doctorId || undefined,
+                },
+                sourceRecord,
+                careContext: cc,
+            });
+
+            let valid = true;
+            let validationErrors = [];
+            try {
+                fhirBuilder.validateFhirBundle(bundle, cc.hiType);
+            } catch (valErr) {
+                valid = false;
+                validationErrors = valErr.details && valErr.details.length ? valErr.details : [valErr.message];
+            }
+
+            return res.json({
+                success: true,
+                valid,
+                validationErrors,
+                hiType: cc.hiType,
+                referenceNumber: cc.referenceNumber,
+                bundle,
+            });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function retryDataTransfer(req, res) {
+        try {
+            const { transactionId } = req.params;
+            if (!transactionId || !String(transactionId).trim()) {
+                return res.status(400).json({ success: false, message: 'transactionId is required' });
+            }
+
+            const { HipDataTransferJob, HipConsentArtefact } = getModels();
+            const job = await HipDataTransferJob.findOne({
+                hospitalId: req.effectiveHospitalId,
+                transactionId: String(transactionId).trim(),
+            });
+            if (!job) {
+                return res.status(404).json({ success: false, code: 'TRANSFER_JOB_NOT_FOUND', message: 'Data transfer job not found' });
+            }
+
+            if (job.status === 'TRANSFERRED') {
+                return res.status(409).json({ success: false, code: 'ALREADY_TRANSFERRED', message: 'Data transfer job already completed' });
+            }
+
+            if (job.slaDeadlineAt && Date.now() > new Date(job.slaDeadlineAt).getTime()) {
+                return res.status(409).json({ success: false, code: 'SLA_EXPIRED', message: 'Data transfer SLA deadline (20 minutes) has expired' });
+            }
+
+            const artefact = await HipConsentArtefact.findOne({
+                hospitalId: req.effectiveHospitalId,
+                consentId: job.consentId,
+            });
+            const now = new Date();
+            if (!artefact || artefact.status !== 'GRANTED' || (artefact.permission?.dataEraseAt && now > new Date(artefact.permission.dataEraseAt))) {
+                return res.status(409).json({ success: false, code: 'CONSENT_NOT_VALID', message: 'Consent artefact is no longer GRANTED or has expired' });
+            }
+
+            const result = await dataFlowService.executeDataTransferJob({
+                hospitalId: req.effectiveHospitalId,
+                transactionId: job.transactionId,
+            });
+
+            return res.status(200).json({
+                success: true,
+                transactionId: job.transactionId,
+                ...result,
+            });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    return {
+        authorizeHipAccess,
+        listPatientCareContexts,
+        listPatientSourceRecords,
+        createCareContext,
+        getLinkTokenStatus,
+        generateLinkToken,
+        linkPatientCareContexts,
+        notifyContextUpdate,
+        sendSmsDeepLink,
+        listConsents,
+        listDataTransfers,
+        previewFhirBundle,
+        retryDataTransfer,
+    };
+}
+
+const defaultController = createAbdmHipController();
+
+module.exports = {
+    createAbdmHipController,
+    authorizeHipAccess,
+    ...defaultController,
+};

@@ -21,6 +21,7 @@ const ClinicPatient = require('../models/clinicPatient.model');
 const PaymentTransaction = require('../models/paymentTransaction.model');
 const ClinicalVisit = require('../models/clinicalVisit.model');
 const quotaService = require('./appointmentQuota.service');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 // Helper: resolve Doctor object & query constraints for this authenticated doctor
 async function resolveDoctorContext(user, doctorIdParam = null) {
@@ -519,6 +520,17 @@ async function completeConsultation({ hospitalId, doctorId, doctorUserId, appoin
     }
 
     await appt.save();
+
+    void hipAutoHook.onOpdConsultationCompleted({
+        hospitalId: appt.hospitalId || hospitalId,
+        appointmentId: appt._id,
+        patientId: appt.clinicPatientId || appt.userId,
+        patientModel: appt.clinicPatientId ? 'ClinicPatient' : 'User',
+        recordDate: appt.appointmentDate || new Date(),
+        hasConsultation: true,
+        hasPrescription: Boolean(appt.pharmacy?.length || appt.prescriptions?.length),
+    }).catch(() => {});
+
     return appt;
 }
 
@@ -1284,6 +1296,17 @@ async function savePrescription({
     }
 
     await appt.save();
+
+    void hipAutoHook.onOpdConsultationCompleted({
+        hospitalId: appt.hospitalId || hospitalId,
+        appointmentId: appt._id,
+        patientId: appt.clinicPatientId || appt.userId,
+        patientModel: appt.clinicPatientId ? 'ClinicPatient' : 'User',
+        recordDate: appt.appointmentDate || new Date(),
+        hasConsultation: Boolean(appt.diagnosis || appt.doctorNotes || appt.status === 'completed'),
+        hasPrescription: Boolean(appt.pharmacy?.length || appt.prescriptions?.length),
+    }).catch(() => {});
+
     return appt;
 }
 

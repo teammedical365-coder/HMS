@@ -1,0 +1,596 @@
+'use strict';
+const axios = require('axios');
+const defaultConfig = require('../abdm/abdm.config');
+const defaultAbdmClient = require('../abdm/abdm.client');
+const {
+    HIP_V3_PATHS,
+    HI_TYPE_SET,
+    buildGatewayHeaders,
+    validateGenerateTokenPayload,
+    validateLinkCareContextPayload,
+} = require('./hipConstants');
+
+const stripTrailingSlash = (s) => String(s || '').replace(/\/+$/, '');
+
+const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-client-secret|client-secret|x-auth-token|x-link-token)$/i;
+const SENSITIVE_HEADER_FRAGMENT_RE = /authorization|secret|password|token/i;
+
+function isMockLinkTokenEnabled() {
+    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    return process.env.ABDM_MOCK_LINK_TOKEN === 'true' && nodeEnv !== 'production';
+}
+
+function isMockCareContextLinkEnabled() {
+    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    if (nodeEnv === 'production') return false;
+    const rawFlag = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+    if (rawFlag !== undefined && String(rawFlag).trim() !== '') {
+        return rawFlag === 'true';
+    }
+    return isMockLinkTokenEnabled();
+}
+
+function sanitizeHeaders(headers) {
+    if (headers === undefined || headers === null) return null;
+    if (typeof headers !== 'object') return headers;
+    const raw = typeof headers.toJSON === 'function' ? headers.toJSON() : headers;
+    const sanitized = {};
+    for (const [key, value] of Object.entries(raw)) {
+        if (SENSITIVE_HEADER_RE.test(key) || SENSITIVE_HEADER_FRAGMENT_RE.test(key)) {
+            if (/^authorization$/i.test(key) && typeof value === 'string' && /^Bearer\s+/i.test(value.trim())) {
+                sanitized[key] = 'Bearer [REDACTED]';
+            } else {
+                sanitized[key] = '[REDACTED]';
+            }
+        } else {
+            sanitized[key] = value;
+        }
+    }
+    return sanitized;
+}
+
+function safeStringify(val) {
+    if (val === undefined) return undefined;
+    if (typeof val === 'string') return val;
+    try {
+        return JSON.stringify(val);
+    } catch (_) {
+        return String(val);
+    }
+}
+
+function logUpstreamHttpError(err, {
+    method = 'POST',
+    url = null,
+    requestUrl = null,
+    requestHeaders = undefined,
+    requestData = undefined,
+    includeOutboundRequest = false,
+} = {}) {
+    if (!err) return;
+    const hasUpstreamHttp = Boolean(err.response || err.abdmDiagnostics);
+    if (!hasUpstreamHttp && !includeOutboundRequest) return;
+
+    const status = err.response ? err.response.status : err.status;
+    const headers = err.response ? err.response.headers : undefined;
+    const data = err.response ? err.response.data : err.abdmDetails;
+    const reqMethod = (err.config && err.config.method ? String(err.config.method).toUpperCase() : null)
+        || (err.abdmDiagnostics && err.abdmDiagnostics.method)
+        || String(method || 'POST').toUpperCase();
+    const reqUrl = (err.config && err.config.url)
+        || (err.abdmDiagnostics && err.abdmDiagnostics.url)
+        || url
+        || null;
+
+    const logPayload = {
+        method: reqMethod,
+        url: reqUrl,
+        message: err.message,
+        status,
+        headers,
+        headersJson: safeStringify(headers),
+        data,
+        dataJson: safeStringify(data),
+    };
+
+    if (includeOutboundRequest) {
+        logPayload.outboundRequest = {
+            method: String(method || 'POST').toUpperCase(),
+            url: requestUrl || url || null,
+            headers: sanitizeHeaders(requestHeaders),
+            data: requestData !== undefined ? requestData : null,
+        };
+    }
+
+    const prefix = hasUpstreamHttp
+        ? '[ABDM-HIP Gateway] Upstream HTTP error response:'
+        : '[ABDM-HIP Gateway] Outbound request error:';
+    console.error(prefix, logPayload);
+
+    try {
+        Object.defineProperty(err, '_abdmHipUpstreamLogged', {
+            value: true,
+            configurable: true,
+        });
+    } catch (_) {
+        // ignore non-extensible errors
+    }
+}
+
+class AbdmOutboundBlockedError extends Error {
+    constructor(message = 'Outbound ABDM HTTP request is blocked in offline/test mode.', details = null) {
+        super(message);
+        this.name = 'AbdmOutboundBlockedError';
+        this.status = 503;
+        this.code = 'ABDM_OUTBOUND_BLOCKED';
+        this.isOutboundBlocked = true;
+        this.details = details || { blocked: true, code: 'ABDM_OUTBOUND_BLOCKED' };
+    }
+}
+
+/**
+ * Throws AbdmOutboundBlockedError before any token fetch or network I/O
+ * when outbound blocking is active and no explicit test mock transport is injected.
+ */
+function assertOutboundAllowed({ url, hasInjectedTransport = false, config = defaultConfig } = {}) {
+    if (hasInjectedTransport) {
+        return { allowed: true, mocked: true };
+    }
+
+    const envFlag = String(process.env.ABDM_BLOCK_OUTBOUND || '').trim().toLowerCase();
+    const configFlag = Boolean(config && config.blockOutbound === true);
+    const shouldBlockUrlState = config && typeof config.shouldBlockOutboundUrl === 'function'
+        ? config.shouldBlockOutboundUrl(url)
+        : null;
+
+    let blocked = false;
+    let reason = '';
+
+    if (envFlag === 'all' || envFlag === 'strict') {
+        blocked = true;
+        reason = `ABDM_BLOCK_OUTBOUND=${envFlag}`;
+    } else if (shouldBlockUrlState && typeof shouldBlockUrlState.blocked === 'boolean') {
+        blocked = shouldBlockUrlState.blocked;
+        reason = shouldBlockUrlState.reason || 'config.shouldBlockOutboundUrl';
+    } else if (envFlag === 'true' || configFlag) {
+        blocked = true;
+        reason = envFlag === 'true'
+            ? 'ABDM_BLOCK_OUTBOUND=true'
+            : 'config.blockOutbound=true';
+    }
+
+    if (blocked) {
+        throw new AbdmOutboundBlockedError(
+            `ABDM_OUTBOUND_BLOCKED: Blocked outbound request to ${String(url || 'external endpoint')} (${reason})`,
+            { url: String(url || ''), reason }
+        );
+    }
+
+    return { allowed: true, mocked: false };
+}
+
+class HipGatewayAdapter {
+    constructor({ config, abdmClient, httpClient, tokenProvider } = {}) {
+        this.config = config || defaultConfig;
+        this.abdmClient = abdmClient || defaultAbdmClient;
+        this.httpClient = httpClient || null;
+        this.tokenProvider = typeof tokenProvider === 'function' ? tokenProvider : null;
+    }
+
+    _hasInjectedTransport() {
+        return Boolean(this.httpClient);
+    }
+
+    _gatewayUrl(path) {
+        const base = stripTrailingSlash(this.config && this.config.gatewayBase);
+        if (!base) {
+            throw new Error('ABDM gatewayBase is not configured');
+        }
+        return `${base}${path}`;
+    }
+
+    async _resolveAccessToken() {
+        if (this.tokenProvider) {
+            return await this.tokenProvider();
+        }
+        if (this.abdmClient && typeof this.abdmClient.getGatewayToken === 'function') {
+            return await this.abdmClient.getGatewayToken();
+        }
+        throw new Error('No gateway tokenProvider or abdmClient.getGatewayToken() available');
+    }
+
+    async _dispatchPost(url, payload, headers) {
+        const transport = this.httpClient || axios;
+        if (typeof transport === 'function') {
+            return await transport({
+                method: 'post',
+                url,
+                data: payload,
+                headers,
+                timeout: (this.config && this.config.timeoutMs) || 25000,
+                maxRedirects: 0,
+            });
+        }
+        if (typeof transport.post === 'function') {
+            return await transport.post(url, payload, {
+                headers,
+                timeout: (this.config && this.config.timeoutMs) || 25000,
+                maxRedirects: 0,
+            });
+        }
+        if (typeof transport.request === 'function') {
+            return await transport.request({
+                method: 'post',
+                url,
+                data: payload,
+                headers,
+                timeout: (this.config && this.config.timeoutMs) || 25000,
+                maxRedirects: 0,
+            });
+        }
+        throw new Error('Invalid httpClient supplied to HipGatewayAdapter');
+    }
+
+    async _sendGatewayPost({ path, hipId, body, linkToken, requestId, timestamp, validator, omitHipIdHeader = false }) {
+        const url = this._gatewayUrl(path);
+
+        // Enforce outbound network guard BEFORE fetching token or hitting transport
+        assertOutboundAllowed({
+            url,
+            hasInjectedTransport: this._hasInjectedTransport(),
+            config: this.config,
+        });
+
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new Error('Gateway request body must be a non-null object');
+        }
+        if (typeof validator === 'function') {
+            validator(body);
+        }
+
+        const isGenerateToken = path === HIP_V3_PATHS.GENERATE_LINK_TOKEN;
+        let headers;
+
+        try {
+            const accessToken = await this._resolveAccessToken();
+            headers = buildGatewayHeaders({
+                accessToken,
+                cmId: this.config && this.config.xCmId,
+                hipId,
+                requestId,
+                timestamp,
+                linkToken,
+                omitHipIdHeader,
+            });
+
+            if (isGenerateToken) {
+                console.log('[ABDM-HIP Gateway] Outbound request:', {
+                    method: 'POST',
+                    url,
+                    headers: sanitizeHeaders(headers),
+                    data: body,
+                });
+            }
+
+            const response = await this._dispatchPost(url, body, headers);
+            return {
+                status: (response && response.status) || 202,
+                requestId: headers['REQUEST-ID'],
+                timestamp: headers.TIMESTAMP,
+                url,
+                headers,
+                data: response ? response.data : null,
+            };
+        } catch (err) {
+            logUpstreamHttpError(err, {
+                method: 'POST',
+                url,
+                requestUrl: url,
+                requestHeaders: isGenerateToken ? headers : undefined,
+                requestData: isGenerateToken ? body : undefined,
+                includeOutboundRequest: isGenerateToken,
+            });
+            throw err;
+        }
+    }
+
+    _mockGatewayPost({ path, hipId, linkToken = null, body, requestId, timestamp, validator, note, mockData }) {
+        const url = this._gatewayUrl(path);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new Error('Gateway request body must be a non-null object');
+        }
+        if (typeof validator === 'function') {
+            validator(body);
+        }
+
+        const headers = buildGatewayHeaders({
+            accessToken: null,
+            cmId: this.config && this.config.xCmId,
+            hipId,
+            requestId,
+            timestamp,
+            linkToken,
+        });
+
+        console.log(
+            `[ABDM-HIP Gateway] [MOCK MODE] Skipping outbound ${path} request (NODE_ENV=%s)`,
+            String(process.env.NODE_ENV || 'development'),
+            {
+                method: 'POST',
+                url,
+                headers: sanitizeHeaders(headers),
+                data: body,
+                mocked: true,
+            }
+        );
+
+        return {
+            status: 200,
+            mocked: true,
+            note,
+            requestId: headers['REQUEST-ID'],
+            timestamp: headers.TIMESTAMP,
+            url,
+            headers,
+            data: typeof mockData === 'function' ? mockData(headers) : mockData,
+        };
+    }
+
+    async generateLinkToken({ hipId, body, requestId, timestamp }) {
+        if (isMockLinkTokenEnabled()) {
+            return this._mockGatewayPost({
+                path: HIP_V3_PATHS.GENERATE_LINK_TOKEN,
+                hipId,
+                body,
+                requestId,
+                timestamp,
+                validator: validateGenerateTokenPayload,
+                note: 'Local development mock generate-token response (ABDM_MOCK_LINK_TOKEN=true); outbound HTTP call skipped.',
+                mockData: (headers) => ({
+                    status: 'MOCK_ACCEPTED',
+                    mocked: true,
+                    linkToken: `mock-abdm-link-token-${headers['REQUEST-ID']}`,
+                }),
+            });
+        }
+
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.GENERATE_LINK_TOKEN,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+            validator: validateGenerateTokenPayload,
+        });
+    }
+
+    async linkCareContext({ hipId, linkToken, body, requestId, timestamp }) {
+        if (!linkToken || typeof linkToken !== 'string' || !linkToken.trim()) {
+            throw new Error("'linkToken' (X-LINK-TOKEN) is required for linkCareContext");
+        }
+        if (isMockCareContextLinkEnabled()) {
+            return this._mockGatewayPost({
+                path: HIP_V3_PATHS.LINK_CARE_CONTEXT,
+                hipId,
+                linkToken,
+                body,
+                requestId,
+                timestamp,
+                validator: validateLinkCareContextPayload,
+                note: 'Local development mock link/carecontext response; outbound HTTP call skipped.',
+                mockData: { status: 'MOCK_LINKED', mocked: true },
+            });
+        }
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.LINK_CARE_CONTEXT,
+            hipId,
+            linkToken,
+            body,
+            requestId,
+            timestamp,
+            validator: validateLinkCareContextPayload,
+        });
+    }
+
+    async linkContextNotify({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.LINK_CONTEXT_NOTIFY,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+            validator: (payload) => {
+                const n = payload && payload.notification;
+                if (!n || typeof n !== 'object' || Array.isArray(n)) {
+                    throw new Error("linkContextNotify requires a 'notification' payload object");
+                }
+                if (!n.patient || typeof n.patient.id !== 'string' || !n.patient.id.trim()) {
+                    throw new Error('linkContextNotify requires notification.patient.id (ABHA address)');
+                }
+                const cc = n.careContext;
+                if (!cc || typeof cc.patientReference !== 'string' || !cc.patientReference.trim() ||
+                    typeof cc.careContextReference !== 'string' || !cc.careContextReference.trim()) {
+                    throw new Error('linkContextNotify requires notification.careContext.{patientReference, careContextReference}');
+                }
+                if (!Array.isArray(n.hiTypes) || n.hiTypes.length === 0 || !n.hiTypes.every((ht) => HI_TYPE_SET.has(ht))) {
+                    throw new Error('linkContextNotify requires notification.hiTypes as a non-empty array of valid HI types');
+                }
+                if (!n.hip || typeof n.hip.id !== 'string' || !n.hip.id.trim()) {
+                    throw new Error('linkContextNotify requires notification.hip.id');
+                }
+            },
+        });
+    }
+
+    async sendSmsNotify({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.SMS_NOTIFY,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+            omitHipIdHeader: true,
+            validator: (payload) => {
+                if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                    throw new Error('sendSmsNotify requires an object payload');
+                }
+                const n = payload.notification;
+                if (!n || typeof n !== 'object' || Array.isArray(n)) {
+                    throw new Error("sendSmsNotify requires a 'notification' payload object");
+                }
+                if (!n.phoneNo || typeof n.phoneNo !== 'string' || !n.phoneNo.trim()) {
+                    throw new Error('sendSmsNotify requires notification.phoneNo');
+                }
+                if (!n.hip || typeof n.hip.id !== 'string' || !n.hip.id.trim()) {
+                    throw new Error('sendSmsNotify requires notification.hip.id');
+                }
+                if (Object.prototype.hasOwnProperty.call(n, 'careContextInfo') ||
+                    Object.prototype.hasOwnProperty.call(n, 'receiverName')) {
+                    throw new Error('HIE-CM v3 sms/notify2 must not include legacy receiverName or careContextInfo fields');
+                }
+            },
+        });
+    }
+
+    async notifyContextUpdated(params) {
+        return this.linkContextNotify(params);
+    }
+
+    async onDiscover({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.ON_DISCOVER,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+        });
+    }
+
+    async sendOnDiscover(params) {
+        return this.onDiscover(params);
+    }
+
+    async onLinkInit({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.ON_LINK_INIT,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+        });
+    }
+
+    async sendOnLinkInit(params) {
+        return this.onLinkInit(params);
+    }
+
+    async onLinkConfirm({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.ON_LINK_CONFIRM,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+        });
+    }
+
+    async sendOnLinkConfirm(params) {
+        return this.onLinkConfirm(params);
+    }
+
+    async onConsentNotify({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.ON_CONSENT_NOTIFY,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+        });
+    }
+
+    async sendOnConsentNotify(params) {
+        return this.onConsentNotify(params);
+    }
+
+    async onHealthInfoRequest({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.ON_HEALTH_INFO_REQUEST,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+        });
+    }
+
+    async sendOnHealthInfoRequest(params) {
+        return this.onHealthInfoRequest(params);
+    }
+
+    async healthInfoNotify({ hipId, body, requestId, timestamp }) {
+        return this._sendGatewayPost({
+            path: HIP_V3_PATHS.HEALTH_INFO_NOTIFY,
+            hipId,
+            body,
+            requestId,
+            timestamp,
+        });
+    }
+
+    async sendHealthInfoNotify(params) {
+        return this.healthInfoNotify(params);
+    }
+
+    /**
+     * Pushes Fidelius-encrypted health information directly to the HIU's `dataPushUrl`
+     * WITHOUT sending the ABDM gateway Bearer Authorization header.
+     */
+    async pushEncryptedHealthInfo(dataPushUrl, payload, extraHeaders = {}) {
+        const url = String(dataPushUrl || '').trim();
+        let parsed;
+        try {
+            parsed = new URL(url);
+        } catch (_) {
+            throw new Error(`Invalid HIU dataPushUrl: '${url}'`);
+        }
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+            throw new Error(`Unsupported dataPushUrl protocol: '${parsed.protocol}'`);
+        }
+
+        assertOutboundAllowed({
+            url,
+            hasInjectedTransport: this._hasInjectedTransport(),
+            config: this.config,
+        });
+
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error('Encrypted health info push payload must be a non-null object');
+        }
+
+        const headers = {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+        };
+        for (const [k, v] of Object.entries(extraHeaders || {})) {
+            if (/^authorization$/i.test(k)) continue;
+            headers[k] = v;
+        }
+
+        const response = await this._dispatchPost(url, payload, headers);
+        return {
+            status: (response && response.status) || 202,
+            url,
+            headers,
+            data: response ? response.data : null,
+        };
+    }
+}
+
+const defaultAdapter = new HipGatewayAdapter();
+
+module.exports = defaultAdapter;
+module.exports.HipGatewayAdapter = HipGatewayAdapter;
+module.exports.AbdmOutboundBlockedError = AbdmOutboundBlockedError;
+module.exports.assertOutboundAllowed = assertOutboundAllowed;
+module.exports.sanitizeHeaders = sanitizeHeaders;
+module.exports.isMockLinkTokenEnabled = isMockLinkTokenEnabled;
+module.exports.isMockCareContextLinkEnabled = isMockCareContextLinkEnabled;

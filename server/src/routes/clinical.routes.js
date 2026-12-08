@@ -5,6 +5,7 @@ const { verifyToken } = require('../middleware/auth.middleware');
 const auditLog = require('../middleware/audit.middleware');
 const LabReport = require('../models/labReport.model');
 const PharmacyOrder = require('../models/pharmacyOrder.model');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 // 1. NURSE: Create Visit & Add Vitals
 router.post('/intake', verifyToken, async (req, res) => {
@@ -26,6 +27,16 @@ router.post('/intake', verifyToken, async (req, res) => {
         });
 
         await visit.save();
+        void hipAutoHook.onOpdConsultationCompleted({
+            hospitalId: req.user.hospitalId || visit.hospitalId,
+            appointmentId: visit.appointmentId || visit._id,
+            patientId: visit.patientId,
+            patientModel: 'User',
+            recordDate: visit.doctorConsultation?.timestamp || visit.createdAt || new Date(),
+            hasConsultation: true,
+            hasPrescription: Boolean(prescription && prescription.length > 0),
+        }).catch(() => {});
+
         res.json({ success: true, data: visit });
     } catch (error) {
         res.status(500).json({ success: false, message: 'An internal error occurred' });
@@ -196,6 +207,16 @@ router.post('/diagnose/:visitId', verifyToken, async (req, res) => {
                 console.error('Lab report creation failed (non-blocking):', labErr.message);
             }
         }
+
+        void hipAutoHook.onOpdConsultationCompleted({
+            hospitalId: req.user.hospitalId || visit.hospitalId,
+            appointmentId: visit.appointmentId || visit._id,
+            patientId: visit.patientId,
+            patientModel: 'User',
+            recordDate: visit.doctorConsultation?.timestamp || visit.createdAt || new Date(),
+            hasConsultation: true,
+            hasPrescription: Boolean(prescription && prescription.length > 0),
+        }).catch(() => {});
 
         res.json({ success: true, data: visit });
     } catch (error) {

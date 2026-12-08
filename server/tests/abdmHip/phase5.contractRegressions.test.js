@@ -1,0 +1,1673 @@
+'use strict';
+const { describe, it, beforeEach, afterEach, after } = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+
+const { installOutboundGuard, restoreOutboundGuard } = require('./outboundGuard.helper');
+
+installOutboundGuard();
+
+const {
+    HipLinkToken,
+    HipCareContext,
+    HipDiscoverySession,
+    HipConsentArtefact,
+    HipDataTransferJob,
+    HipSmsNotification,
+} = require('../../src/models/abdmHip');
+
+const hipConstants = require('../../src/modules/abdmHip/hipConstants');
+const { HipGatewayAdapter } = require('../../src/modules/abdmHip/hipGateway.adapter');
+const { createPatientResolver } = require('../../src/modules/abdmHip/hipPatientResolver.service');
+const { createHipLinkingService } = require('../../src/modules/abdmHip/hipLinking.service');
+const { createHipDiscoveryService } = require('../../src/modules/abdmHip/hipDiscovery.service');
+const { createHipConsentService } = require('../../src/modules/abdmHip/hipConsent.service');
+const { createHipDataFlowService } = require('../../src/modules/abdmHip/hipDataFlow.service');
+const hipFhirBuilder = require('../../src/modules/abdmHip/hipFhirBuilder.service');
+
+const oid = () => new mongoose.Types.ObjectId();
+
+function getNested(obj, dotPath) {
+    return String(dotPath).split('.').reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
+}
+
+function setNested(obj, dotPath, value) {
+    const parts = String(dotPath).split('.');
+    let curr = obj;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+        const key = parts[i];
+        if (!curr[key] || typeof curr[key] !== 'object') curr[key] = {};
+        curr = curr[key];
+    }
+    curr[parts[parts.length - 1]] = value;
+}
+
+function matchesQuery(doc, query) {
+    if (!query || typeof query !== 'object') return true;
+    const raw = doc && typeof doc.toObject === 'function' ? doc.toObject() : doc;
+    for (const [key, cond] of Object.entries(query)) {
+        if (key === '$or') {
+            if (!Array.isArray(cond) || !cond.some((sub) => matchesQuery(raw, sub))) return false;
+            continue;
+        }
+        if (key === '$and') {
+            if (!Array.isArray(cond) || !cond.every((sub) => matchesQuery(raw, sub))) return false;
+            continue;
+        }
+        const val = getNested(raw, key);
+        if (cond && typeof cond === 'object' && !Array.isArray(cond) && !(cond instanceof mongoose.Types.ObjectId) && !(cond instanceof Date)) {
+            if ('$in' in cond) {
+                if (!cond.$in.map(String).includes(String(val))) return false;
+                continue;
+            }
+            if ('$ne' in cond) {
+                if (String(val) === String(cond.$ne)) return false;
+                continue;
+            }
+        }
+        if (String(val) !== String(cond)) return false;
+    }
+    return true;
+}
+
+function createInMemoryMongooseModel(RealModel) {
+    const store = [];
+    function attachSave(doc) {
+        doc.save = async function () {
+            const err = doc.validateSync();
+            if (err) throw err;
+            const idx = store.findIndex((item) => String(item._id) === String(doc._id));
+            if (idx === -1) store.push(doc);
+            else store[idx] = doc;
+            return doc;
+        };
+        return doc;
+    }
+    function applySort(list, sortObj) {
+        if (!sortObj) return list;
+        const entries = Object.entries(sortObj);
+        return [...list].sort((a, b) => {
+            for (const [field, dir] of entries) {
+                const av = getNested(a, field);
+                const bv = getNested(b, field);
+                const an = av instanceof Date ? av.getTime() : (av ?? 0);
+                const bn = bv instanceof Date ? bv.getTime() : (bv ?? 0);
+                if (an !== bn) return dir < 0 ? (bn > an ? 1 : -1) : (an > bn ? 1 : -1);
+            }
+            return 0;
+        });
+    }
+    return {
+        _store: store,
+        async create(data) {
+            const doc = attachSave(new RealModel(data));
+            const err = doc.validateSync();
+            if (err) throw err;
+            store.push(doc);
+            return doc;
+        },
+        findOne(query = {}) {
+            let sortSpec = null;
+            let leanFlag = false;
+            const chain = {
+                select() { return chain; },
+                sort(s) { sortSpec = s; return chain; },
+                lean() { leanFlag = true; return chain; },
+                async then(resolve, reject) {
+                    try {
+                        const matched = applySort(store.filter((d) => matchesQuery(d, query)), sortSpec);
+                        const hit = matched[0] || null;
+                        return resolve(hit ? (leanFlag ? hit.toObject() : hit) : null);
+                    } catch (e) {
+                        return reject(e);
+                    }
+                },
+            };
+            return chain;
+        },
+        find(query = {}) {
+            let sortSpec = null;
+            let leanFlag = false;
+            const chain = {
+                select() { return chain; },
+                sort(s) { sortSpec = s; return chain; },
+                lean() { leanFlag = true; return chain; },
+                async then(resolve, reject) {
+                    try {
+                        const matched = applySort(store.filter((d) => matchesQuery(d, query)), sortSpec);
+                        return resolve(leanFlag ? matched.map((m) => m.toObject()) : matched);
+                    } catch (e) {
+                        return reject(e);
+                    }
+                },
+            };
+            return chain;
+        },
+        async findOneAndUpdate(query, update, opts = {}) {
+            let doc = store.find((d) => matchesQuery(d, query)) || null;
+            if (!doc && opts.upsert) {
+                const initData = { ...query, ...(update && update.$set ? update.$set : {}) };
+                doc = attachSave(new RealModel(initData));
+                const err = doc.validateSync();
+                if (err) throw err;
+                store.push(doc);
+                return doc;
+            }
+            if (!doc) return null;
+            if (update && update.$set) {
+                for (const [k, v] of Object.entries(update.$set)) setNested(doc, k, v);
+            }
+            const err = doc.validateSync();
+            if (err) throw err;
+            return doc;
+        },
+        async updateMany(query, update) {
+            let modified = 0;
+            for (const doc of store) {
+                if (!matchesQuery(doc, query)) continue;
+                if (update && update.$set) {
+                    for (const [k, v] of Object.entries(update.$set)) setNested(doc, k, v);
+                }
+                modified += 1;
+            }
+            return { matchedCount: modified, modifiedCount: modified };
+        },
+    };
+}
+
+function createStaticModel(items) {
+    const chain = (res) => ({
+        select() { return this; },
+        lean() { return Promise.resolve(res); },
+        then(r, rej) { return Promise.resolve(res).then(r, rej); },
+    });
+    return {
+        findOne(q) { return chain(items.find((d) => matchesQuery(d, q)) || null); },
+        find(q) { return chain(items.filter((d) => matchesQuery(d, q))); },
+    };
+}
+
+const ABDM_ALLOWED_CHARS_REGEX = /^[a-zA-Z0-9_\-@,. "':|()/]{0,255}$/;
+
+describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', () => {
+    const savedEncKey = process.env.ABDM_TOKEN_ENCRYPTION_KEY;
+    let hospA;
+    let userA;
+    let models;
+    let gatewayCalls;
+    let gateway;
+    let linkingService;
+    let patientResolver;
+
+    beforeEach(() => {
+        process.env.ABDM_TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+        hospA = oid();
+        userA = oid();
+        gatewayCalls = [];
+
+        const hospitals = [{
+            _id: hospA,
+            name: 'Apollo Care Hospital',
+            isActive: true,
+            abdm: { enabled: true, hipId: 'HFR-APOLLO-01' },
+        }];
+        const users = [{
+            _id: userA,
+            hospitalId: hospA,
+            name: 'Aditi Sharma',
+            phone: '9876543210',
+            gender: 'F',
+            dob: '1993-08-19',
+            patientId: 'APL-101',
+            isActive: true,
+            abdm: {
+                isVerified: true,
+                abhaAddress: 'aditi.sharma@sbx',
+                abhaNumber: '12-3456-7890-1234',
+            },
+        }];
+
+        models = {
+            HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+            HipCareContext: createInMemoryMongooseModel(HipCareContext),
+            HipDiscoverySession: createInMemoryMongooseModel(HipDiscoverySession),
+            HipConsentArtefact: createInMemoryMongooseModel(HipConsentArtefact),
+            HipDataTransferJob: createInMemoryMongooseModel(HipDataTransferJob),
+            HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+        };
+
+        patientResolver = createPatientResolver({
+            models: {
+                Hospital: createStaticModel(hospitals),
+                User: createStaticModel(users),
+                ClinicPatient: createStaticModel([]),
+            },
+        });
+
+        gateway = new HipGatewayAdapter({
+            config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+            tokenProvider: async () => 'mock-jwt',
+            httpClient: async (reqCfg) => {
+                gatewayCalls.push(reqCfg);
+                return { status: 202, data: { status: 'ACCEPTED' } };
+            },
+        });
+
+        linkingService = createHipLinkingService({ models, gateway, patientResolver });
+    });
+
+    afterEach(() => {
+        if (savedEncKey === undefined) delete process.env.ABDM_TOKEN_ENCRYPTION_KEY;
+        else process.env.ABDM_TOKEN_ENCRYPTION_KEY = savedEncKey;
+    });
+
+    after(() => {
+        restoreOutboundGuard();
+    });
+
+    it('Fix 1: POST /hip/v3/link/context/notify emits exact notification wrapper and rejects legacy shape', async () => {
+        const { careContext } = await linkingService.createOrUpsertCareContext({
+            hospitalId: hospA,
+            patientId: userA,
+            hiType: 'OPConsultation',
+            sourceModel: 'Appointment',
+            sourceRecordId: 'opd-reg-1',
+            display: 'OPD Visit - 08 Dec 2026',
+        });
+        careContext.linkStatus = 'LINKED';
+        await careContext.save();
+
+        const res = await linkingService.notifyCareContextUpdated({
+            hospitalId: hospA,
+            careContextReference: careContext.referenceNumber,
+            date: '2026-12-08T12:00:00.000Z',
+        });
+        assert.equal(res.accepted, true);
+        assert.equal(gatewayCalls.length, 1);
+
+        const body = gatewayCalls[0].data;
+        assert.ok(body.notification);
+        assert.equal('abhaAddress' in body, false);
+        assert.equal('patient' in body, false);
+        assert.deepEqual(body.notification.patient, { id: 'aditi.sharma@sbx' });
+        assert.deepEqual(body.notification.careContext, {
+            patientReference: 'APL-101',
+            careContextReference: careContext.referenceNumber,
+        });
+        assert.deepEqual(body.notification.hiTypes, ['OPConsultation']);
+        assert.equal(body.notification.date, '2026-12-08T12:00:00.000Z');
+        assert.deepEqual(body.notification.hip, { id: 'HFR-APOLLO-01' });
+
+        await assert.rejects(
+            () => gateway.linkContextNotify({
+                hipId: 'HFR-APOLLO-01',
+                body: { abhaAddress: 'aditi@sbx', patient: { referenceNumber: 'APL-101' } },
+            }),
+            /requires a 'notification' payload object/
+        );
+    });
+
+    it('Fix 2: POST /hip/v3/link/patient/links/sms/notify2 strips careContextInfo & receiverName and omits X-HIP-ID', async () => {
+        const smsRes = await linkingService.sendSmsDeepLink({
+            hospitalId: hospA,
+            patientId: userA,
+            careContextInfo: 'OPD Visit Summary',
+        });
+        assert.equal(smsRes.accepted, true);
+        assert.equal(gatewayCalls.length, 1);
+
+        const gwCall = gatewayCalls[0];
+        assert.equal(gwCall.url, `https://dev.abdm.gov.in/api/hiecm${hipConstants.HIP_V3_PATHS.SMS_NOTIFY}`);
+        assert.equal('X-HIP-ID' in gwCall.headers, false, 'X-HIP-ID should not be emitted on sms/notify2');
+        assert.equal(gwCall.headers['X-CM-ID'], 'sbx');
+        assert.equal(gwCall.headers.Authorization, 'Bearer mock-jwt');
+
+        const notif = gwCall.data.notification;
+        assert.equal(notif.phoneNo, '+919876543210');
+        assert.deepEqual(notif.hip, { id: 'HFR-APOLLO-01', name: 'Apollo Care Hospital' });
+        assert.equal('careContextInfo' in notif, false);
+        assert.equal('receiverName' in notif, false);
+
+        // Local audit DB still retains careContextInfo
+        const stored = await models.HipSmsNotification.findOne({ hospitalId: hospA, requestId: smsRes.requestId });
+        assert.equal(stored.careContextInfo, 'OPD Visit Summary');
+
+        await assert.rejects(
+            () => gateway.sendSmsNotify({
+                hipId: 'HFR-APOLLO-01',
+                body: {
+                    notification: {
+                        phoneNo: '+919876543210',
+                        careContextInfo: 'Legacy extra field',
+                        hip: { id: 'HFR-APOLLO-01', name: 'Apollo Care Hospital' },
+                    },
+                },
+            }),
+            /must not include legacy receiverName or careContextInfo/
+        );
+    });
+
+    it('Fix 3: normalizeAbdmErrorCode handles trailing ": " on ABDM-1056, ABDM-1026, and ABDM-1038 callbacks', async () => {
+        const seedCtx = async (reqId, recId) => {
+            const { careContext } = await linkingService.createOrUpsertCareContext({
+                hospitalId: hospA,
+                patientId: userA,
+                hiType: 'OPConsultation',
+                sourceModel: 'Appointment',
+                sourceRecordId: recId,
+                display: `Visit ${recId}`,
+            });
+            careContext.linkStatus = 'LINK_REQUESTED';
+            careContext.lastRequestId = reqId;
+            await careContext.save();
+            return careContext;
+        };
+        const seedToken = async (tag) => {
+            const tok = await models.HipLinkToken.create({
+                hospitalId: hospA,
+                hipId: 'HFR-APOLLO-01',
+                patientId: userA,
+                patientModel: 'User',
+                abhaAddress: 'aditi.sharma@sbx',
+                requestId: `tok-${tag}`,
+            });
+            tok.encryptLinkToken(`secret-${tag}`);
+            await tok.save();
+            return tok;
+        };
+
+        const cc1056 = await seedCtx('req-trailing-1056', 't1056');
+        const r1056 = await linkingService.handleOnCareContextLinked({
+            hospitalId: hospA,
+            payload: { response: { requestId: 'req-trailing-1056' }, error: { code: 'ABDM-1056: ', message: 'Already linked' } },
+        });
+        assert.equal(r1056.result, 'LINKED');
+        assert.equal((await models.HipCareContext.findOne({ _id: cc1056._id })).linkStatus, 'LINKED');
+
+        const tok1026 = await seedToken('1026');
+        await seedCtx('req-trailing-1026', 't1026');
+        const r1026 = await linkingService.handleOnCareContextLinked({
+            hospitalId: hospA,
+            payload: { response: { requestId: 'req-trailing-1026' }, error: { code: 'ABDM-1026: ', message: 'Expired token' } },
+        });
+        assert.equal(r1026.errorCode, 'ABDM-1026');
+        assert.equal((await models.HipLinkToken.findOne({ _id: tok1026._id })).status, 'EXPIRED');
+
+        const tok1038 = await seedToken('1038');
+        await seedCtx('req-trailing-1038', 't1038');
+        const r1038 = await linkingService.handleOnCareContextLinked({
+            hospitalId: hospA,
+            payload: { response: { requestId: 'req-trailing-1038' }, error: { code: 'ABDM-1038: ', message: 'Mismatch' } },
+        });
+        assert.equal(r1038.errorCode, 'ABDM-1038');
+        assert.equal((await models.HipLinkToken.findOne({ _id: tok1038._id })).status, 'REVOKED');
+    });
+
+    it('Fix 4: Callbacks handle resp.requestId, top-level status=ERRORED, and acknowledgement.status=ERRORED', async () => {
+        const { careContext } = await linkingService.createOrUpsertCareContext({
+            hospitalId: hospA,
+            patientId: userA,
+            hiType: 'Prescription',
+            sourceModel: 'Appointment',
+            sourceRecordId: 'cb-fail-1',
+            display: 'Rx 1',
+        });
+        careContext.linkStatus = 'LINK_REQUESTED';
+        careContext.lastRequestId = 'req-err-status';
+        careContext.lastNotifyRequestId = 'req-notify-err';
+        await careContext.save();
+
+        // Top-level status: 'ERRORED' without error object must fail, NOT link
+        const errRes = await linkingService.handleOnCareContextLinked({
+            hospitalId: hospA,
+            payload: { response: { requestId: 'req-err-status' }, status: 'ERRORED' },
+        });
+        assert.equal(errRes.result, 'FAILED');
+        assert.equal((await models.HipCareContext.findOne({ _id: careContext._id })).linkStatus, 'FAILED');
+
+        // resp.requestId correlation + 'Successfully Linked care context' succeeds
+        careContext.linkStatus = 'LINK_REQUESTED';
+        careContext.lastRequestId = 'req-resp-ok';
+        await careContext.save();
+        const okRes = await linkingService.handleOnCareContextLinked({
+            hospitalId: hospA,
+            payload: {
+                resp: { requestId: 'req-resp-ok' },
+                status: 'Successfully Linked care context',
+            },
+        });
+        assert.equal(okRes.result, 'LINKED');
+
+        // onContextNotify with acknowledgement.status = 'ERRORED' and resp.requestId marks FAILED
+        const notifyFail = await linkingService.handleOnContextNotify({
+            hospitalId: hospA,
+            payload: {
+                resp: { requestId: 'req-notify-err' },
+                acknowledgement: { status: 'ERRORED' },
+            },
+        });
+        assert.equal(notifyFail.result, 'FAILED');
+
+        // onSmsNotify with acknowledgement.status = 'ERRORED' (without error) marks FAILED
+        await models.HipSmsNotification.create({
+            hospitalId: hospA,
+            hipId: 'HFR-APOLLO-01',
+            patientId: userA,
+            requestId: 'req-sms-err',
+            phoneNoMasked: '******3210',
+            status: 'REQUESTED',
+        });
+        const smsFail = await linkingService.handleOnSmsNotify({
+            hospitalId: hospA,
+            payload: {
+                resp: { requestId: 'req-sms-err' },
+                acknowledgement: { status: 'ERRORED' },
+            },
+        });
+        assert.equal(smsFail.result, 'FAILED');
+        assert.equal((await models.HipSmsNotification.findOne({ requestId: 'req-sms-err' })).status, 'FAILED');
+    });
+
+    it('Minor Polish: Character regex compliance, OTP lockout message, DataFlow error sanitization, & FHIR terminology checks', async () => {
+        const cleaned = hipConstants.sanitizeCareContextDisplay('Lab — Dr. Rao’s Scan & Report; Test #4');
+        assert.match(cleaned, ABDM_ALLOWED_CHARS_REGEX);
+        assert.equal(cleaned.includes(';'), false);
+        assert.equal(cleaned.includes('—'), false);
+        assert.equal(cleaned.includes('&'), false);
+
+        // OTP lockout error contains no ';'
+        const discovery = createHipDiscoveryService({
+            models,
+            gateway,
+            patientResolver,
+            smsSender: async () => ({ sent: true }),
+        });
+        await models.HipDiscoverySession.create({
+            hospitalId: hospA,
+            hipId: 'HFR-APOLLO-01',
+            transactionId: 'tx-lock-1',
+            abhaAddress: 'aditi.sharma@sbx',
+            patientId: userA,
+            patientModel: 'User',
+            patientReference: 'APL-101',
+            linkRefNumber: 'link-ref-lock',
+            otpHash: 'deadbeef',
+            otpSalt: 'salt',
+            otpExpiresAt: new Date(Date.now() + 600000),
+            attempts: 4,
+            maxAttempts: 5,
+            status: 'INIT_SENT',
+        });
+        await discovery.handleLinkConfirm({
+            hospitalId: hospA,
+            hipId: 'HFR-APOLLO-01',
+            requestId: 'req-otp-fail',
+            payload: { confirmation: { linkRefNumber: 'link-ref-lock', token: '000000' } },
+        });
+        const lockCall = gatewayCalls[gatewayCalls.length - 1];
+        assert.match(lockCall.data.error.message, ABDM_ALLOWED_CHARS_REGEX);
+        assert.equal(lockCall.data.error.message.includes(';'), false);
+
+        // DataFlow statusResponses description sanitizes unsafe chars from exceptions
+        const consentSvc = createHipConsentService({ models, gateway, patientResolver });
+        const crypto = require('../../src/modules/abdmHip/hipCrypto.service');
+        const hiuKeys = crypto.generateKeyMaterial();
+        const dataFlow = createHipDataFlowService({
+            models,
+            gateway,
+            patientResolver: {
+                ...patientResolver,
+                async resolveClinicalSourceRecord() {
+                    throw new Error('DB error; unexpected token & failure — retry');
+                },
+            },
+            consentService: consentSvc,
+            fhirBuilder: hipFhirBuilder,
+        });
+        const consent = await models.HipConsentArtefact.create({
+            hospitalId: hospA,
+            hipId: 'HFR-APOLLO-01',
+            consentId: 'c-san-1',
+            status: 'GRANTED',
+            patientAbhaAddress: 'aditi.sharma@sbx',
+            hiTypes: ['OPConsultation'],
+            permission: {
+                dateRange: { from: new Date('2026-01-01T00:00:00Z'), to: new Date('2026-12-31T00:00:00Z') },
+                dataEraseAt: new Date(Date.now() + 86400000),
+            },
+        });
+        const cc = await linkingService.createOrUpsertCareContext({
+            hospitalId: hospA,
+            patientId: userA,
+            hiType: 'OPConsultation',
+            sourceModel: 'Appointment',
+            sourceRecordId: 'df-san-1',
+            recordDate: '2026-06-01T00:00:00Z',
+            display: 'Visit 1',
+        });
+        cc.careContext.linkStatus = 'LINKED';
+        await cc.careContext.save();
+
+        const dfOut = await dataFlow.handleHealthInfoRequest({
+            hospitalId: hospA,
+            hipId: 'HFR-APOLLO-01',
+            requestId: 'req-df-san',
+            payload: {
+                transactionId: 'tx-df-san-1',
+                hiRequest: {
+                    consent: { id: consent.consentId },
+                    dateRange: { from: '2026-01-01T00:00:00.000Z', to: '2026-12-31T00:00:00.000Z' },
+                    dataPushUrl: 'https://hiu.example.in/push',
+                    keyMaterial: hiuKeys.keyMaterial,
+                },
+            },
+        });
+        assert.match(dfOut.careContextStatuses[0].description, ABDM_ALLOWED_CHARS_REGEX);
+        assert.equal(dfOut.careContextStatuses[0].description.includes(';'), false);
+
+        // FHIR R4 terminology & non-empty valueString checks
+        const opdBundle = hipFhirBuilder.buildFhirBundle({
+            hiType: 'OPConsultation',
+            hospital: { _id: hospA, name: 'Apollo Care', abdm: { hipId: 'HFR-APOLLO-01' } },
+            patient: { patientReference: 'APL-101', name: 'Aditi', gender: 'F', dob: '1993-08-19' },
+            sourceRecord: { diagnosis: 'Viral Fever' },
+            careContext: { referenceNumber: 'CC-OPD-F1', recordDate: new Date() },
+        });
+        const opdComp = opdBundle.entry[0].resource;
+        const diagSec = opdComp.section.find((s) => s.title === 'Diagnosis');
+        assert.equal(diagSec.code.coding[0].system, 'http://loinc.org');
+        assert.equal(diagSec.code.coding[0].code, '29308-4');
+
+        const wellnessBundle = hipFhirBuilder.buildFhirBundle({
+            hiType: 'WellnessRecord',
+            hospital: { _id: hospA, name: 'Apollo Care', abdm: { hipId: 'HFR-APOLLO-01' } },
+            patient: { patientReference: 'APL-101', name: 'Aditi', gender: 'F', dob: '1993-08-19' },
+            sourceRecord: { vitals: { pulse: 72 } },
+            careContext: { referenceNumber: 'CC-WEL-F1', recordDate: new Date() },
+        });
+        assert.notEqual(wellnessBundle.entry[0].resource.type.coding[0].code, '41000179103');
+        assert.equal(wellnessBundle.entry[0].resource.type.coding[0].system, 'http://loinc.org');
+
+        const labBundle = hipFhirBuilder.buildFhirBundle({
+            hiType: 'DiagnosticReport',
+            hospital: { _id: hospA, name: 'Apollo Care', abdm: { hipId: 'HFR-APOLLO-01' } },
+            patient: { patientReference: 'APL-101', name: 'Aditi', gender: 'F', dob: '1993-08-19' },
+            sourceRecord: {
+                tests: [{ testName: 'Urine Test', parameters: [{ parameterName: 'Color', enteredValue: '' }] }],
+            },
+            careContext: { referenceNumber: 'CC-LAB-F1', recordDate: new Date() },
+        });
+        const obsEntry = labBundle.entry.find((e) => e.resource.resourceType === 'Observation');
+        assert.equal(obsEntry.resource.valueString, 'Recorded');
+
+        // validateFhirBundle rejects non-final composition or empty section
+        const broken = JSON.parse(JSON.stringify(opdBundle));
+        broken.entry[0].resource.status = 'preliminary';
+        assert.throws(() => hipFhirBuilder.validateFhirBundle(broken, 'OPConsultation'), /Composition\.status must be 'final'/);
+        broken.entry[0].resource.status = 'final';
+        broken.entry[0].resource.section = [];
+        assert.throws(() => hipFhirBuilder.validateFhirBundle(broken, 'OPConsultation'), /Composition\.section must be a non-empty array/);
+    });
+
+    it('Fix 5: First-time patient generateLinkToken upsert (setDefaultsOnInsert) and getLinkTokenStatus handle null issuedAt cleanly', async () => {
+        // 1. Real Mongoose setDefaultsOnInsert on HipLinkToken.schema must not throw TypeError (this === null)
+        const setDefaultsOnInsert = require('mongoose/lib/helpers/setDefaultsOnInsert');
+        const applied = setDefaultsOnInsert(
+            {},
+            HipLinkToken.schema,
+            { $set: { status: 'PENDING' } },
+            { upsert: true, setDefaultsOnInsert: true }
+        );
+        assert.equal(applied.$setOnInsert.issuedAt, null);
+        assert.equal(applied.$setOnInsert.expiresAt, null);
+
+        // 2. Wrap models.HipLinkToken.findOneAndUpdate so upsert runs real Mongoose setDefaultsOnInsert
+        const origFindOneAndUpdate = models.HipLinkToken.findOneAndUpdate.bind(models.HipLinkToken);
+        models.HipLinkToken.findOneAndUpdate = async (query, update, opts = {}) => {
+            if (opts && opts.upsert) {
+                setDefaultsOnInsert(query, HipLinkToken.schema, update, { ...opts, setDefaultsOnInsert: true });
+            }
+            return origFindOneAndUpdate(query, update, opts);
+        };
+
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const controller = createAbdmHipController({ linkingService, patientResolver, models });
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        // 3. Initial GET status with zero prior HipLinkToken records
+        const r0 = makeRes();
+        await controller.getLinkTokenStatus({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User' },
+        }, r0.res);
+        assert.equal(r0.out.statusCode, 200);
+        assert.deepEqual(r0.out.body, {
+            success: true,
+            data: {
+                status: 'NOT_REQUESTED',
+                isUsable: false,
+                abhaAddress: null,
+                requestId: null,
+                issuedAt: null,
+                expiresAt: null,
+                lastUsedAt: null,
+                revokedAt: null,
+                error: null,
+            },
+        });
+
+        // 4. First-time POST generateLinkToken succeeds with 202 PENDING and null issuedAt/expiresAt
+        const r1 = makeRes();
+        await controller.generateLinkToken({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: {},
+            body: { patientModel: 'User' },
+        }, r1.res);
+        assert.equal(r1.out.statusCode, 202);
+        assert.equal(r1.out.body.success, true);
+        assert.equal(r1.out.body.reused, false);
+        assert.equal(r1.out.body.status, 'PENDING');
+        assert.equal(r1.out.body.tokenStatus, 'PENDING');
+        assert.equal(r1.out.body.issuedAt, null);
+        assert.equal(r1.out.body.expiresAt, null);
+        assert.equal(r1.out.body.abhaAddress, 'aditi.sharma@sbx');
+        assert.ok(r1.out.body.requestId);
+
+        // 5. Subsequent GET status reports PENDING cleanly without fake expiry
+        const r2 = makeRes();
+        await controller.getLinkTokenStatus({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User' },
+        }, r2.res);
+        assert.equal(r2.out.statusCode, 200);
+        assert.equal(r2.out.body.data.status, 'PENDING');
+        assert.equal(r2.out.body.data.isUsable, false);
+        assert.equal(r2.out.body.data.issuedAt, null);
+        assert.equal(r2.out.body.data.expiresAt, null);
+
+        // 6. Simulate findOneAndUpdate returning null & gateway failure marking token FAILED instead of leaving PENDING stuck
+        const failingGw = new HipGatewayAdapter({
+            config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+            tokenProvider: async () => 'mock-jwt',
+            httpClient: async () => { throw new Error('ABDM Sandbox 503'); },
+        });
+        const failingSvc = createHipLinkingService({ models, gateway: failingGw, patientResolver });
+        await assert.rejects(
+            () => failingSvc.generateLinkToken({ hospitalId: hospA, patientId: userA, forceRefresh: true }),
+            /ABDM Sandbox 503/
+        );
+        const failedTok = await models.HipLinkToken.findOne({ hospitalId: hospA, patientId: userA });
+        assert.equal(failedTok.status, 'FAILED');
+        assert.match(failedTok.error.message, /ABDM Sandbox 503/);
+    });
+
+    it('Fix 6: link-token/generate logs upstream HTTP errors once and surfaces abdmStatus & abdmError without breaking existing error fields', async () => {
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+
+        const capturedLogs = [];
+        const origConsoleError = console.error;
+        console.error = (...args) => { capturedLogs.push(args); };
+
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        try {
+            // Case A: Outbound ABDM HTTP error (Axios-style err.response)
+            const axiosErr = new Error('Request failed with status code 400');
+            axiosErr.status = 400;
+            axiosErr.config = {
+                method: 'post',
+                url: 'https://dev.abdm.gov.in/api/hiecm/hip/v3/link/token/generate',
+            };
+            axiosErr.response = {
+                status: 400,
+                headers: { 'x-request-id': 'gw-err-1', 'content-type': 'application/json' },
+                data: { error: { code: 'ABDM-1101', message: 'Invalid field' } },
+            };
+
+            const httpErrGw = new HipGatewayAdapter({
+                config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'mock-jwt',
+                httpClient: async () => { throw axiosErr; },
+            });
+            const httpErrSvc = createHipLinkingService({ models, gateway: httpErrGw, patientResolver });
+            const ctrlA = createAbdmHipController({ linkingService: httpErrSvc, patientResolver, models });
+
+            const rA = makeRes();
+            await ctrlA.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', forceRefresh: true },
+            }, rA.res);
+
+            assert.equal(rA.out.statusCode, 400);
+            assert.deepEqual(rA.out.body, {
+                success: false,
+                code: 'HIP_ERROR',
+                message: 'Request failed with status code 400',
+                abdmStatus: 400,
+                abdmError: { error: { code: 'ABDM-1101', message: 'Invalid field' } },
+            });
+
+            // Logged once by HipGatewayAdapter, not duplicated in controller
+            assert.equal(capturedLogs.length, 1);
+            assert.match(String(capturedLogs[0][0]), /Upstream HTTP error response/);
+            const metaA = capturedLogs[0][1];
+            assert.equal(metaA.method, 'POST');
+            assert.equal(metaA.url, 'https://dev.abdm.gov.in/api/hiecm/hip/v3/link/token/generate');
+            assert.equal(metaA.message, 'Request failed with status code 400');
+            assert.equal(metaA.status, 400);
+            assert.deepEqual(metaA.headers, axiosErr.response.headers);
+            assert.equal(metaA.headersJson, JSON.stringify(axiosErr.response.headers));
+            assert.deepEqual(metaA.data, axiosErr.response.data);
+            assert.equal(metaA.dataJson, JSON.stringify(axiosErr.response.data));
+
+            // Case B: Gateway session token failure (abdm.client.js fail() shape with abdmDiagnostics)
+            capturedLogs.length = 0;
+            const sessErr = new Error('Gateway session rejected (401)');
+            sessErr.status = 401;
+            sessErr.abdmDetails = { error: { code: 'ABDM-AUTH-401', message: 'Bad client secret' } };
+            sessErr.abdmDiagnostics = {
+                method: 'POST',
+                url: 'https://dev.abdm.gov.in/api/hiecm/gateway/v3/sessions',
+            };
+
+            const sessErrGw = new HipGatewayAdapter({
+                config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => { throw sessErr; },
+                httpClient: async () => { throw new Error('Should not dispatch HTTP'); },
+            });
+            const sessErrSvc = createHipLinkingService({ models, gateway: sessErrGw, patientResolver });
+            const ctrlB = createAbdmHipController({ linkingService: sessErrSvc, patientResolver, models });
+
+            const rB = makeRes();
+            await ctrlB.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', forceRefresh: true },
+            }, rB.res);
+
+            assert.equal(rB.out.statusCode, 502);
+            assert.deepEqual(rB.out.body, {
+                success: false,
+                code: 'HIP_ERROR',
+                message: 'Gateway session rejected (401)',
+                abdmStatus: 401,
+                abdmError: { error: { code: 'ABDM-AUTH-401', message: 'Bad client secret' } },
+            });
+            assert.equal(capturedLogs.length, 1);
+            assert.equal(capturedLogs[0][1].url, 'https://dev.abdm.gov.in/api/hiecm/gateway/v3/sessions');
+            assert.equal(capturedLogs[0][1].status, 401);
+            assert.equal(capturedLogs[0][1].dataJson, JSON.stringify(sessErr.abdmDetails));
+
+            // Case C: Non-HTTP domain error omits abdmStatus / abdmError and does not emit upstream HTTP log
+            capturedLogs.length = 0;
+            const missingUserId = oid();
+            const rC = makeRes();
+            await ctrlA.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(missingUserId) },
+                query: {},
+                body: { patientModel: 'User' },
+            }, rC.res);
+
+            assert.equal(rC.out.statusCode, 404);
+            assert.equal(rC.out.body.success, false);
+            assert.equal('abdmStatus' in rC.out.body, false);
+            assert.equal('abdmError' in rC.out.body, false);
+            assert.equal(capturedLogs.length, 0);
+        } finally {
+            console.error = origConsoleError;
+        }
+    });
+
+    it('Fix 7: generate-token logs sanitized outbound request right before dispatch & on error without altering payload or unrelated endpoints', async () => {
+        const { sanitizeHeaders } = require('../../src/modules/abdmHip/hipGateway.adapter');
+
+        // Unit check sanitizeHeaders directly
+        const masked = sanitizeHeaders({
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'REQUEST-ID': '11111111-1111-4111-8111-111111111111',
+            TIMESTAMP: '2026-12-08T12:00:00.000Z',
+            'X-CM-ID': 'sbx',
+            'X-HIP-ID': 'HFR-APOLLO-01',
+            Authorization: 'Bearer super-secret-jwt',
+            'x-client-secret': 'super-client-secret',
+        });
+        assert.deepEqual(masked, {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'REQUEST-ID': '11111111-1111-4111-8111-111111111111',
+            TIMESTAMP: '2026-12-08T12:00:00.000Z',
+            'X-CM-ID': 'sbx',
+            'X-HIP-ID': 'HFR-APOLLO-01',
+            Authorization: 'Bearer [REDACTED]',
+            'x-client-secret': '[REDACTED]',
+        });
+
+        const infoLogs = [];
+        const errorLogs = [];
+        const dispatched = [];
+        const origConsoleLog = console.log;
+        const origConsoleError = console.error;
+        console.log = (...args) => { infoLogs.push(args); };
+        console.error = (...args) => { errorLogs.push(args); };
+
+        try {
+            const payload = {
+                abhaNumber: '12-3456-7890-1234',
+                abhaAddress: 'aditi.sharma@sbx',
+                name: 'Aditi Sharma',
+                gender: 'F',
+                yearOfBirth: 1993,
+            };
+
+            // A. Pre-dispatch logging on success (generateLinkToken)
+            const gwOk = new HipGatewayAdapter({
+                config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'raw-gateway-jwt-999',
+                httpClient: async (reqCfg) => {
+                    dispatched.push(reqCfg);
+                    return { status: 202, data: { status: 'ACCEPTED' } };
+                },
+            });
+
+            await gwOk.generateLinkToken({
+                hipId: 'HFR-APOLLO-01',
+                body: payload,
+                requestId: '11111111-1111-4111-8111-111111111111',
+                timestamp: '2026-12-08T12:00:00.000Z',
+            });
+
+            // Real HTTP dispatch was NOT altered
+            assert.equal(dispatched.length, 1);
+            assert.equal(dispatched[0].headers.Authorization, 'Bearer raw-gateway-jwt-999');
+            assert.deepEqual(dispatched[0].data, payload);
+
+            // Outbound request logged with masked Authorization and full data
+            assert.equal(infoLogs.length, 1);
+            assert.match(String(infoLogs[0][0]), /Outbound request/);
+            const preLog = infoLogs[0][1];
+            assert.equal(preLog.method, 'POST');
+            assert.equal(preLog.url, 'https://dev.abdm.gov.in/api/hiecm/v3/token/generate-token');
+            assert.equal(preLog.headers['REQUEST-ID'], '11111111-1111-4111-8111-111111111111');
+            assert.equal(preLog.headers.TIMESTAMP, '2026-12-08T12:00:00.000Z');
+            assert.equal(preLog.headers['X-CM-ID'], 'sbx');
+            assert.equal(preLog.headers['X-HIP-ID'], 'HFR-APOLLO-01');
+            assert.equal(preLog.headers['Content-Type'], 'application/json');
+            assert.equal(preLog.headers.Authorization, 'Bearer [REDACTED]');
+            assert.equal(JSON.stringify(preLog).includes('raw-gateway-jwt-999'), false);
+            assert.deepEqual(preLog.data, payload);
+
+            // B. Unrelated endpoint does NOT emit Outbound request log or outboundRequest error field
+            infoLogs.length = 0;
+            errorLogs.length = 0;
+            await gwOk.onDiscover({
+                hipId: 'HFR-APOLLO-01',
+                body: { requestId: '11111111-1111-4111-8111-111111111111' },
+            });
+            assert.equal(infoLogs.length, 0);
+
+            // C. Network error without err.response still logs outbound request on error for generate-token
+            const gwNetErr = new HipGatewayAdapter({
+                config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'raw-gateway-jwt-err',
+                httpClient: async () => { throw new Error('connect ETIMEDOUT'); },
+            });
+            await assert.rejects(
+                () => gwNetErr.generateLinkToken({
+                    hipId: 'HFR-APOLLO-01',
+                    body: payload,
+                    requestId: '22222222-2222-4222-8222-222222222222',
+                    timestamp: '2026-12-08T12:01:00.000Z',
+                }),
+                /ETIMEDOUT/
+            );
+            assert.equal(infoLogs.length, 1);
+            assert.equal(errorLogs.length, 1);
+            assert.match(String(errorLogs[0][0]), /Outbound request error/);
+            const errMeta = errorLogs[0][1];
+            assert.equal(errMeta.outboundRequest.method, 'POST');
+            assert.equal(errMeta.outboundRequest.url, 'https://dev.abdm.gov.in/api/hiecm/v3/token/generate-token');
+            assert.equal(errMeta.outboundRequest.headers.Authorization, 'Bearer [REDACTED]');
+            assert.equal(errMeta.outboundRequest.headers['REQUEST-ID'], '22222222-2222-4222-8222-222222222222');
+            assert.deepEqual(errMeta.outboundRequest.data, payload);
+            assert.equal(JSON.stringify(errMeta).includes('raw-gateway-jwt-err'), false);
+        } finally {
+            console.log = origConsoleLog;
+            console.error = origConsoleError;
+        }
+    });
+
+    it('Fix 8: ABDM_MOCK_LINK_TOKEN=true safely mocks generate-token only outside production while still validating inputs', async () => {
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const { isMockLinkTokenEnabled } = require('../../src/modules/abdmHip/hipGateway.adapter');
+
+        const savedMockFlag = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const origConsoleLog = console.log;
+        const infoLogs = [];
+        console.log = (...args) => { infoLogs.push(args); };
+
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        try {
+            // A. Strict guard truth table
+            delete process.env.ABDM_MOCK_LINK_TOKEN;
+            process.env.NODE_ENV = 'development';
+            assert.equal(isMockLinkTokenEnabled(), false);
+
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            assert.equal(isMockLinkTokenEnabled(), false);
+
+            process.env.ABDM_MOCK_LINK_TOKEN = '1';
+            assert.equal(isMockLinkTokenEnabled(), false);
+
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.NODE_ENV = 'production';
+            assert.equal(isMockLinkTokenEnabled(), false);
+
+            process.env.NODE_ENV = 'PRODUCTION';
+            assert.equal(isMockLinkTokenEnabled(), false);
+
+            process.env.NODE_ENV = 'development';
+            assert.equal(isMockLinkTokenEnabled(), true);
+
+            const controller = createAbdmHipController({ linkingService, patientResolver, models });
+
+            // B. Input & patient validations still run when mock mode is enabled
+            const badIdRes = makeRes();
+            await controller.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: 'not-an-object-id' },
+                query: {},
+                body: { patientModel: 'User' },
+            }, badIdRes.res);
+            assert.equal(badIdRes.out.statusCode, 400);
+
+            const missingPatientRes = makeRes();
+            await controller.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(oid()) },
+                query: {},
+                body: { patientModel: 'User' },
+            }, missingPatientRes.res);
+            assert.equal(missingPatientRes.out.statusCode, 404);
+            assert.equal(gatewayCalls.length, 0);
+
+            // C. Mock enabled in development skips outbound gateway call, logs clearly, persists READY token, and returns mock metadata
+            infoLogs.length = 0;
+            const mockRes = makeRes();
+            await controller.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User' },
+            }, mockRes.res);
+
+            assert.equal(gatewayCalls.length, 0, 'Outbound gateway HTTP call must be skipped in mock mode');
+            assert.equal(mockRes.out.statusCode, 200);
+            assert.equal(mockRes.out.body.success, true);
+            assert.equal(mockRes.out.body.mocked, true);
+            assert.equal(mockRes.out.body.reused, false);
+            assert.equal(mockRes.out.body.status, 'READY');
+            assert.equal(mockRes.out.body.tokenStatus, 'READY');
+            assert.match(String(mockRes.out.body.note), /ABDM_MOCK_LINK_TOKEN=true/);
+            assert.ok(String(mockRes.out.body.token).startsWith('mock-abdm-link-token-'));
+            assert.equal(mockRes.out.body.linkToken, mockRes.out.body.token);
+            assert.ok(mockRes.out.body.requestId);
+            assert.ok(mockRes.out.body.issuedAt);
+            assert.ok(mockRes.out.body.expiresAt);
+            assert.equal(mockRes.out.body.ttlDays, 180);
+            assert.equal(mockRes.out.body.abhaAddress, 'aditi.sharma@sbx');
+
+            const issuedMs = new Date(mockRes.out.body.issuedAt).getTime();
+            const expiresMs = new Date(mockRes.out.body.expiresAt).getTime();
+            assert.ok(expiresMs - issuedMs >= 179 * 24 * 60 * 60 * 1000);
+
+            assert.ok(infoLogs.some((args) => /\[MOCK MODE\]/.test(String(args[0]))));
+
+            // Subsequent GET link-token/status reflects READY mock token cleanly
+            const statusRes = makeRes();
+            await controller.getLinkTokenStatus({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: { patientModel: 'User' },
+            }, statusRes.res);
+            assert.equal(statusRes.out.statusCode, 200);
+            assert.equal(statusRes.out.body.data.status, 'READY');
+            assert.equal(statusRes.out.body.data.isUsable, true);
+
+            // Direct HipGatewayAdapter.generateLinkToken mock bypass also validates payload and skips httpClient
+            let directTransportCalled = 0;
+            const directGw = new HipGatewayAdapter({
+                config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => { throw new Error('Should not fetch token in mock mode'); },
+                httpClient: async () => {
+                    directTransportCalled += 1;
+                    return { status: 202, data: {} };
+                },
+            });
+            await assert.rejects(
+                () => directGw.generateLinkToken({ hipId: 'HFR-APOLLO-01', body: { abhaAddress: 'bad' } }),
+                /abhaNumber/
+            );
+            const directMock = await directGw.generateLinkToken({
+                hipId: 'HFR-APOLLO-01',
+                body: {
+                    abhaNumber: '12-3456-7890-1234',
+                    abhaAddress: 'aditi.sharma@sbx',
+                    name: 'Aditi Sharma',
+                    gender: 'F',
+                    yearOfBirth: 1993,
+                },
+            });
+            assert.equal(directTransportCalled, 0);
+            assert.equal(directMock.status, 200);
+            assert.equal(directMock.mocked, true);
+
+            // D. Production guard overrides ABDM_MOCK_LINK_TOKEN=true and calls real gateway
+            process.env.NODE_ENV = 'production';
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            const prodRes = makeRes();
+            await controller.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', forceRefresh: true },
+            }, prodRes.res);
+            assert.equal(gatewayCalls.length, 1, 'Production must always use real ABDM gateway even if ABDM_MOCK_LINK_TOKEN=true');
+            assert.equal(prodRes.out.statusCode, 202);
+            assert.equal(prodRes.out.body.status, 'PENDING');
+            assert.equal(prodRes.out.body.mocked, undefined);
+
+            // E. Disabled flag outside production uses real gateway
+            process.env.NODE_ENV = 'development';
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            const realDevRes = makeRes();
+            await controller.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', forceRefresh: true },
+            }, realDevRes.res);
+            assert.equal(gatewayCalls.length, 2);
+            assert.equal(realDevRes.out.statusCode, 202);
+            assert.equal(realDevRes.out.body.status, 'PENDING');
+            assert.equal(realDevRes.out.body.mocked, undefined);
+        } finally {
+            console.log = origConsoleLog;
+            if (savedMockFlag === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMockFlag;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+        }
+    });
+
+    it('Fix 9: GET /patients/:patientId/source-records returns clean patient records across models with tenant isolation & preserves manual createCareContext', async () => {
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const appt1Id = oid();
+        const appt2Id = oid();
+        const otherPatientApptId = oid();
+        const lab1Id = oid();
+        const clinicPatId = oid();
+        const otherHospId = oid();
+
+        const usersList = [
+            {
+                _id: userA,
+                hospitalId: hospA,
+                name: 'Aditi Sharma',
+                phone: '9876543210',
+                gender: 'F',
+                dob: '1993-08-19',
+                patientId: 'APL-101',
+                isActive: true,
+                abdm: { isVerified: true, abhaAddress: 'aditi.sharma@sbx', abhaNumber: '12-3456-7890-1234' },
+                fertilityProfile: {
+                    documents: [
+                        { _id: 'doc-1', fileName: 'Previous_USG_Scan.pdf', docType: 'Scan', uploadedAt: '2026-12-01T10:00:00.000Z' },
+                    ],
+                },
+            },
+        ];
+        const clinicPatientsList = [
+            {
+                _id: clinicPatId,
+                clinicId: hospA,
+                name: 'Kiran Verma',
+                phone: '9876500000',
+                gender: 'M',
+                dob: '1990-01-01',
+                patientUid: 'CP-101',
+                isActive: true,
+                abdm: { isVerified: true, abhaAddress: 'kiran@sbx', abhaNumber: '11-2233-4455-6677' },
+                reports: [
+                    { name: 'Clinic CBC Report', filename: 'cbc-clinic.pdf', uploadedAt: '2026-12-05T09:00:00.000Z' },
+                ],
+            },
+        ];
+        const appointmentsList = [
+            {
+                _id: appt1Id,
+                hospitalId: hospA,
+                userId: userA,
+                doctorName: 'Rao',
+                department: 'General Medicine',
+                visitType: 'New Consultation',
+                status: 'completed',
+                appointmentDate: new Date('2026-12-02T10:00:00.000Z'),
+            },
+            {
+                _id: appt2Id,
+                hospitalId: hospA,
+                userId: userA,
+                doctorName: 'Mehta',
+                department: 'Cardiology',
+                visitType: 'Follow-up',
+                status: 'confirmed',
+                appointmentDate: new Date('2026-12-08T10:00:00.000Z'),
+            },
+            {
+                _id: otherPatientApptId,
+                hospitalId: hospA,
+                userId: oid(),
+                doctorName: 'Other',
+                appointmentDate: new Date('2026-12-08T11:00:00.000Z'),
+            },
+        ];
+        const labReportsList = [
+            {
+                _id: lab1Id,
+                hospitalId: hospA,
+                userId: userA,
+                reportNumber: 'REP-101',
+                status: 'RELEASED',
+                tests: [{ testName: 'Complete Blood Count' }],
+                createdAt: new Date('2026-12-06T08:00:00.000Z'),
+            },
+        ];
+
+        const customResolver = createPatientResolver({
+            models: {
+                Hospital: createStaticModel([{ _id: hospA, name: 'Apollo Care Hospital', isActive: true, abdm: { enabled: true, hipId: 'HFR-APOLLO-01' } }]),
+                User: createStaticModel(usersList),
+                ClinicPatient: createStaticModel(clinicPatientsList),
+                Appointment: createStaticModel(appointmentsList),
+                LabReport: createStaticModel(labReportsList),
+                Admission: createStaticModel([]),
+            },
+        });
+        const customLinking = createHipLinkingService({ models, gateway, patientResolver: customResolver });
+        const controller = createAbdmHipController({ linkingService: customLinking, patientResolver: customResolver, models });
+
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        // 1. Lists Appointment options sorted newest-first with clean labels and strict patient/tenant isolation
+        const rAppt = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Appointment', sourceDb: 'master' },
+        }, rAppt.res);
+        assert.equal(rAppt.out.statusCode, 200);
+        assert.equal(rAppt.out.body.success, true);
+        assert.equal(Array.isArray(rAppt.out.body.records), true);
+        assert.equal(rAppt.out.body.records.length, 2);
+        assert.equal(rAppt.out.body.data.length, 2);
+        assert.equal(rAppt.out.body.data[0].sourceRecordId, String(appt2Id));
+        assert.equal(rAppt.out.body.data[0].suggestedHiType, 'OPConsultation');
+        assert.equal(rAppt.out.body.data[0].recordDate, '2026-12-08');
+        assert.match(rAppt.out.body.data[0].label, /Dr\. Mehta/);
+        assert.equal(rAppt.out.body.data.some((x) => x.sourceRecordId === String(otherPatientApptId)), false);
+
+        // 2. LabReport, UserDocument, ClinicPatientReport, and empty Admission list cleanly
+        const rLab = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'LabReport', sourceDb: 'master' },
+        }, rLab.res);
+        assert.equal(rLab.out.statusCode, 200);
+        assert.equal(rLab.out.body.data.length, 1);
+        assert.equal(rLab.out.body.data[0].suggestedHiType, 'DiagnosticReport');
+        assert.match(rLab.out.body.data[0].label, /Complete Blood Count/);
+
+        const rDoc = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'UserDocument', sourceDb: 'master' },
+        }, rDoc.res);
+        assert.equal(rDoc.out.statusCode, 200);
+        assert.equal(rDoc.out.body.data.length, 1);
+        assert.equal(rDoc.out.body.data[0].sourceRecordId, 'doc-1');
+
+        const rClinicRep = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(clinicPatId) },
+            query: { patientModel: 'ClinicPatient', sourceModel: 'ClinicPatientReport', sourceDb: 'master' },
+        }, rClinicRep.res);
+        assert.equal(rClinicRep.out.statusCode, 200);
+        assert.equal(rClinicRep.out.body.data.length, 1);
+        assert.equal(rClinicRep.out.body.data[0].sourceRecordId, 'cbc-clinic.pdf');
+
+        const rEmptyAdm = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Admission', sourceDb: 'master' },
+        }, rEmptyAdm.res);
+        assert.equal(rEmptyAdm.out.statusCode, 200);
+        assert.deepEqual(rEmptyAdm.out.body.data, []);
+
+        // 3. Cross-tenant / invalid parameters fail cleanly
+        const rCrossTenant = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: otherHospId,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Appointment' },
+        }, rCrossTenant.res);
+        assert.equal(rCrossTenant.out.statusCode, 404);
+
+        const rBadDb = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Appointment', sourceDb: 'invalid' },
+        }, rBadDb.res);
+        assert.equal(rBadDb.out.statusCode, 400);
+
+        const rUnknownModel = makeRes();
+        await controller.listPatientSourceRecords({
+            effectiveHospitalId: hospA,
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Role' },
+        }, rUnknownModel.res);
+        assert.equal(rUnknownModel.out.statusCode, 200);
+        assert.deepEqual(rUnknownModel.out.body.data, []);
+
+        // 4. Explicit/manual POST createCareContext contract continues working identically
+        const rCreate = makeRes();
+        await controller.createCareContext({
+            effectiveHospitalId: hospA,
+            body: {
+                patientId: String(userA),
+                patientModel: 'User',
+                hiType: 'OPConsultation',
+                sourceDb: 'master',
+                sourceModel: 'Appointment',
+                sourceRecordId: 'manual-explicit-id-01',
+                recordDate: '2026-12-08',
+                display: 'Manual OPD Entry - Dec 2026',
+            },
+        }, rCreate.res);
+        assert.equal(rCreate.out.statusCode, 201);
+        assert.equal(rCreate.out.body.success, true);
+        assert.equal(rCreate.out.body.data.sourceRecordId, 'manual-explicit-id-01');
+    });
+
+    it('Fix 10: mock care-contexts/link bypasses outbound gateway only in non-production, marks LINKED cleanly, and falls back to real gateway otherwise', async () => {
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const { isMockCareContextLinkEnabled } = require('../../src/modules/abdmHip/hipGateway.adapter');
+
+        const savedMockTokenFlag = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedMockLinkFlag = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const origConsoleLog = console.log;
+        const infoLogs = [];
+        console.log = (...args) => { infoLogs.push(args); };
+
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        try {
+            // A. Guard truth table
+            delete process.env.ABDM_MOCK_LINK_TOKEN;
+            delete process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+            process.env.NODE_ENV = 'development';
+            assert.equal(isMockCareContextLinkEnabled(), false);
+
+            // Falls back to isMockLinkTokenEnabled when ABDM_MOCK_CARE_CONTEXT_LINK is unset
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            assert.equal(isMockCareContextLinkEnabled(), true);
+
+            // Explicit ABDM_MOCK_CARE_CONTEXT_LINK='false' overrides ABDM_MOCK_LINK_TOKEN='true'
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'false';
+            assert.equal(isMockCareContextLinkEnabled(), false);
+
+            // Explicit ABDM_MOCK_CARE_CONTEXT_LINK='true' activates even if ABDM_MOCK_LINK_TOKEN='false'
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'true';
+            assert.equal(isMockCareContextLinkEnabled(), true);
+
+            // Production strictly disables mock regardless of flags
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'true';
+            process.env.NODE_ENV = 'production';
+            assert.equal(isMockCareContextLinkEnabled(), false);
+            process.env.NODE_ENV = 'PRODUCTION';
+            assert.equal(isMockCareContextLinkEnabled(), false);
+
+            // Prepare ready link token + 3 unlinked care contexts
+            process.env.NODE_ENV = 'development';
+            delete process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+
+            const controller = createAbdmHipController({ linkingService, patientResolver, models });
+            const genRes = makeRes();
+            await controller.generateLinkToken({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User' },
+            }, genRes.res);
+            assert.equal(genRes.out.statusCode, 200);
+            assert.equal(gatewayCalls.length, 0);
+
+            const { careContext: cc1 } = await linkingService.createOrUpsertCareContext({
+                hospitalId: hospA,
+                patientId: userA,
+                hiType: 'OPConsultation',
+                sourceModel: 'Appointment',
+                sourceRecordId: 'mock-link-appt-1',
+                display: 'OPD Visit 1',
+            });
+            const { careContext: cc2 } = await linkingService.createOrUpsertCareContext({
+                hospitalId: hospA,
+                patientId: userA,
+                hiType: 'OPConsultation',
+                sourceModel: 'Appointment',
+                sourceRecordId: 'mock-link-appt-2',
+                display: 'OPD Visit 2',
+            });
+            const { careContext: cc3 } = await linkingService.createOrUpsertCareContext({
+                hospitalId: hospA,
+                patientId: userA,
+                hiType: 'DiagnosticReport',
+                sourceModel: 'LabReport',
+                sourceRecordId: 'mock-link-lab-3',
+                display: 'CBC Report 3',
+            });
+
+            // B. Mock mode marks selected cc1 LINKED immediately without hitting gateway
+            infoLogs.length = 0;
+            const mockLinkRes = makeRes();
+            await controller.linkPatientCareContexts({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', careContextRefs: [cc1.referenceNumber] },
+            }, mockLinkRes.res);
+
+            assert.equal(gatewayCalls.length, 0);
+            assert.equal(mockLinkRes.out.statusCode, 200);
+            assert.equal(mockLinkRes.out.body.success, true);
+            assert.equal(mockLinkRes.out.body.mocked, true);
+            assert.equal(mockLinkRes.out.body.status, 'LINKED');
+            assert.equal(mockLinkRes.out.body.linkStatus, 'LINKED');
+            assert.equal(mockLinkRes.out.body.linkMethod, 'HIP_INITIATED');
+            assert.equal(mockLinkRes.out.body.requested, 1);
+            assert.equal(mockLinkRes.out.body.linked, 1);
+            assert.deepEqual(mockLinkRes.out.body.careContextRefs, [cc1.referenceNumber]);
+            assert.ok(infoLogs.some((args) => /\[MOCK MODE\]/.test(String(args[0]))));
+
+            const cc1Db = await models.HipCareContext.findOne({ hospitalId: hospA, referenceNumber: cc1.referenceNumber });
+            const cc2Db = await models.HipCareContext.findOne({ hospitalId: hospA, referenceNumber: cc2.referenceNumber });
+            assert.equal(cc1Db.linkStatus, 'LINKED');
+            assert.equal(cc1Db.linkMethod, 'HIP_INITIATED');
+            assert.ok(cc1Db.linkedAt);
+            assert.equal(cc2Db.linkStatus, 'CREATED');
+
+            // Direct gateway.linkCareContext mock also validates & masks X-LINK-TOKEN in logs
+            infoLogs.length = 0;
+            let directCalled = 0;
+            const directGw = new HipGatewayAdapter({
+                config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'jwt',
+                httpClient: async () => { directCalled += 1; return { status: 202 }; },
+            });
+            const directLinkRes = await directGw.linkCareContext({
+                hipId: 'HFR-APOLLO-01',
+                linkToken: 'secret-link-token-xyz',
+                body: {
+                    abhaNumber: '12-3456-7890-1234',
+                    abhaAddress: 'aditi.sharma@sbx',
+                    patient: [{
+                        referenceNumber: 'APL-101',
+                        display: 'Aditi Sharma',
+                        hiType: 'OPConsultation',
+                        count: 1,
+                        careContexts: [{ referenceNumber: cc2.referenceNumber, display: cc2.display }],
+                    }],
+                },
+            });
+            assert.equal(directCalled, 0);
+            assert.equal(directLinkRes.status, 200);
+            assert.equal(directLinkRes.mocked, true);
+            assert.equal(JSON.stringify(infoLogs).includes('secret-link-token-xyz'), false);
+
+            // C. Production strictly blocks mock and hits real gateway (202 LINK_REQUESTED)
+            process.env.NODE_ENV = 'production';
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'true';
+            const prodLinkRes = makeRes();
+            await controller.linkPatientCareContexts({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', careContextRefs: [cc2.referenceNumber] },
+            }, prodLinkRes.res);
+
+            assert.equal(gatewayCalls.length, 1);
+            assert.equal(prodLinkRes.out.statusCode, 202);
+            assert.equal(prodLinkRes.out.body.status, 'LINK_REQUESTED');
+            assert.equal(prodLinkRes.out.body.linkStatus, 'LINK_REQUESTED');
+            assert.equal(prodLinkRes.out.body.mocked, undefined);
+
+            // D. Explicit ABDM_MOCK_CARE_CONTEXT_LINK='false' hits real gateway even in development
+            process.env.NODE_ENV = 'development';
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'false';
+            const nonMockDevRes = makeRes();
+            await controller.linkPatientCareContexts({
+                effectiveHospitalId: hospA,
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', careContextRefs: [cc3.referenceNumber] },
+            }, nonMockDevRes.res);
+
+            assert.equal(gatewayCalls.length, 2);
+            assert.equal(nonMockDevRes.out.statusCode, 202);
+            assert.equal(nonMockDevRes.out.body.status, 'LINK_REQUESTED');
+            assert.equal(nonMockDevRes.out.body.mocked, undefined);
+        } finally {
+            console.log = origConsoleLog;
+            if (savedMockTokenFlag === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMockTokenFlag;
+            if (savedMockLinkFlag === undefined) delete process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+            else process.env.ABDM_MOCK_CARE_CONTEXT_LINK = savedMockLinkFlag;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+        }
+    });
+
+    it('Fix 11: source-records query compiles cleanly against real Mongoose Appointment/clinical schemas (no ObjectId CastError on MRN strings)', async () => {
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const { buildPatientRefClauses } = require('../../src/modules/abdmHip/hipPatientResolver.service');
+        const RealAppointment = require('../../src/models/appointment.model');
+        const RealLabReport = require('../../src/models/labReport.model');
+        const RealAdmission = require('../../src/models/admission.model');
+        const RealClinicalVisit = require('../../src/models/clinicalVisit.model');
+        const RealPharmacyOrder = require('../../src/models/pharmacyOrder.model');
+        const RealReport = require('../../src/models/report.model');
+
+        const patientWithMrn = {
+            _id: userA,
+            hospitalId: hospA,
+            name: 'Aditi Sharma',
+            patientId: 'APL-101',
+            uhid: 'UHID-9988',
+            isActive: true,
+        };
+
+        // Wrap RealModel so Mongoose runs real .cast(Model) against schema types (catching CastError without needing mongod)
+        const makeCastVerifyingModel = (RealModel, docs) => ({
+            schema: RealModel.schema,
+            find(query) {
+                // Triggers real Mongoose query casting against schema path types (ObjectId vs Mixed vs String)
+                RealModel.find(query).cast(RealModel);
+                let limitNum = 50;
+                const chain = {
+                    sort() { return chain; },
+                    limit(n) { limitNum = n; return chain; },
+                    lean() { return chain; },
+                    then(resolve, reject) {
+                        try {
+                            const matched = docs.slice(0, limitNum);
+                            return resolve(matched);
+                        } catch (e) {
+                            return reject(e);
+                        }
+                    },
+                };
+                return chain;
+            },
+        });
+
+        // 1. Direct schema-level cast check across all 6 clinical models for MRN/UHID patient
+        for (const RealModel of [RealAppointment, RealLabReport, RealAdmission, RealClinicalVisit, RealPharmacyOrder, RealReport]) {
+            const clauses = buildPatientRefClauses(RealModel, {
+                objectIds: [userA],
+                stringIds: [String(userA), 'APL-101', 'UHID-9988'],
+            });
+            assert.ok(clauses.length > 0);
+            RealModel.find({ hospitalId: hospA, $or: clauses }).cast(RealModel);
+        }
+
+        // Verify Mixed field includes both ObjectId and string values while ObjectId field excludes MRN strings
+        const apptClauses = buildPatientRefClauses(RealAppointment, {
+            objectIds: [userA],
+            stringIds: [String(userA), 'APL-101', 'UHID-9988'],
+        });
+        const clinicPatClause = apptClauses.find((c) => Object.prototype.hasOwnProperty.call(c, 'clinicPatientId'));
+        assert.ok(clinicPatClause);
+        assert.equal(clinicPatClause.clinicPatientId.$in.length, 1);
+        assert.equal(clinicPatClause.clinicPatientId.$in[0] instanceof mongoose.Types.ObjectId, true);
+
+        const userIdClause = apptClauses.find((c) => Object.prototype.hasOwnProperty.call(c, 'userId'));
+        assert.ok(userIdClause);
+        assert.equal(userIdClause.userId.$in.some((v) => v instanceof mongoose.Types.ObjectId), true);
+        assert.equal(userIdClause.userId.$in.includes('APL-101'), true);
+
+        // 2. End-to-end controller test with real Appointment schema casting returning 200 { success: true, records: [...] } and []
+        const apptObjId = oid();
+        const castResolver = createPatientResolver({
+            models: {
+                Hospital: createStaticModel([{ _id: hospA, name: 'Apollo Care Hospital', isActive: true, abdm: { enabled: true, hipId: 'HFR-APOLLO-01' } }]),
+                User: createStaticModel([patientWithMrn]),
+                ClinicPatient: createStaticModel([]),
+                Appointment: makeCastVerifyingModel(RealAppointment, [
+                    {
+                        _id: apptObjId,
+                        hospitalId: hospA,
+                        userId: userA,
+                        doctorName: 'Rao',
+                        department: 'OPD',
+                        visitType: 'New Consultation',
+                        status: 'completed',
+                        appointmentDate: new Date('2026-12-08T10:00:00.000Z'),
+                    },
+                ]),
+                Admission: makeCastVerifyingModel(RealAdmission, []),
+            },
+        });
+        const castLinking = createHipLinkingService({ models, gateway, patientResolver: castResolver });
+        const ctrl = createAbdmHipController({ linkingService: castLinking, patientResolver: castResolver, models });
+
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        const rAppt = makeRes();
+        await ctrl.listPatientSourceRecords({
+            effectiveHospitalId: String(hospA),
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Appointment', sourceDb: 'master' },
+        }, rAppt.res);
+        assert.equal(rAppt.out.statusCode, 200);
+        assert.equal(rAppt.out.body.success, true);
+        assert.equal(Array.isArray(rAppt.out.body.records), true);
+        assert.equal(rAppt.out.body.records.length, 1);
+        assert.equal(rAppt.out.body.records[0].sourceRecordId, String(apptObjId));
+
+        // Empty records returns 200 { success: true, records: [] }
+        const rEmpty = makeRes();
+        await ctrl.listPatientSourceRecords({
+            effectiveHospitalId: String(hospA),
+            params: { patientId: String(userA) },
+            query: { patientModel: 'User', sourceModel: 'Admission', sourceDb: 'master' },
+        }, rEmpty.res);
+        assert.equal(rEmpty.out.statusCode, 200);
+        assert.equal(rEmpty.out.body.success, true);
+        assert.deepEqual(rEmpty.out.body.records, []);
+        assert.deepEqual(rEmpty.out.body.data, []);
+    });
+});
