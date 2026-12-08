@@ -47,6 +47,55 @@ function extractNonJsonErrorMessage(raw) {
     return trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220) || null;
 }
 
+function formatBearer(rawToken) {
+    const clean = String(rawToken || '').trim();
+    if (!clean) return '';
+    return /^Bearer\s+/i.test(clean) ? clean : `Bearer ${clean}`;
+}
+
+function normalizeErrorBody(raw) {
+    if (raw === null || raw === undefined) return raw;
+    if (Buffer.isBuffer(raw) || raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+        try {
+            const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+            const str = buf.toString('utf8').trim();
+            if (!str) return null;
+            try { return JSON.parse(str); } catch (_) { return str; }
+        } catch (_) {
+            return null;
+        }
+    }
+    return raw;
+}
+
+function resolveOaepHashFromAlgorithm(encryptionAlgorithm) {
+    const raw = String(encryptionAlgorithm || '').trim();
+    if (!raw) {
+        // Fallback only when ABDM omits the field; matches documented RSA/ECB/OAEPWithSHA-1AndMGF1Padding
+        return { algorithm: 'RSA/ECB/OAEPWithSHA-1AndMGF1Padding', oaepHash: 'sha1' };
+    }
+    const upper = raw.toUpperCase();
+    if (upper === 'RSA/ECB/OAEPWITHSHA-1ANDMGF1PADDING' || (upper.includes('OAEP') && /SHA-?1\b/.test(upper))) {
+        return { algorithm: raw, oaepHash: 'sha1' };
+    }
+    if (upper === 'RSA/ECB/OAEPWITHSHA-256ANDMGF1PADDING' || (upper.includes('OAEP') && /SHA-?256\b/.test(upper))) {
+        return { algorithm: raw, oaepHash: 'sha256' };
+    }
+    throw new Error(`Unsupported ABDM public certificate encryptionAlgorithm: ${raw}`);
+}
+
+function extractUserTokens(data) {
+    if (!data || typeof data !== 'object') return null;
+    const t = data.tokens && typeof data.tokens === 'object' ? data.tokens : data;
+    const token = t.token || data.token || null;
+    const refreshToken = t.refreshToken || data.refreshToken || null;
+    const tToken = t.tToken || data.tToken || null;
+    const expiresIn = Number(t.expiresIn || data.expiresIn) || null;
+    const refreshExpiresIn = Number(t.refreshExpiresIn || data.refreshExpiresIn) || null;
+    if (!token && !refreshToken && !tToken) return null;
+    return { token, refreshToken, tToken, expiresIn, refreshExpiresIn };
+}
+
 class AbdmConfigError extends Error {
     constructor(message = 'ABDM is not configured. Set ABDM_CLIENT_ID and ABDM_CLIENT_SECRET in the server environment.') {
         super(message);
@@ -56,13 +105,31 @@ class AbdmConfigError extends Error {
     }
 }
 
+class AbdmOutboundBlockedError extends Error {
+    constructor(message = 'External ABDM HTTP requests are blocked in local test mode (set ABDM_BLOCK_OUTBOUND=false to allow).', diagnostics = null) {
+        super(message);
+        this.name = 'AbdmOutboundBlockedError';
+        this.status = 503;
+        this.code = 'LOCAL_ABDM_OUTBOUND_BLOCKED';
+        this.abdmCode = 'LOCAL_ABDM_OUTBOUND_BLOCKED';
+        this.isOutboundBlocked = true;
+        this.abdmDiagnostics = diagnostics || {
+            blocked: true,
+            code: 'LOCAL_ABDM_OUTBOUND_BLOCKED',
+        };
+    }
+}
+
 class AbdmClient {
     constructor() {
         this.token = null;
         this.tokenExpiry = 0;
         this._tokenPromise = null;
         this.cert = null;
+        this.certAlgorithm = null;
+        this.certOaepHash = null;
         this.certExpiry = 0;
+        this._certPromise = null;
     }
 
     isConfigured() { return config.isConfigured(); }
@@ -70,10 +137,43 @@ class AbdmClient {
 
     assertConfigured() { if (!this.isConfigured()) throw new AbdmConfigError(); }
 
+    assertOutboundAllowed(url, ctx = {}) {
+        const guard = typeof config.shouldBlockOutboundUrl === 'function'
+            ? config.shouldBlockOutboundUrl(url)
+            : { blocked: false };
+        if (!guard.blocked) return;
+
+        const safeTarget = safeUrlLabel(url);
+        const method = ctx.method ? String(ctx.method).toUpperCase() : 'HTTP';
+        const diagnostics = {
+            method,
+            url: safeTarget || null,
+            status: 503,
+            blocked: true,
+            code: 'LOCAL_ABDM_OUTBOUND_BLOCKED',
+            operation: ctx.operation || null,
+            reason: guard.reason || null,
+            requestId: ctx.requestId || null,
+            xCmId: config.xCmId || null,
+        };
+        throw new AbdmOutboundBlockedError(
+            `LOCAL_ABDM_OUTBOUND_BLOCKED: ${guard.reason} (blocked ${method} request to ${safeTarget || 'external ABDM endpoint'})`,
+            diagnostics
+        );
+    }
+
     clearTokenCache() {
         this.token = null;
         this.tokenExpiry = 0;
         this._tokenPromise = null;
+    }
+
+    clearCertCache() {
+        this.cert = null;
+        this.certAlgorithm = null;
+        this.certOaepHash = null;
+        this.certExpiry = 0;
+        this._certPromise = null;
     }
 
     _agentFor(url) {
@@ -96,13 +196,14 @@ class AbdmClient {
 
     /** Gateway session token (HIE-CM V3 primary; legacy v0.5 only in sandbox if V3 returns 404). */
     async getGatewayToken() {
+        const v3Url = `${config.gatewayBase}/gateway/v3/sessions`;
+        this.assertOutboundAllowed(v3Url, { method: 'POST', operation: 'getGatewayToken' });
         this.assertConfigured();
         const now = Date.now();
         if (this.token && now < this.tokenExpiry - 60000) return this.token;
         if (this._tokenPromise) return this._tokenPromise;
 
         this._tokenPromise = (async () => {
-            const v3Url = `${config.gatewayBase}/gateway/v3/sessions`;
             const v3ReqHeaders = this.headers(null);
             try {
                 const res = await axios.post(
@@ -117,6 +218,9 @@ class AbdmClient {
                 this.tokenExpiry = Date.now() + (Number(data.expiresIn) || 1200) * 1000;
                 return token;
             } catch (v3Err) {
+                if (v3Err && (v3Err.isOutboundBlocked || v3Err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
+                    throw v3Err;
+                }
                 const v3Status = v3Err && v3Err.response && v3Err.response.status;
                 // Only fall back to legacy v0.5 in sandbox if the V3 route itself returns 404.
                 // Never overwrite a V3 400/401/403 or hit sandbox legacy URLs in production.
@@ -131,6 +235,7 @@ class AbdmClient {
                 }
 
                 const legacyUrl = `${config.legacyGatewayBase}/v0.5/sessions`;
+                this.assertOutboundAllowed(legacyUrl, { method: 'POST', operation: 'getGatewayTokenLegacy' });
                 const legacyReqHeaders = this.headers(null);
                 try {
                     const res = await axios.post(
@@ -163,106 +268,421 @@ class AbdmClient {
     }
 
     /**
-     * Generic authenticated call. Returns { data, status, requestId }.
-     * Retries once on 401 with a fresh token.
+     * Generic authenticated call. Returns { data, status, requestId, contentType }.
+     * - Disables automatic redirects (maxRedirects: 0).
+     * - Retries once on 401 by refreshing the gateway session token.
+     * - Controlled retry ONLY for safe idempotent GET calls on transient 5xx/429/network errors.
      */
-    async call(method, url, { body, extraHeaders = {}, auth = true } = {}) {
+    async call(method, url, { body, extraHeaders = {}, auth = true, responseType = 'json', correlationId = null, retryable = null } = {}) {
+        const httpMethod = String(method || 'get').toUpperCase();
+        const requestId = correlationId ? String(correlationId).trim() : uuidv4();
+        this.assertOutboundAllowed(url, { method: httpMethod, requestId, operation: 'call' });
         this.assertConfigured();
-        const requestId = uuidv4();
+        const allowTransientRetry = retryable !== null ? Boolean(retryable) : httpMethod === 'GET';
+        const maxTransientAttempts = allowTransientRetry ? Math.max(0, Number(config.retryCount) || 0) : 0;
 
         const attempt = async () => {
             const token = auth ? await this.getGatewayToken() : null;
             const res = await axios({
-                method,
+                method: httpMethod.toLowerCase(),
                 url,
                 data: body,
                 headers: this.headers(token, { 'REQUEST-ID': requestId, ...extraHeaders }),
                 timeout: config.timeoutMs,
                 maxRedirects: 0,
+                responseType,
                 httpsAgent: this._agentFor(url),
             });
-            return { data: res.data, status: res.status, requestId };
+            return {
+                data: res.data,
+                status: res.status,
+                requestId,
+                contentType: (res.headers && res.headers['content-type']) || null,
+            };
         };
 
-        try {
-            return await attempt();
-        } catch (err) {
-            if (err.response && err.response.status === 401 && auth) {
-                this.clearTokenCache();
-                try {
-                    return await attempt();
-                } catch (err2) {
-                    this.fail(err2, `ABDM ${method.toUpperCase()} call failed`, { method: method.toUpperCase(), url, requestId, xCmId: config.xCmId });
+        let transientAttempt = 0;
+        let refreshedAuth = false;
+        while (true) {
+            try {
+                return await attempt();
+            } catch (err) {
+                if (err && (err.isConfigError || err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
+                    throw err;
                 }
+                const status = err && err.response && err.response.status;
+                if (status === 401 && auth && !refreshedAuth) {
+                    refreshedAuth = true;
+                    this.clearTokenCache();
+                    continue;
+                }
+                const isTransientStatus = status === 429 || (status >= 500 && status < 600);
+                const isTransientNet = !status && Boolean(err && err.code && ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EAI_AGAIN'].includes(err.code));
+                if (transientAttempt < maxTransientAttempts && (isTransientStatus || isTransientNet)) {
+                    transientAttempt += 1;
+                    const delay = (Number(config.retryDelayMs) || 350) * transientAttempt;
+                    await new Promise((resolve) => setTimeout(resolve, delay));
+                    continue;
+                }
+                this.fail(err, `ABDM ${httpMethod} call failed`, { method: httpMethod, url, requestId, xCmId: config.xCmId });
             }
-            this.fail(err, `ABDM ${method.toUpperCase()} call failed`, { method: method.toUpperCase(), url, requestId, xCmId: config.xCmId });
         }
     }
 
     // ── Encryption (Aadhaar / mobile / OTP) ──────────────────────────────────
-    async getAbhaPublicKeyPem() {
+    async getAbhaPublicKeyMaterial() {
+        const certUrl = `${config.abhaBase}/v3/profile/public/certificate`;
+        this.assertOutboundAllowed(certUrl, { method: 'GET', operation: 'getAbhaPublicKeyMaterial' });
         const now = Date.now();
-        if (this.cert && now < this.certExpiry) return this.cert;
-        const { data } = await this.call('get', `${config.abhaBase}/v3/profile/public/certificate`);
-        const b64 = String((data && data.publicKey) || '').replace(/\s+/g, '');
-        if (!b64) throw new Error('ABDM did not return a public key');
-        this.cert = `-----BEGIN PUBLIC KEY-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----`;
-        this.certExpiry = now + 6 * 60 * 60 * 1000;
-        return this.cert;
+        if (this.cert && this.certOaepHash && now < this.certExpiry) {
+            return {
+                pem: this.cert,
+                encryptionAlgorithm: this.certAlgorithm,
+                oaepHash: this.certOaepHash,
+            };
+        }
+        if (this._certPromise) return this._certPromise;
+
+        this._certPromise = (async () => {
+            const { data } = await this.call('get', `${config.abhaBase}/v3/profile/public/certificate`);
+            const b64 = String((data && data.publicKey) || '').replace(/\s+/g, '');
+            if (!b64) throw new Error('ABDM did not return a public key');
+            const { algorithm, oaepHash } = resolveOaepHashFromAlgorithm(data && data.encryptionAlgorithm);
+            this.cert = `-----BEGIN PUBLIC KEY-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----`;
+            this.certAlgorithm = algorithm;
+            this.certOaepHash = oaepHash;
+            this.certExpiry = Date.now() + 6 * 60 * 60 * 1000;
+            return { pem: this.cert, encryptionAlgorithm: this.certAlgorithm, oaepHash: this.certOaepHash };
+        })();
+
+        try {
+            return await this._certPromise;
+        } finally {
+            this._certPromise = null;
+        }
     }
 
-    /** RSA/ECB/OAEPWithSHA-1AndMGF1Padding, base64 */
+    async getAbhaPublicKeyPem() {
+        const mat = await this.getAbhaPublicKeyMaterial();
+        return mat.pem;
+    }
+
+    /** Encrypts sensitive value using the algorithm named by /v3/profile/public/certificate (base64). */
     async rsaEncrypt(plain) {
-        const pem = await this.getAbhaPublicKeyPem();
+        if (plain === undefined || plain === null || plain === '') {
+            throw new Error('Cannot RSA-encrypt empty value');
+        }
+        const { pem, oaepHash } = await this.getAbhaPublicKeyMaterial();
         return crypto.publicEncrypt(
-            { key: pem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' },
+            { key: pem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash },
             Buffer.from(String(plain), 'utf8')
         ).toString('base64');
     }
 
-    // ── ABHA V3: create ──────────────────────────────────────────────────────
-    async requestEnrolOtp({ aadhaar }) {
+    // ── ABHA V3: Group 1 — Create ABHA by Aadhaar OTP ────────────────────────
+    async requestEnrolOtp({ aadhaar, txnId = '' }) {
         const loginId = await this.rsaEncrypt(aadhaar);
-        const { data } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
-            body: { txnId: '', scope: ['abha-enrol'], loginHint: 'aadhaar', loginId, otpSystem: 'aadhaar' },
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
+            body: {
+                txnId: txnId ? String(txnId).trim() : '',
+                scope: ['abha-enrol'],
+                loginHint: 'aadhaar',
+                loginId,
+                otpSystem: 'aadhaar',
+            },
         });
-        return { txnId: data && data.txnId, message: data && data.message };
+        return { txnId: data && data.txnId, message: data && data.message, requestId };
     }
 
     async enrolByAadhaar({ txnId, otp, mobile }) {
         const otpBlock = { txnId, otpValue: await this.rsaEncrypt(otp) };
         if (mobile) otpBlock.mobile = String(mobile).replace(/\D/g, '').slice(-10);
-        const { data } = await this.call('post', `${config.abhaBase}/v3/enrollment/enrol/byAadhaar`, {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/enrol/byAadhaar`, {
             body: {
-                txnId,
-                scope: ['abha-enrol'],
                 authData: { authMethods: ['otp'], otp: otpBlock },
                 consent: { code: 'abha-enrollment', version: '1.4' },
             },
         });
         const profile = (data && (data.ABHAProfile || data.profile || data)) || null;
-        return { profile, isNew: Boolean(data && data.isNew) };
+        return {
+            profile,
+            isNew: Boolean(data && data.isNew),
+            txnId: (data && data.txnId) || txnId,
+            message: (data && data.message) || '',
+            tokens: extractUserTokens(data),
+            requestId,
+        };
     }
 
-
-    // ── ABHA V3: verify / link existing ──────────────────────────────────────
-    async requestLoginOtp({ loginHint, loginId, otpSystem, scope }) {
-        const encrypted = await this.rsaEncrypt(loginId);
-        const { data } = await this.call('post', `${config.abhaBase}/v3/profile/login/request/otp`, {
-            body: { scope, loginHint, loginId: encrypted, otpSystem },
+    async requestEnrolMobileOtp({ txnId, mobile }) {
+        const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
+        const loginId = await this.rsaEncrypt(cleanMobile);
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
+            body: {
+                txnId: String(txnId || '').trim(),
+                scope: ['abha-enrol', 'mobile-verify'],
+                loginHint: 'mobile',
+                loginId,
+                otpSystem: 'abdm',
+            },
         });
-        return { txnId: data && data.txnId, message: data && data.message };
+        return { txnId: (data && data.txnId) || txnId, message: data && data.message, requestId };
+    }
+
+    async verifyEnrolMobileOtp({ txnId, otp }) {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/auth/byAbdm`, {
+            body: {
+                scope: ['abha-enrol', 'mobile-verify'],
+                authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
+            },
+        });
+        return {
+            txnId: (data && data.txnId) || txnId,
+            authResult: data && data.authResult,
+            message: (data && data.message) || '',
+            accounts: (data && data.accounts) || [],
+            requestId,
+        };
+    }
+
+    async requestEnrolEmailOtp({ txnId, email }) {
+        const loginId = await this.rsaEncrypt(String(email || '').trim().toLowerCase());
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
+            body: {
+                txnId: String(txnId || '').trim(),
+                scope: ['abha-enrol', 'email-verify'],
+                loginHint: 'email',
+                loginId,
+                otpSystem: 'abdm',
+            },
+        });
+        return { txnId: (data && data.txnId) || txnId, message: data && data.message, requestId };
+    }
+
+    async verifyEnrolEmailOtp({ txnId, otp }) {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/auth/byAbdm`, {
+            body: {
+                scope: ['abha-enrol', 'email-verify'],
+                authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
+            },
+        });
+        return {
+            txnId: (data && data.txnId) || txnId,
+            authResult: data && data.authResult,
+            message: (data && data.message) || '',
+            requestId,
+        };
+    }
+
+    async getEnrolAddressSuggestions({ txnId }) {
+        const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/enrollment/enrol/suggestion`, {
+            extraHeaders: { TRANSACTION_ID: String(txnId || '').trim() },
+        });
+        return {
+            txnId: (data && data.txnId) || txnId,
+            abhaAddressList: (data && Array.isArray(data.abhaAddressList) ? data.abhaAddressList : []),
+            requestId,
+        };
+    }
+
+    async createAbhaAddress({ txnId, abhaAddress, preferred = 1 }) {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/enrol/abha-address`, {
+            body: {
+                txnId: String(txnId || '').trim(),
+                abhaAddress: String(abhaAddress || '').trim(),
+                preferred: Number(preferred) === 0 ? 0 : 1,
+            },
+        });
+        return {
+            txnId: (data && data.txnId) || txnId,
+            healthIdNumber: data && data.healthIdNumber,
+            preferredAbhaAddress: data && data.preferredAbhaAddress,
+            requestId,
+        };
+    }
+
+    // ── ABHA V3: Groups 2, 4, 5 — Profile Login, Find by Mobile, Card & Update Mobile ──
+    async requestLoginOtp({ loginHint, loginId, otpSystem, scope, txnId = null }) {
+        const encrypted = await this.rsaEncrypt(loginId);
+        const body = { scope, loginHint, loginId: encrypted, otpSystem };
+        if (txnId) body.txnId = String(txnId).trim();
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/login/request/otp`, { body });
+        return { txnId: (data && data.txnId) || txnId, message: data && data.message, requestId };
     }
 
     async verifyLogin({ txnId, otp, scope }) {
-        const { data } = await this.call('post', `${config.abhaBase}/v3/profile/login/verify`, {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/login/verify`, {
             body: {
-                txnId,
                 scope,
                 authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
             },
         });
-        return { profile: (data && data.ABHAProfile) || null, authResult: data && data.authResult };
+        return {
+            profile: (data && (data.ABHAProfile || (Array.isArray(data.accounts) && data.accounts.length === 1 ? data.accounts[0] : null))) || null,
+            accounts: (data && Array.isArray(data.accounts)) ? data.accounts : [],
+            authResult: data && data.authResult,
+            message: (data && data.message) || '',
+            txnId: (data && data.txnId) || txnId,
+            tokens: extractUserTokens(data),
+            requestId,
+        };
+    }
+
+    async searchAbhaByMobile({ mobile }) {
+        const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
+        const encryptedMobile = await this.rsaEncrypt(cleanMobile);
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/account/abha/search`, {
+            body: { scope: ['search-abha'], mobile: encryptedMobile },
+        });
+        const list = Array.isArray(data) ? data : (data ? [data] : []);
+        const first = list[0] || {};
+        return {
+            txnId: first.txnId || (data && data.txnId) || null,
+            accounts: Array.isArray(first.ABHA) ? first.ABHA : (Array.isArray(first.accounts) ? first.accounts : []),
+            raw: list,
+            requestId,
+        };
+    }
+
+    async getProfileAccount({ xToken }) {
+        const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account`, {
+            extraHeaders: { 'X-token': formatBearer(xToken) },
+        });
+        return { profile: data || null, requestId };
+    }
+
+    async getQrCode({ xToken }) {
+        const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/qrCode`, {
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
+            responseType: 'arraybuffer',
+        });
+        return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
+    }
+
+    async getAbhaCard({ xToken }) {
+        const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/abha-card`, {
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
+            responseType: 'arraybuffer',
+        });
+        return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
+    }
+
+    async downloadAbhaCard({ xToken }) {
+        const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/download-abha-card`, {
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/pdf, application/json, */*' },
+            responseType: 'arraybuffer',
+        });
+        return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
+    }
+
+    async refreshProfileToken({ rToken }) {
+        const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/request/token`, {
+            extraHeaders: { 'R-token': formatBearer(rToken) },
+        });
+        return { tokens: extractUserTokens(data), requestId };
+    }
+
+    async requestUpdateMobileOtp({ xToken, mobile }) {
+        const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
+        const loginId = await this.rsaEncrypt(cleanMobile);
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/account/request/otp`, {
+            extraHeaders: { 'X-token': formatBearer(xToken) },
+            body: {
+                scope: ['abha-profile', 'mobile-verify'],
+                loginHint: 'mobile',
+                loginId,
+                otpSystem: 'abdm',
+            },
+        });
+        return { txnId: data && data.txnId, message: data && data.message, requestId };
+    }
+
+    async verifyUpdateMobileOtp({ xToken, txnId, otp }) {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/account/verify`, {
+            extraHeaders: { 'X-token': formatBearer(xToken) },
+            body: {
+                scope: ['abha-profile', 'mobile-verify'],
+                authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
+            },
+        });
+        return {
+            txnId: (data && data.txnId) || txnId,
+            authResult: data && data.authResult,
+            message: (data && data.message) || '',
+            accounts: (data && data.accounts) || [],
+            requestId,
+        };
+    }
+
+    // ── ABHA V3: Group 3 — PHR Web Login via ABHA Address ────────────────────
+    async searchPhrAbhaAddress({ abhaAddress }) {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/search`, {
+            body: { abhaAddress: String(abhaAddress || '').trim() },
+        });
+        return {
+            healthIdNumber: data && data.healthIdNumber,
+            abhaAddress: (data && data.abhaAddress) || abhaAddress,
+            authMethods: (data && Array.isArray(data.authMethods)) ? data.authMethods : [],
+            status: data && data.status,
+            requestId,
+        };
+    }
+
+    async requestPhrLoginOtp({ abhaAddress, otpSystem, scope, txnId = null }) {
+        const loginId = await this.rsaEncrypt(String(abhaAddress || '').trim());
+        const body = { scope, loginHint: 'abha-address', loginId, otpSystem };
+        if (txnId) body.txnId = String(txnId).trim();
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/request/otp`, { body });
+        return { txnId: (data && data.txnId) || txnId, message: data && data.message, requestId };
+    }
+
+    async verifyPhrLogin({ txnId, otp, scope }) {
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/verify`, {
+            body: {
+                scope,
+                authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
+            },
+        });
+        return {
+            authResult: data && data.authResult,
+            message: (data && data.message) || '',
+            txnId: (data && data.txnId) || txnId,
+            tokens: extractUserTokens(data),
+            profile: (data && data.ABHAProfile) || null,
+            requestId,
+        };
+    }
+
+    async getPhrProfile({ xToken }) {
+        const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha-profile`, {
+            extraHeaders: { 'X-token': formatBearer(xToken) },
+        });
+        return { profile: data || null, requestId };
+    }
+
+    async getPhrCard({ xToken }) {
+        const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha/phr-card`, {
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
+            responseType: 'arraybuffer',
+        });
+        return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
+    }
+
+    async getPhrQrCode({ xToken }) {
+        const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha/qr-code`, {
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
+            responseType: 'arraybuffer',
+        });
+        return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
+    }
+
+    // ── Gateway / Scan & Share (Phase 3 helper) ──────────────────────────────
+    async sendPatientOnShare({ hipId, body }) {
+        const res = await this.call('post', `${config.gatewayBase}${config.paths.onShare}`, {
+            extraHeaders: { 'X-HIP-ID': hipId },
+            body,
+        });
+        return { requestId: res.requestId, status: res.status };
     }
 
     // ── Bridge ───────────────────────────────────────────────────────────────
@@ -325,7 +745,7 @@ class AbdmClient {
 
     /** Sanitised error: never leaks credentials, tokens, Aadhaar, OTPs or request payloads. */
     fail(err, defaultMessage, ctx = {}) {
-        if (err && err.isConfigError) throw err;
+        if (err && (err.isConfigError || err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw err;
 
         // Preserve sanitized error & diagnostics if err was already normalized by getGatewayToken()
         if (err && !err.response && err.abdmDiagnostics) {
@@ -338,7 +758,7 @@ class AbdmClient {
         }
 
         const status = (err && err.response && err.response.status) || (err && err.status) || 502;
-        const d = err && err.response && err.response.data;
+        const d = normalizeErrorBody(err && err.response && err.response.data);
         const resHeaders = (err && err.response && err.response.headers) || {};
         let msg = null;
 
@@ -393,3 +813,6 @@ class AbdmClient {
 
 module.exports = new AbdmClient();
 module.exports.AbdmConfigError = AbdmConfigError;
+module.exports.AbdmOutboundBlockedError = AbdmOutboundBlockedError;
+module.exports.resolveOaepHashFromAlgorithm = resolveOaepHashFromAlgorithm;
+module.exports.extractUserTokens = extractUserTokens;

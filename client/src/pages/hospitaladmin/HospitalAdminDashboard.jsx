@@ -8,6 +8,8 @@ import { adminAPI, uploadAPI, hospitalAPI, aiWalletAPI, labAPI } from '../../uti
 import BedManagement from './BedManagement';
 import OTRoomManagement from './OTRoomManagement';
 import OTDashboard from './OTDashboard';
+import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
+import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import '../administration/SuperAdmin.css';
 import '../centraladmin/CentralAdminDashboard.css';
 import './HospitalAdminDashboard.css';
@@ -983,6 +985,7 @@ const HospitalAdminDashboard = () => {
         { id: 'labpricing', label: 'Lab Pricing' },
         { id: 'aiwallet', label: 'AI Intelligence' },
         { id: 'accounts', label: 'Accounts' },
+        { id: 'abdm', label: 'ABDM Readiness & Scan' },
     ];
 
     const renderAIIntelligenceContent = (isModal = false) => {
@@ -1409,6 +1412,12 @@ const HospitalAdminDashboard = () => {
                                             <line x1="14" y1="18" x2="14" y2="11" />
                                             <line x1="18" y1="18" x2="18" y2="11" />
                                             <polygon points="12 2 20 7 4 7" />
+                                        </svg>
+                                    )}
+                                    {tab.id === 'abdm' && (
+                                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                            <path d="m9 12 2 2 4-4" />
                                         </svg>
                                     )}
                                 </div>
@@ -3402,6 +3411,13 @@ const HospitalAdminDashboard = () => {
                                 <p>This feature is coming soon.</p>
                             </div>
                         )}
+                    </div>
+                )}
+
+                {activeTab === 'abdm' && (
+                    <div className="tab-pane" style={{ display: 'grid', gap: '16px' }}>
+                        <AbdmReadinessPanel mode="hospital" />
+                        <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />
                     </div>
                 )}
 

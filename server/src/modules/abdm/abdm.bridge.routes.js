@@ -44,13 +44,15 @@ const requireHospitalAdmin = (req, res, next) => {
         : [];
     const isHospAdmin =
         roleCompact === 'hospitaladmin' ||
+        roleCompact === 'clinicadmin' ||
         (role === 'admin' && (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats')));
 
     if (isHospAdmin && req.user && req.user.hospitalId) return next();
-    return res.status(403).json({ success: false, message: 'Hospital administrator access required' });
+    return res.status(403).json({ success: false, message: 'Hospital or clinic administrator access required' });
 };
 
 router.get('/config', verifyToken, requirePlatformAdmin, c.getConfig);
+router.get('/readiness', verifyToken, requirePlatformAdmin, c.getReadiness);
 router.patch('/url', verifyToken, requirePlatformAdmin, c.registerUrl);   // kept path for the existing UI; body ignored
 router.get('/probe', verifyToken, requirePlatformAdmin, c.probe);
 router.get('/verify', verifyToken, requirePlatformAdmin, c.verify);

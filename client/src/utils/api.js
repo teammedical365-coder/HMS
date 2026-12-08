@@ -931,16 +931,16 @@ export const reportAPI = {
         const response = await apiClient.get(`/api/reports/patient/${patientId}`);
         return response.data;
     },
-    generateAISummary: async (fileUrl, mimeType, fileName) => {
-        const response = await apiClient.post('/api/reports/summary', { fileUrl, mimeType, fileName });
+    generateAISummary: async (fileUrl, mimeType, fileName, patientId = null) => {
+        const response = await apiClient.post('/api/reports/summary', { fileUrl, mimeType, fileName, patientId });
         return response.data;
     },
     analyzeMedia: async (fileUrl, mimeType, question, fileName) => {
         const response = await apiClient.post('/api/reports/analyze', { fileUrl, mimeType, question, fileName });
         return response.data;
     },
-    searchReports: async (patientId, keyword) => {
-        const response = await apiClient.post('/api/reports/search', { patientId, keyword });
+    searchReports: async (patientId, keyword, options = {}) => {
+        const response = await apiClient.post('/api/reports/search', { patientId, keyword, ...options });
         return response.data;
     },
     compareReports: async (latestFileUrl, latestMimeType, previousFileUrl, previousMimeType, patientId) => {
@@ -1176,6 +1176,10 @@ export const labAPI = {
             const qs = new URLSearchParams(params).toString();
             return (await apiClient.get(`/api/lab/results/verification-queue${qs ? `?${qs}` : ''}`)).data;
         },
+        getWorkstationQueue: async (params = {}) => {
+            const qs = new URLSearchParams(params).toString();
+            return (await apiClient.get(`/api/lab/results/workstation${qs ? `?${qs}` : ''}`)).data;
+        },
         startReview: async (id) => (await apiClient.post(`/api/lab/results/${id}/start-review`)).data,
         getHistoryList: async (params = {}) => {
             const qs = new URLSearchParams(params).toString();
@@ -1212,8 +1216,11 @@ export const labAPI = {
         getReportById: async (id) => (await apiClient.get(`/api/lab/reports/${id}`)).data,
         getPreviewUrl: (id) => `/api/lab/reports/${id}/preview`,
         getDownloadUrl: (id) => `/api/lab/reports/${id}/download`,
+        getReportPdfBlob: async (id, disposition = 'inline') => (
+            await apiClient.get(`/api/lab/reports/${id}/${disposition === 'attachment' ? 'download' : 'preview'}`, { responseType: 'blob' })
+        ).data,
         submitReview: async (id) => (await apiClient.post(`/api/lab/reports/${id}/submit-review`)).data,
-        approveReport: async (id) => (await apiClient.post(`/api/lab/reports/${id}/approve`)).data,
+        approveReport: async (id, data = {}) => (await apiClient.post(`/api/lab/reports/${id}/approve`, data)).data,
         rejectReport: async (id, data) => (await apiClient.post(`/api/lab/reports/${id}/reject`, data)).data,
         releaseReport: async (id) => (await apiClient.post(`/api/lab/reports/${id}/release`)).data,
         amendReport: async (id, data) => (await apiClient.post(`/api/lab/reports/${id}/amend`, data)).data,

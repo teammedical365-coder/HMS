@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
-import { patientAPI, receptionAPI, reportAPI, consentAPI, doctorAPI, patientPolicyAPI } from '../../utils/api';
+import { patientAPI, receptionAPI, reportAPI, consentAPI, doctorAPI, patientPolicyAPI, abdmAPI } from '../../utils/api';
 import PatientPolicySection from '../../components/insurance/PatientPolicySection';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -46,6 +46,7 @@ import FamilyHealthTree from './FamilyHealthTree';
 import PatientVialsSection from '../../components/vials/PatientVialsSection';
 import DoctorIPDOrdersPanel from '../../components/ipd/DoctorIPDOrdersPanel';
 import AbdmSection from '../../components/abdm/AbdmSection';
+import { canAccessAbhaForUser } from '../../utils/abdmAccess';
 
 const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const { id: patientId, department: deptParam } = useParams();
@@ -65,6 +66,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
 
     const isDoctor = dynRole.includes('doctor') || userRole.includes('doctor');
     const isNurse = dynRole.includes('nurse') || userRole.includes('nurse') || permissions.includes('nurse_access');
+    const canAccessAbha = canAccessAbhaForUser(currentUser);
 
     const [searchParams] = useSearchParams();
 
@@ -75,6 +77,10 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [activeTab, setActiveTab] = useState(searchParams.get('tab') || 'timeline');
+    const [abhaLoading, setAbhaLoading] = useState(false);
+    const [abhaError, setAbhaError] = useState('');
+    const [abhaDeniedByServer, setAbhaDeniedByServer] = useState(false);
+    const abhaVisible = canAccessAbha && !abhaDeniedByServer;
 
     // Consent & Document States
     const [consentList, setConsentList] = useState([]);
@@ -223,6 +229,34 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
         }
     };
 
+    const fetchAbhaStatus = async (resolvedPatientId) => {
+        if (!resolvedPatientId || !canAccessAbha) return;
+        setAbhaLoading(true);
+        setAbhaError('');
+        try {
+            const statusRes = await abdmAPI.getStatus(resolvedPatientId);
+            if (statusRes?.success && statusRes.abdm) {
+                setAbhaDeniedByServer(false);
+                setPatientData((prev) => (prev ? {
+                    ...prev,
+                    abdm: {
+                        ...(prev.abdm || {}),
+                        ...statusRes.abdm
+                    }
+                } : prev));
+            }
+        } catch (abhaErr) {
+            const code = abhaErr?.response?.status;
+            if (code === 403 || code === 401) {
+                setAbhaDeniedByServer(true);
+            } else if (code !== 503) {
+                setAbhaError(abhaErr?.response?.data?.message || 'Unable to refresh ABHA status.');
+            }
+        } finally {
+            setAbhaLoading(false);
+        }
+    };
+
     const fetchProfile = async () => {
         setLoading(true);
         try {
@@ -235,6 +269,9 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                 setPatientData(res.user);
                 setTimeline(res.timeline || []);
                 setInsurancePolicies(res.insurancePolicies || []);
+                if (res.user._id && canAccessAbha) {
+                    fetchAbhaStatus(res.user._id);
+                }
 
                 const fp = res.user.fertilityProfile || {};
                 if (Array.isArray(fp.consentForms) && fp.consentForms.length > 0) {
@@ -902,18 +939,26 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
             </div>
 
             {/* ====== ABDM / ABHA INTEGRATION SECTION ====== */}
-            <AbdmSection 
-                patient={patientData} 
-                onPatientUpdate={(updatedAbha) => {
-                    setPatientData(prev => ({
-                        ...prev,
-                        abdm: {
-                            ...(prev.abdm || {}),
-                            ...updatedAbha
+            {abhaVisible && patientData?._id && (
+                <AbdmSection 
+                    patient={patientData} 
+                    loadingStatus={abhaLoading}
+                    statusError={abhaError}
+                    onPatientUpdate={(updatedAbha) => {
+                        setAbhaError('');
+                        setPatientData(prev => ({
+                            ...prev,
+                            abdm: {
+                                ...(prev?.abdm || {}),
+                                ...updatedAbha
+                            }
+                        }));
+                        if (canAccessAbha && patientData?._id) {
+                            fetchAbhaStatus(patientData._id);
                         }
-                    }));
-                }} 
-            />
+                    }} 
+                />
+            )}
 
             {/* ====== TAB NAVIGATION ====== */}
             <div className="upp-tab-nav-wrapper">

@@ -5,6 +5,7 @@ import { useAuth } from '../../store/hooks';
 import { useBranding } from '../../context/BrandingContext';
 import { labAPI } from '../../utils/api';
 import { useLabAdminSummary } from '../../components/lab/LabAdminShell';
+import LabResultModal from './LabResultModal';
 import {
     FiCpu, FiCalendar, FiRefreshCw, FiSearch, FiArrowRight,
     FiClock, FiSettings, FiCheckCircle, FiEdit3, FiX, FiAlertTriangle
@@ -65,14 +66,21 @@ const resolveTubeCapPill = (containerType = '', specimenType = '') => {
     return { dot: '#0284c7', bg: '#eff6ff', border: '#dbeafe', text: '#1d4ed8', label: containerType || 'Sterile Container' };
 };
 
-const getBenchStageBadge = (status) => {
+const getBenchStageBadge = (status, sample = null) => {
+    if (sample?.resultSummary?.rejectedCount > 0) {
+        return { label: 'Needs Correction', cls: 'ltd-stage-rejected' };
+    }
     if (status === 'RECEIVED_AT_PROCESSING_LAB') return { label: 'Received at Lab', cls: 'ltd-stage-received' };
-    if (status === 'ACCEPTED' || status === 'PROCESSING_PENDING') return { label: 'Accepted', cls: 'ltd-stage-accepted' };
-    if (status === 'PROCESSING') return { label: 'Processing', cls: 'ltd-stage-processing' };
+    if (status === 'ACCEPTED' || status === 'PROCESSING_PENDING') return { label: 'Pending', cls: 'ltd-stage-pending' };
+    if (status === 'PROCESSING') return { label: 'In Analyzer Run', cls: 'ltd-stage-processing' };
     if (status === 'ON_HOLD') return { label: 'On Hold', cls: 'ltd-stage-hold' };
-    if (status === 'PROCESSING_COMPLETED') return { label: 'Processing Completed', cls: 'ltd-stage-completed' };
+    if (status === 'PROCESSING_COMPLETED') {
+        return sample?.resultSummary?.allPushed
+            ? { label: 'Pushed to Pathologist', cls: 'ltd-stage-completed' }
+            : { label: 'Run Completed', cls: 'ltd-stage-completed' };
+    }
     if (['DISPATCHED', 'IN_TRANSIT', 'ACCESSION_PENDING', 'COLLECTED'].includes(status)) {
-        return { label: 'Awaiting Receipt', cls: 'ltd-stage-pending' };
+        return { label: 'Pending', cls: 'ltd-stage-pending' };
     }
     if (['REJECTED', 'RECOLLECTION_REQUESTED', 'RECOLLECTION_PENDING'].includes(status)) {
         return { label: 'Rejected / Redraw', cls: 'ltd-stage-rejected' };
@@ -157,6 +165,7 @@ const LabBenchDashboard = () => {
 
     // Analyzer Bench Run Modal State
     const [runModal, setRunModal] = useState({ open: false, sample: null, mode: 'stage' }); // mode: 'stage' | 'reject'
+    const [entryModal, setEntryModal] = useState({ open: false, sample: null, testId: null, resultId: null, orderId: null });
     const [selectedInstrument, setSelectedInstrument] = useState('');
     const [targetStage, setTargetStage] = useState('');
     const [sampleCondition, setSampleCondition] = useState('Normal');
@@ -249,6 +258,33 @@ const LabBenchDashboard = () => {
         });
     }, [queueTab, activeQueueRows, allTubes, stageFilter, priorityFilter]);
 
+    // Open Test Result Entry & Analyzer Feeding Workstation Modal directly from Bench Queue
+    const openResultEntryForSample = (sample, explicitTest = null) => {
+        if (!sample?._id) return;
+        const summaryTests = sample.resultSummary?.tests || [];
+        const targetSummaryTest = explicitTest
+            || summaryTests.find((t) => !['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED'].includes(t.resultStatus))
+            || summaryTests[0]
+            || null;
+        const fallbackSampleTest = (sample.tests || [])[0] || null;
+
+        const targetTestId = targetSummaryTest?.testId || fallbackSampleTest?.testId || null;
+        const targetResultId = targetSummaryTest?.resultId || sample.resultSummary?.primaryResultId || null;
+
+        if (!targetTestId && !targetResultId) {
+            navigate(`/lab/results/entry?barcode=${encodeURIComponent(sample.barcode || '')}`);
+            return;
+        }
+
+        setEntryModal({
+            open: true,
+            sample,
+            testId: targetTestId,
+            resultId: targetResultId,
+            orderId: sample.orderId || null
+        });
+    };
+
     // Open Analyzer Bench Run Modal with valid options for the sample's current stage
     const openAnalyzerModal = (sample) => {
         const options = getValidStageOptions(sample);
@@ -257,8 +293,11 @@ const LabBenchDashboard = () => {
         const defaultInstrument = sample?.processing?.analyzerReference
             || (instruments.length > 0 ? `${instruments[0].name} (${instruments[0].instrumentType})` : 'Manual Bench / Standard Workstation');
 
+        // Default inbound triage right to ACCEPTED (Bench Ready) when Receive at Bench is clicked
+        const preferredOption = options.find((o) => o.value === 'ACCEPTED') || options[0];
+
         setSelectedInstrument(defaultInstrument);
-        setTargetStage(options[0].value);
+        setTargetStage(preferredOption.value);
         setSampleCondition(sample?.sampleCondition || 'Normal');
         setHoldReason(sample?.processing?.holdReason || '');
         setBenchNotes('');
@@ -267,7 +306,7 @@ const LabBenchDashboard = () => {
         setRunModal({ open: true, sample, mode: 'stage' });
     };
 
-    // Barcode Scanner Submit: locate sample and open Receive / Analyzer Run modal directly
+    // Barcode Scanner Submit: locate sample and open Receive / Analyzer Run / Enter Results modal directly
     const handleBarcodeScanSubmit = (e) => {
         e.preventDefault();
         const code = scanBarcodeInput.trim();
@@ -280,8 +319,8 @@ const LabBenchDashboard = () => {
 
         if (found) {
             setScanBarcodeInput('');
-            if (found.status === 'PROCESSING_COMPLETED') {
-                navigate(`/lab/results/entry?barcode=${encodeURIComponent(found.barcode)}`);
+            if (found.status === 'PROCESSING' || found.status === 'PROCESSING_COMPLETED' || (found.status === 'ON_HOLD' && found.processing?.startedAt)) {
+                openResultEntryForSample(found);
                 return;
             }
             const validOpts = getValidStageOptions(found);
@@ -629,7 +668,7 @@ const LabBenchDashboard = () => {
                             <tbody>
                                 {displayedRows.map((s) => {
                                     const cap = resolveTubeCapPill(s.containerType, s.specimenType);
-                                    const stage = getBenchStageBadge(s.status);
+                                    const stage = getBenchStageBadge(s.status, s);
                                     const prioRaw = String(s.priority || 'Routine').toUpperCase();
                                     const prioCls = prioRaw === 'STAT'
                                         ? 'ltd-prio-stat'
@@ -643,11 +682,13 @@ const LabBenchDashboard = () => {
                                         .join(', ') || 'Assay';
                                     const mrn = s.patientSnapshot?.mrn || s.patientSnapshot?.uhid || 'N/A';
 
-                                    const isInbound = ['COLLECTED', 'DISPATCHED', 'IN_TRANSIT', 'ACCESSION_PENDING'].includes(s.status);
-                                    const isReceivedNeedsAccept = s.status === 'RECEIVED_AT_PROCESSING_LAB';
+                                    const isInbound = ['COLLECTED', 'DISPATCHED', 'IN_TRANSIT', 'ACCESSION_PENDING', 'RECEIVED_AT_PROCESSING_LAB'].includes(s.status);
                                     const isReadyToLoad = s.status === 'ACCEPTED' || s.status === 'PROCESSING_PENDING';
                                     const isRunningOrHold = s.status === 'PROCESSING' || s.status === 'ON_HOLD';
                                     const isCompleted = s.status === 'PROCESSING_COMPLETED';
+                                    const isRejectedCorrection = (s.resultSummary?.rejectedCount || 0) > 0;
+                                    const isAllPushed = isCompleted && s.resultSummary?.allPushed && !isRejectedCorrection;
+                                    const canEnterResultsNow = isRunningOrHold || (isCompleted && !isAllPushed);
 
                                     return (
                                         <tr key={String(s._id)}>
@@ -709,14 +750,6 @@ const LabBenchDashboard = () => {
                                                     >
                                                         <FiClock size={13} /> Receive at Bench
                                                     </button>
-                                                ) : isReceivedNeedsAccept ? (
-                                                    <button
-                                                        type="button"
-                                                        className="ltd-btn-receive"
-                                                        onClick={() => openAnalyzerModal(s)}
-                                                    >
-                                                        <FiCheckCircle size={13} /> Accept Specimen
-                                                    </button>
                                                 ) : isReadyToLoad ? (
                                                     <button
                                                         type="button"
@@ -725,22 +758,32 @@ const LabBenchDashboard = () => {
                                                     >
                                                         <FiSettings size={13} /> Load on Instrument
                                                     </button>
-                                                ) : isRunningOrHold ? (
-                                                    <button
-                                                        type="button"
-                                                        className="ltd-btn-load"
-                                                        onClick={() => openAnalyzerModal(s)}
-                                                    >
-                                                        <FiSettings size={13} /> Update Run Stage
-                                                    </button>
-                                                ) : isCompleted ? (
-                                                    <button
-                                                        type="button"
-                                                        className="ltd-btn-results"
-                                                        onClick={() => navigate(`/lab/results/entry?barcode=${encodeURIComponent(s.barcode)}`)}
-                                                    >
-                                                        <FiEdit3 size={13} /> Enter Results
-                                                    </button>
+                                                ) : canEnterResultsNow ? (
+                                                    <div className="ltd-action-row">
+                                                        <button
+                                                            type="button"
+                                                            className="ltd-btn-results"
+                                                            onClick={() => openResultEntryForSample(s)}
+                                                        >
+                                                            <FiEdit3 size={13} /> Enter Results
+                                                        </button>
+                                                        {isRunningOrHold && (
+                                                            <button
+                                                                type="button"
+                                                                className="ltd-btn-stage-mini"
+                                                                onClick={() => openAnalyzerModal(s)}
+                                                                title="Update Run Stage / Put On Hold"
+                                                                aria-label="Update Run Stage"
+                                                            >
+                                                                <FiSettings size={13} />
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                ) : isAllPushed ? (
+                                                    <span className="ltd-stage-pill ltd-stage-completed">
+                                                        <FiCheckCircle size={12} style={{ marginRight: '4px', verticalAlign: '-2px' }} />
+                                                        Sent to Pathologist
+                                                    </span>
                                                 ) : (
                                                     <button type="button" className="ltd-btn-awaiting" disabled>
                                                         <FiClock size={13} /> Awaiting Collection
@@ -1008,6 +1051,30 @@ const LabBenchDashboard = () => {
                     </div>
                 </div>
             )}
+
+            {/* Inline Test Result Entry & Analyzer Feeding Workstation Modal */}
+            <LabResultModal
+                isOpen={entryModal.open}
+                onClose={() => setEntryModal({ open: false, sample: null, testId: null, resultId: null, orderId: null })}
+                sampleId={entryModal.sample?._id}
+                testId={entryModal.testId}
+                resultId={entryModal.resultId}
+                orderId={entryModal.orderId}
+                sampleTests={entryModal.sample?.resultSummary?.tests || entryModal.sample?.tests || null}
+                onSwitchSampleTest={(nextT) => {
+                    if (!nextT) return;
+                    setEntryModal((prev) => ({
+                        ...prev,
+                        testId: nextT.testId || prev.testId,
+                        resultId: nextT.resultId || null
+                    }));
+                }}
+                mode="entry"
+                onActionSuccess={() => {
+                    loadBenchData(false);
+                    if (shellCtx) shellCtx.refreshSummary();
+                }}
+            />
         </div>
     );
 };

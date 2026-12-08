@@ -7,6 +7,9 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import './ClinicDashboard.css';
 import MobileDatePicker from '../../components/MobileDatePicker';
+import AbdmRegistrationWidget from '../../components/abdm/AbdmRegistrationWidget';
+import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
+import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 
 // ─── PDF HELPERS ──────────────────────────────────────────────────────────────
 const getClinicInfo = () => {
@@ -512,6 +515,7 @@ const MODES = [
     { id: 'pharmacy', icon: '💊', label: 'Pharmacy', color: '#f97316', bg: '#fff7ed' },
     { id: 'billing', icon: '💰', label: 'Billing', color: '#f59e0b', bg: '#fffbeb' },
     { id: 'plans', icon: '📅', label: 'Treatment Plans', color: '#0891b2', bg: '#ecfeff' },
+    { id: 'abdm', icon: '🛡️', label: 'ABDM / Scan & Share', color: '#0284c7', bg: '#e0f2fe' },
 ];
 
 // ─────────────────────────────────────────────
@@ -560,8 +564,8 @@ const ClinicDashboard = () => {
                     <div className="switcher-buttons">
                         {MODES.filter(m => {
                             const role = (currentUser?.role || '').toLowerCase();
-                            if (role === 'doctor' || role === 'clinic doctor') return ['doctor', 'patients', 'overview'].includes(m.id);
-                            if (role === 'reception' || role === 'receptionist') return ['reception', 'patients', 'overview', 'billing', 'plans'].includes(m.id);
+                            if (role === 'doctor' || role === 'clinic doctor') return ['doctor', 'patients', 'overview', 'abdm'].includes(m.id);
+                            if (role === 'reception' || role === 'receptionist') return ['reception', 'patients', 'overview', 'billing', 'plans', 'abdm'].includes(m.id);
                             return true;
                         }).map(m => (
                             <button key={m.id}
@@ -617,6 +621,12 @@ const ClinicDashboard = () => {
                 {mode === 'pharmacy' && <PharmacyMode />}
                 {mode === 'billing' && <BillingMode />}
                 {mode === 'plans' && <TreatmentPlanMode />}
+                {mode === 'abdm' && (
+                    <div style={{ display: 'grid', gap: '16px' }}>
+                        <AbdmReadinessPanel mode="clinic" />
+                        <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />
+                    </div>
+                )}
             </div>
         </div>
     );
@@ -1187,6 +1197,7 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
     const [saving, setSaving] = useState(false);
     const [msg, setMsg] = useState({ type: '', text: '' });
     const [justRegistered, setJustRegistered] = useState(null);
+    const [abdmPreReg, setAbdmPreReg] = useState(null);
     // Reports state
     const [patientReports, setPatientReports] = useState([]);
     const [viewReport, setViewReport] = useState(null);
@@ -1281,10 +1292,20 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
         if (!form.aadhaarNumber || !/^\d{12}$/.test(form.aadhaarNumber)) return flash('error', 'Aadhaar Number is required and must be exactly 12 digits');
         setSaving(true);
         try {
-            const r = await clinicAPI.registerPatient(form);
+            const payload = {
+                ...form,
+                ...(abdmPreReg?.sessionId ? { abdmPreRegSessionId: abdmPreReg.sessionId } : {}),
+            };
+            const r = await clinicAPI.registerPatient(payload);
             if (r.success) {
                 if (!r.existing) setPatients(prev => [r.patient, ...prev]);
                 setJustRegistered(r.patient);
+                if (r.abdmLinkResult?.linked) {
+                    flash('success', 'Patient registered and ABHA verified & linked!');
+                } else if (r.abdmLinkResult && abdmPreReg?.sessionId) {
+                    flash('error', r.abdmLinkResult.message || 'Patient registered, but ABHA linking was blocked due to identity check.');
+                }
+                setAbdmPreReg(null);
                 setForm({ name: '', phone: '', email: '', dob: '', gender: 'Male', address: '', bloodGroup: '', allergies: '', chronicConditions: '', relatives: [], age: '', aadhaarNumber: '' });
                 try {
                     const pdf = generateRegistrationSlipPDF(r.patient);
@@ -1614,6 +1635,27 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
                     ) : (
                         <>
                             <h3 style={{ marginBottom: '16px' }}>👤 Register New Patient</h3>
+                            <AbdmRegistrationWidget
+                                formDemographics={{
+                                    name: form.name,
+                                    gender: form.gender,
+                                    dob: form.dob,
+                                    age: form.age,
+                                    mobile: form.phone,
+                                }}
+                                onVerifiedChange={setAbdmPreReg}
+                                onApplyDemographics={(fill) => {
+                                    setForm((prev) => ({
+                                        ...prev,
+                                        name: fill.fullName || [fill.firstName, fill.lastName].filter(Boolean).join(' ') || prev.name,
+                                        gender: fill.gender || prev.gender,
+                                        dob: fill.dob || prev.dob,
+                                        age: fill.age || prev.age,
+                                        phone: fill.mobile || prev.phone,
+                                    }));
+                                }}
+                                onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`, { state: { isClinicPatient: true } })}
+                            />
                             {/* Added paddingBottom so native DatePicker popup isn't clipped by the bottom of screen/emulator */}
                             <form onSubmit={handleRegister} className="clinic-form-grid" style={{ paddingBottom: '120px' }}>
                                 <div className="clinic-form-group">

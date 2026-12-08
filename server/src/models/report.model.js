@@ -51,6 +51,10 @@ const reportSchema = new mongoose.Schema({
     extractedText: {
         type: String,
         default: ''
+    },
+    aiSummaryText: {
+        type: String,
+        default: ''
     }
 });
 

@@ -199,6 +199,22 @@ router.post('/register', verifyToken, verifyReception, async (req, res) => {
 
             await user.save();
 
+            let abdmLinkResult = null;
+            if (req.body.abdmPreRegSessionId && hospitalId) {
+                try {
+                    const abhaService = require('../modules/abdm/abha.service');
+                    abdmLinkResult = await abhaService.finalizePreRegAbhaLink({
+                        hospitalId,
+                        patient: user,
+                        patientModel: 'User',
+                        sessionId: req.body.abdmPreRegSessionId,
+                        userId: req.user._id || req.user.id || null,
+                    });
+                } catch (abdmErr) {
+                    abdmLinkResult = { linked: false, status: 'FAILED', message: abdmErr.message };
+                }
+            }
+
             if (req.user.role === 'patient') {
                 const PatientAuth = require('../models/patientAuth.model');
                 const authRecord = await PatientAuth.findById(req.user.patientId || req.user._id);
@@ -208,7 +224,7 @@ router.post('/register', verifyToken, verifyReception, async (req, res) => {
                 }
             }
 
-            return res.status(200).json({ success: true, message: 'Patient record updated!', user });
+            return res.status(200).json({ success: true, message: 'Patient record updated!', user, abdmLinkResult });
         }
 
         // Create New Walk-in Patient — use smart hospital/clinic MRN sequence
@@ -230,10 +246,29 @@ router.post('/register', verifyToken, verifyReception, async (req, res) => {
         if (parsedAge !== undefined) userData.age = parsedAge;
         if (cleanAadhaar) userData.aadhaarNumber = cleanAadhaar;
         if (email) userData.email = email;
+        if (req.body.dob) userData.dob = String(req.body.dob).trim();
+        if (req.body.gender) userData.gender = String(req.body.gender).trim();
 
         const newUser = new User(userData);
 
         await newUser.save();
+
+        // Optional: Link pre-verified ABHA session cleanly with mandatory identity verification
+        let abdmLinkResult = null;
+        if (req.body.abdmPreRegSessionId && newUser.hospitalId) {
+            try {
+                const abhaService = require('../modules/abdm/abha.service');
+                abdmLinkResult = await abhaService.finalizePreRegAbhaLink({
+                    hospitalId: newUser.hospitalId,
+                    patient: newUser,
+                    patientModel: 'User',
+                    sessionId: req.body.abdmPreRegSessionId,
+                    userId: req.user._id || req.user.id || null,
+                });
+            } catch (abdmErr) {
+                abdmLinkResult = { linked: false, status: 'FAILED', message: abdmErr.message };
+            }
+        }
 
         // Optional: Save patient Insurance / TPA / Gov Health Policy details if provided during registration
         let savedInsurancePolicy = null;
@@ -263,7 +298,7 @@ router.post('/register', verifyToken, verifyReception, async (req, res) => {
             }
         }
 
-        res.status(201).json({ success: true, message: 'Patient registered successfully!', user: newUser, insurancePolicy: savedInsurancePolicy });
+        res.status(201).json({ success: true, message: 'Patient registered successfully!', user: newUser, insurancePolicy: savedInsurancePolicy, abdmLinkResult });
     } catch (error) {
         console.error("Register Error:", error);
         if (error.code === 11000) {
@@ -1398,4 +1433,5 @@ router.get('/stats', verifyToken, verifyReception, resolveTenant, async (req, re
     }
 });
 
+router.generateSmartMRN = generateSmartMRN;
 module.exports = router;

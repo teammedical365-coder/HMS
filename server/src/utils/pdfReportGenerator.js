@@ -400,12 +400,17 @@ async function generateReportPDF(report, template = {}, options = {}) {
       doc.lineWidth(1).strokeColor('#0f172a').moveTo(pageLeft, curY).lineTo(pageRight, curY).stroke();
       curY += 14;
 
-      if (report.overallInterpretation || report.clinicalNotes) {
+      const uniqueClinicalNotes = Array.from(new Set(
+        [report.overallInterpretation, report.clinicalNotes, report.qualityNotes]
+          .map((s) => String(s || '').trim())
+          .filter(Boolean)
+      ));
+      if (uniqueClinicalNotes.length > 0) {
         ensureSpace(40, false);
         doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(8.4).text('Clinical Interpretation / Pathologist Notes:', pageLeft, curY);
         curY += 12;
         doc.fillColor('#334155').font('Helvetica').fontSize(8)
-          .text([report.overallInterpretation, report.clinicalNotes].filter(Boolean).join('\n'), pageLeft, curY, { width: contentWidth });
+          .text(uniqueClinicalNotes.join('\n'), pageLeft, curY, { width: contentWidth });
         curY = doc.y + 12;
       }
 

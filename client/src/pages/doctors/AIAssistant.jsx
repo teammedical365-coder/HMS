@@ -78,6 +78,8 @@ const AIAssistant = () => {
     const [insideSearchResults, setInsideSearchResults] = useState([]);
     const [isSearchingInside, setIsSearchingInside] = useState(false);
     const [insideSearchMessage, setInsideSearchMessage] = useState(null);
+    const [insideSearchError, setInsideSearchError] = useState(false);
+    const [insideSearchScope, setInsideSearchScope] = useState('all'); // 'all' | 'selected'
 
     // ── Compare Reports State ──
     const [compareReport1, setCompareReport1] = useState('');
@@ -354,7 +356,7 @@ const AIAssistant = () => {
                 throw new Error("Selected report does not have a valid file URL.");
             }
 
-            const res = await reportAPI.generateAISummary(fileUrl, mimeType, fileName);
+            const res = await reportAPI.generateAISummary(fileUrl, mimeType, fileName, selectedPatient?._id || null);
             if (res && res.success && res.summary) {
                 const s = res.summary;
                 if (typeof s === 'string') {
@@ -395,6 +397,30 @@ const AIAssistant = () => {
         }
     };
 
+    // Helper: Safely highlight keyword matches inside result snippets
+    const renderHighlightedSnippet = (snippetText, kw) => {
+        const text = String(snippetText || '');
+        const cleanKw = String(kw || '').trim();
+        if (!cleanKw) return text;
+
+        const escapedWords = cleanKw
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        if (escapedWords.length === 0) return text;
+
+        const fullEscaped = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const splitRegex = new RegExp(`(${fullEscaped}|${escapedWords.join('|')})`, 'gi');
+        const exactCheckRegex = new RegExp(`^(?:${fullEscaped}|${escapedWords.join('|')})$`, 'i');
+        const parts = text.split(splitRegex);
+
+        return parts.map((part, idx) =>
+            exactCheckRegex.test(part)
+                ? <mark key={idx} className="cca-kw-mark">{part}</mark>
+                : <React.Fragment key={idx}>{part}</React.Fragment>
+        );
+    };
+
     // Inside Report Search handler
     const handleInsideSearch = async () => {
         const query = insideSearchQuery.trim();
@@ -402,20 +428,30 @@ const AIAssistant = () => {
 
         setIsSearchingInside(true);
         setInsideSearchMessage(null);
+        setInsideSearchError(false);
         setInsideSearchResults([]);
 
         try {
-            const res = await reportAPI.searchReports(selectedPatient._id, query);
+            const res = await reportAPI.searchReports(selectedPatient._id, query, {
+                reportUrl: selectedReport?.url || selectedReport?.fileUrl || '',
+                scope: selectedReport ? insideSearchScope : 'all',
+                activeSummaryText: typeof summary === 'string' ? summary : ''
+            });
             if (res && res.success && Array.isArray(res.results)) {
                 setInsideSearchResults(res.results);
                 if (res.results.length === 0) {
-                    setInsideSearchMessage(`No matches found for "${query}" in this patient's reports.`);
+                    const countInfo = res.searchedReportsCount
+                        ? ` across ${res.searchedReportsCount} report${res.searchedReportsCount > 1 ? 's' : ''}`
+                        : '';
+                    setInsideSearchMessage(res.message || `No matches found for "${query}"${countInfo}.`);
                 }
             } else {
-                setInsideSearchMessage(res?.message || `No matches found for "${query}".`);
+                setInsideSearchError(true);
+                setInsideSearchMessage(res?.message || `No readable text found matching "${query}".`);
             }
         } catch (err) {
             console.error("Search inside error:", err);
+            setInsideSearchError(true);
             setInsideSearchMessage(err.response?.data?.message || "Error searching inside reports.");
         } finally {
             setIsSearchingInside(false);
@@ -920,6 +956,24 @@ const AIAssistant = () => {
                                     <span className="cca-sec-pill green">Keyword Search</span>
                                 </div>
                             </div>
+                            {selectedReport && (
+                                <div className="cca-inside-scope-pills" role="group" aria-label="Search scope">
+                                    <button
+                                        type="button"
+                                        className={`cca-inside-scope-btn ${insideSearchScope === 'all' ? 'active' : ''}`}
+                                        onClick={() => setInsideSearchScope('all')}
+                                    >
+                                        All Reports
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={`cca-inside-scope-btn ${insideSearchScope === 'selected' ? 'active' : ''}`}
+                                        onClick={() => setInsideSearchScope('selected')}
+                                    >
+                                        Selected Report
+                                    </button>
+                                </div>
+                            )}
                         </div>
 
                         <div className="cca-exact-inside-input-row">
@@ -934,12 +988,23 @@ const AIAssistant = () => {
                                     onKeyDown={(e) => e.key === 'Enter' && handleInsideSearch()}
                                 />
                                 {insideSearchQuery && (
-                                    <button className="cca-inside-clear-btn" onClick={() => { setInsideSearchQuery(''); setInsideSearchResults([]); setInsideSearchMessage(null); }}>
+                                    <button
+                                        type="button"
+                                        className="cca-inside-clear-btn"
+                                        onClick={() => {
+                                            setInsideSearchQuery('');
+                                            setInsideSearchResults([]);
+                                            setInsideSearchMessage(null);
+                                            setInsideSearchError(false);
+                                        }}
+                                        aria-label="Clear search"
+                                    >
                                         <FiX size={14} />
                                     </button>
                                 )}
                             </div>
                             <button 
+                                type="button"
                                 className="cca-exact-btn-inside-search"
                                 onClick={handleInsideSearch}
                                 disabled={isSearchingInside || !insideSearchQuery.trim() || !selectedPatient}
@@ -950,24 +1015,56 @@ const AIAssistant = () => {
 
                         {/* Search Results Display */}
                         {insideSearchMessage && (
-                            <div className="cca-inside-search-msg">
+                            <div className={`cca-inside-search-msg ${insideSearchError ? 'is-error' : ''}`}>
                                 {insideSearchMessage}
                             </div>
                         )}
 
                         {insideSearchResults.length > 0 && (
                             <div className="cca-exact-inside-results-fixed">
-                                {insideSearchResults.map((res, idx) => (
-                                    <div key={idx} className="cca-inside-result-card">
-                                        <div className="cca-inside-result-header">
-                                            <span className="cca-inside-res-docname">📄 {res.reportName}</span>
-                                            <span className="cca-inside-res-page">Page {res.pageNumber || 1}</span>
+                                {insideSearchResults.map((res, idx) => {
+                                    const matchedDoc = reports.find(
+                                        (r) => (r.url && res.reportUrl && r.url === res.reportUrl) || String(r._id) === String(res.reportId)
+                                    );
+                                    return (
+                                        <div key={idx} className="cca-inside-result-card">
+                                            <div className="cca-inside-result-header">
+                                                <span className="cca-inside-res-docname" title={res.reportName}>
+                                                    📄 {res.reportName}
+                                                </span>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0 }}>
+                                                    {res.matchSource && (
+                                                        <span className="cca-inside-res-source">{res.matchSource}</span>
+                                                    )}
+                                                    <span className="cca-inside-res-page">Page {res.pageNumber || 1}</span>
+                                                </div>
+                                            </div>
+                                            <div className="cca-inside-res-match">
+                                                {renderHighlightedSnippet(res.match, res.keyword || insideSearchQuery)}
+                                            </div>
+                                            {(matchedDoc || (res.reportUrl && !res.reportUrl.startsWith('/api/lab/reports/'))) && (
+                                                <div style={{ marginTop: '6px', display: 'flex', justifyContent: 'flex-end' }}>
+                                                    <button
+                                                        type="button"
+                                                        className="cca-inside-preview-btn"
+                                                        onClick={() => {
+                                                            const targetDoc = matchedDoc || {
+                                                                _id: res.reportId,
+                                                                fileName: res.reportName,
+                                                                url: res.reportUrl,
+                                                                mimeType: res.mimeType || 'application/pdf'
+                                                            };
+                                                            handleSelectReport(targetDoc);
+                                                            setPreviewDoc(targetDoc);
+                                                        }}
+                                                    >
+                                                        <FiEye size={11} /> Preview Report
+                                                    </button>
+                                                </div>
+                                            )}
                                         </div>
-                                        <div className="cca-inside-res-match">
-                                            "...{res.match}..."
-                                        </div>
-                                    </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         )}
                     </div>

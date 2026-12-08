@@ -212,6 +212,223 @@ async function fetchFileBuffer(fileUrl) {
   throw new Error(`Report file not found or inaccessible: ${cleanUrl}`);
 }
 
+/**
+ * Extract page-numbered plain text from a selectable-text PDF using pdf-parse (zero AI credit cost)
+ */
+async function extractPdfTextWithPages(buffer) {
+  if (!buffer || !Buffer.isBuffer(buffer)) return '';
+  try {
+    const pdfParse = require('pdf-parse');
+    let pageNum = 0;
+    const parsed = await pdfParse(buffer, {
+      pagerender: (pageData) => pageData.getTextContent().then((tc) => {
+        pageNum += 1;
+        let lastY = null;
+        let text = '';
+        for (const item of (tc.items || [])) {
+          const y = Array.isArray(item.transform) ? item.transform[5] : null;
+          if (lastY === null || lastY === y) {
+            text += (item.str || '') + ' ';
+          } else {
+            text += '\n' + (item.str || '') + ' ';
+          }
+          lastY = y;
+        }
+        return `\n<<<PAGE:${pageNum}>>>\n` + text.trim();
+      })
+    });
+    return String(parsed?.text || '').replace(/\n{3,}/g, '\n\n').trim();
+  } catch (err) {
+    console.warn('[PDF Text Extract Warning]:', err.message);
+    return '';
+  }
+}
+
+/**
+ * Convert structured AI summary JSON into searchable plain text
+ */
+function buildSummarySearchText(summary, reportBasedSuggestions = []) {
+  if (!summary) return '';
+  if (typeof summary === 'string') return summary.trim();
+  const lines = [];
+  if (summary.ReportType || summary.ContentType) {
+    lines.push(`Report Type: ${summary.ReportType || summary.ContentType}`);
+  }
+  if (summary.OverallSummary) lines.push(`Summary: ${summary.OverallSummary}`);
+  if (Array.isArray(summary.ImportantFindings)) {
+    summary.ImportantFindings.forEach((f) => lines.push(`Finding: ${typeof f === 'string' ? f : JSON.stringify(f)}`));
+  }
+  if (Array.isArray(summary.AbnormalValues)) {
+    summary.AbnormalValues.forEach((a) => {
+      if (a && typeof a === 'object') {
+        lines.push(`${a.parameter || a.name || 'Parameter'}: ${a.value || ''} (${a.interpretation || ''})`.trim());
+      } else if (a) {
+        lines.push(String(a));
+      }
+    });
+  }
+  if (Array.isArray(summary.VisibleObservations)) {
+    summary.VisibleObservations.forEach((o) => lines.push(`Observation: ${o}`));
+  }
+  if (Array.isArray(reportBasedSuggestions)) {
+    reportBasedSuggestions.forEach((s) => {
+      if (s && typeof s === 'object') {
+        lines.push([s.finding, s.suggestedStep, s.why].filter(Boolean).join(' - '));
+      }
+    });
+  }
+  return lines.filter(Boolean).join('\n').trim();
+}
+
+/**
+ * Convert structured Medical365 LMS LabReport document into searchable clinical lines
+ */
+function buildLabReportSearchText(labRep) {
+  if (!labRep) return '';
+  const lines = [];
+  if (labRep.reportNumber) lines.push(`Report Number: ${labRep.reportNumber}`);
+  if (labRep.orderNumber) lines.push(`Order Number: ${labRep.orderNumber}`);
+  if (labRep.department) lines.push(`Department: ${labRep.department}`);
+  (labRep.tests || []).forEach((t) => {
+    lines.push(`Test Panel: ${[t.testName, t.testCode].filter(Boolean).join(' ')}`);
+    (t.parameters || []).forEach((p) => {
+      lines.push(
+        `${p.parameterName || ''} ${p.parameterCode ? '(' + p.parameterCode + ')' : ''}: ${p.enteredValue ?? ''} ${p.unit || ''} [Ref: ${p.referenceRangeText || ''}] ${p.abnormalFlag || ''}`
+          .replace(/\s+/g, ' ')
+          .trim()
+      );
+    });
+    if (t.overallRemarks) lines.push(`Bench Remarks: ${t.overallRemarks}`);
+    if (t.clinicalNotes) lines.push(`Test Clinical Notes: ${t.clinicalNotes}`);
+  });
+  if (labRep.overallInterpretation) lines.push(`Interpretation: ${labRep.overallInterpretation}`);
+  if (labRep.clinicalNotes && labRep.clinicalNotes !== labRep.overallInterpretation) {
+    lines.push(`Clinical Notes: ${labRep.clinicalNotes}`);
+  }
+  if (labRep.qualityNotes) lines.push(`Quality Notes: ${labRep.qualityNotes}`);
+  return lines.filter(Boolean).join('\n').trim();
+}
+
+/**
+ * Cache extracted document text or AI summary onto Report & Patient profile documents
+ */
+async function cacheSearchableReportContent({ hospitalId, patientId, fileUrl, extractedText = '', aiSummaryText = '' }) {
+  try {
+    if (!fileUrl) return;
+    const setPayload = {};
+    if (extractedText && extractedText.trim()) setPayload.extractedText = extractedText.trim();
+    if (aiSummaryText && aiSummaryText.trim()) setPayload.aiSummaryText = aiSummaryText.trim();
+    if (Object.keys(setPayload).length === 0) return;
+
+    const reportQuery = { url: fileUrl };
+    if (hospitalId) reportQuery.hospitalId = hospitalId;
+    await Report.updateMany(reportQuery, { $set: setPayload }).catch(() => {});
+
+    if (patientId) {
+      const User = require('../models/user.model');
+      const mongoose = require('mongoose');
+      const isObjId = mongoose.Types.ObjectId.isValid(patientId) && String(patientId).length === 24;
+      const uQuery = isObjId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] };
+      const uDoc = await User.findOne(uQuery);
+      if (uDoc?.fertilityProfile) {
+        let modified = false;
+        ['documents', 'previousReports', 'reports'].forEach((bucket) => {
+          if (Array.isArray(uDoc.fertilityProfile[bucket])) {
+            uDoc.fertilityProfile[bucket].forEach((entry) => {
+              const entryUrl = entry?.url || entry?.fileUrl || '';
+              if (entryUrl === fileUrl || (entryUrl && fileUrl.includes(entryUrl))) {
+                if (setPayload.extractedText && !entry.extractedText) {
+                  entry.extractedText = setPayload.extractedText;
+                  modified = true;
+                }
+                if (setPayload.aiSummaryText) {
+                  entry.aiSummaryText = setPayload.aiSummaryText;
+                  modified = true;
+                }
+              }
+            });
+          }
+        });
+        if (modified) {
+          uDoc.markModified('fertilityProfile');
+          await uDoc.save().catch(() => {});
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Cache Searchable Report Content Warning]:', err.message);
+  }
+}
+
+/**
+ * Search keyword across page-marked text and return contextual snippets with page numbers
+ */
+function findMatchesInText(fullText, keyword, defaultSource = 'Report Content', maxMatches = 5) {
+  if (!fullText || !keyword) return [];
+  const rawKw = String(keyword).trim();
+  if (!rawKw) return [];
+
+  const lowerKw = rawKw.toLowerCase();
+  const terms = lowerKw.split(/\s+/).filter(Boolean);
+
+  // Parse page blocks split by <<<PAGE:N>>> markers
+  const pageRegex = /<<<PAGE:(\d+)>>>/g;
+  const pages = [];
+  let lastIndex = 0;
+  let currentPage = 1;
+  let match;
+
+  while ((match = pageRegex.exec(fullText)) !== null) {
+    const slice = fullText.slice(lastIndex, match.index).trim();
+    if (slice) pages.push({ pageNumber: currentPage, text: slice });
+    currentPage = Number(match[1]) || 1;
+    lastIndex = match.index + match[0].length;
+  }
+  const tail = fullText.slice(lastIndex).trim();
+  if (tail) pages.push({ pageNumber: currentPage, text: tail });
+  if (pages.length === 0) pages.push({ pageNumber: 1, text: fullText });
+
+  const hits = [];
+  const seenSnippets = new Set();
+
+  for (const page of pages) {
+    const lines = page.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const lineLower = line.toLowerCase();
+
+      const exactIdx = lineLower.indexOf(lowerKw);
+      const multiTermMatch = terms.length > 1 && terms.every((t) => lineLower.includes(t));
+      if (exactIdx === -1 && !multiTermMatch) continue;
+
+      let snippet = line;
+      if (snippet.length > 150) {
+        const focusIdx = exactIdx !== -1 ? exactIdx : Math.max(0, lineLower.indexOf(terms[0]));
+        const start = Math.max(0, focusIdx - 55);
+        const end = Math.min(snippet.length, focusIdx + lowerKw.length + 75);
+        snippet = (start > 0 ? '...' : '') + snippet.substring(start, end).trim() + (end < line.length ? '...' : '');
+      } else if (snippet.length < 28 && (lines[i - 1] || lines[i + 1])) {
+        snippet = [lines[i - 1], line, lines[i + 1]].filter(Boolean).join(' • ');
+        if (snippet.length > 150) snippet = snippet.substring(0, 147) + '...';
+      }
+
+      const dedupeKey = `${page.pageNumber}_${snippet.toLowerCase()}`;
+      if (seenSnippets.has(dedupeKey)) continue;
+      seenSnippets.add(dedupeKey);
+
+      hits.push({
+        pageNumber: page.pageNumber,
+        match: snippet,
+        matchSource: defaultSource
+      });
+
+      if (hits.length >= maxMatches) return hits;
+    }
+  }
+
+  return hits;
+}
+
 // Configure Multer for memory storage (Required for ImageKit)
 const SUPPORTED_UPLOAD_TYPES = [
   'image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif', 'application/pdf'
@@ -300,9 +517,14 @@ router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res
       tags: ['appointment_report', file.mimetype]
     });
 
-    // Extract text using Gemini OCR only if hospital has active budget
+    // 1. Free selectable-text PDF extraction (works even without AI credits)
     let extractedText = "";
-    if (userContext.hospitalId) {
+    if (file.mimetype === 'application/pdf' || /\.pdf$/i.test(file.originalname || '')) {
+      extractedText = await extractPdfTextWithPages(file.buffer);
+    }
+
+    // 2. Fallback to Gemini OCR only for scanned PDFs or images when hospital has AI budget
+    if ((!extractedText || extractedText.replace(/<<<PAGE:\d+>>>/g, '').trim().length < 20) && userContext.hospitalId) {
       const balanceCheck = await aiWalletService.checkBalance(userContext.hospitalId);
       if (balanceCheck.allowed) {
         try {
@@ -491,7 +713,7 @@ router.get('/:appointmentId', verifyToken, getReportsByAppointmentHandler);
 // Route: POST /api/reports/summary
 router.post('/summary', verifyToken, async (req, res) => {
   try {
-    const { fileUrl, mimeType, fileName } = req.body;
+    const { fileUrl, mimeType, fileName, patientId = null } = req.body;
     
     if (!fileUrl) {
       return res.status(400).json({ success: false, message: "fileUrl is required." });
@@ -546,6 +768,20 @@ router.post('/summary', verifyToken, async (req, res) => {
     
     // 4. Generate AI Summary with content-aware prompt routing and atomic wallet deduction
     const { summary, reportBasedSuggestions = [], usage } = await aiService.generateReportSummary(base64Data, validation.mimeType, userContext, fileName || '');
+
+    // 5. Persist searchable AI summary text (+ free PDF text if applicable) back onto report record
+    const summaryText = buildSummarySearchText(summary, reportBasedSuggestions);
+    let pdfExtracted = '';
+    if (validation.mimeType === 'application/pdf') {
+      pdfExtracted = await extractPdfTextWithPages(buffer);
+    }
+    await cacheSearchableReportContent({
+      hospitalId,
+      patientId,
+      fileUrl,
+      extractedText: pdfExtracted,
+      aiSummaryText: summaryText
+    });
 
     res.status(200).json({
       success: true,
@@ -753,80 +989,294 @@ router.post('/compare', verifyToken, async (req, res) => {
 // Route: POST /api/reports/search
 router.post('/search', verifyToken, async (req, res) => {
   try {
-    const { patientId, keyword } = req.body;
-    if (!patientId || !keyword) {
+    const {
+      patientId,
+      keyword,
+      reportUrl: selectedReportUrl = '',
+      scope = 'all',
+      activeSummaryText = ''
+    } = req.body;
+
+    if (!patientId || !keyword || !String(keyword).trim()) {
       return res.status(400).json({ success: false, message: "patientId and keyword are required." });
     }
 
+    const cleanKeyword = String(keyword).trim();
     const User = require('../models/user.model');
+    const Appointment = require('../models/appointment.model');
+    const LabReport = require('../models/labReport.model');
     const mongoose = require('mongoose');
+
     const isObjectId = mongoose.Types.ObjectId.isValid(patientId) && String(patientId).length === 24;
-    const userQuery = isObjectId ? { _id: patientId } : { $or: [{ patientId: patientId }, { mrn: patientId }] };
-    
+    const userQuery = isObjectId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] };
+
     const user = await User.findOne(userQuery).lean();
     if (!user) {
       return res.status(404).json({ success: false, message: "Patient not found." });
     }
 
+    const reqHospId = req.user?.hospitalId ? String(req.user.hospitalId) : null;
+    if (reqHospId && user.hospitalId && String(user.hospitalId) !== reqHospId) {
+      return res.status(403).json({ success: false, message: "Access denied. Patient belongs to another facility." });
+    }
+
+    // Fetch all patient report sources in parallel (Fertility/Profile docs, Report collection, Appointment uploads, LMS LabReports)
+    const idCandidates = [user._id];
+    const stringIdCandidates = [String(user._id)];
+    if (user.patientId) stringIdCandidates.push(String(user.patientId));
+    if (user.mrn) stringIdCandidates.push(String(user.mrn));
+
+    const [directReports, appts, lmsReports] = await Promise.all([
+      Report.find({
+        ...(reqHospId ? { hospitalId: reqHospId } : {}),
+        $or: [{ patientId: user._id }, ...(user.patientId ? [{ patientId: user.patientId }] : [])]
+      }).lean().catch(() => []),
+      Appointment.find({
+        $or: [{ userId: { $in: idCandidates } }, { patientId: { $in: idCandidates } }],
+        ...(reqHospId ? { hospitalId: reqHospId } : {})
+      }).select('_id prescriptions').lean().catch(() => []),
+      LabReport.find({
+        ...(reqHospId ? { hospitalId: reqHospId } : {}),
+        $or: [
+          { userId: { $in: idCandidates } },
+          { patientId: { $in: stringIdCandidates } }
+        ]
+      }).lean().catch(() => [])
+    ]);
+
+    const directByUrl = new Map();
+    directReports.forEach((dr) => {
+      if (dr.url) directByUrl.set(dr.url, dr);
+    });
+
     const fp = user.fertilityProfile || {};
     const baseDocs = Array.isArray(fp.documents) ? fp.documents : [];
     const prevReports = Array.isArray(fp.previousReports) ? fp.previousReports : [];
     const doctorReports = Array.isArray(fp.reports) ? fp.reports : [];
-    
-    // Deduplicate reports by URL or fileId
-    const allReportsMap = new Map();
-    [...baseDocs, ...prevReports, ...doctorReports].forEach(report => {
-      const key = report.url || report.fileId || report._id;
-      if (key && !allReportsMap.has(key)) {
-        allReportsMap.set(key, report);
+    const apptDocs = [];
+    appts.forEach((a) => {
+      if (Array.isArray(a.prescriptions)) {
+        a.prescriptions.forEach((p) => {
+          if (p?.url) {
+            apptDocs.push({
+              _id: p.fileId || p._id,
+              fileName: p.name || 'Lab / Clinical Report',
+              url: p.url,
+              fileId: p.fileId,
+              mimeType: p.mimeType || 'application/pdf',
+              notes: p.notes || ''
+            });
+          }
+        });
       }
     });
-    const allReports = Array.from(allReportsMap.values());
 
-    const results = [];
-    let hasNoTextCount = 0;
-
-    for (const report of allReports) {
-      const reportName = report.fileName || report.name || 'Medical Report';
-      const extractedText = report.extractedText || report.textContent || "";
-
-      if (!extractedText || extractedText.trim() === '') {
-        hasNoTextCount++;
-        continue;
+    const labFileDocs = [];
+    const structuredLabDocs = [];
+    lmsReports.forEach((lr) => {
+      if (lr?.data?.fileUrl) {
+        labFileDocs.push({
+          _id: lr._id,
+          fileName: lr.data?.reportName || lr.data?.testName || 'Lab Investigation Report',
+          url: lr.data.fileUrl,
+          mimeType: 'application/pdf',
+          notes: lr.clinicalNotes || lr.overallInterpretation || ''
+        });
       }
-
-      if (extractedText.toLowerCase().includes(keyword.toLowerCase())) {
-        const lines = extractedText.split('\n');
-        let matchingLine = lines.find(line => line.toLowerCase().includes(keyword.toLowerCase()));
-        if (matchingLine && matchingLine.length > 100) {
-          const idx = matchingLine.toLowerCase().indexOf(keyword.toLowerCase());
-          const start = Math.max(0, idx - 40);
-          const end = Math.min(matchingLine.length, idx + keyword.length + 40);
-          matchingLine = '...' + matchingLine.substring(start, end) + '...';
+      if (Array.isArray(lr.tests) && lr.tests.length > 0 && lr.reportStatus !== 'CANCELLED' && lr.reportStatus !== 'SUPERSEDED') {
+        const structuredText = buildLabReportSearchText(lr);
+        if (structuredText) {
+          structuredLabDocs.push({
+            _id: lr._id,
+            reportName: `${lr.reportNumber || lr.orderNumber || 'Lab Report'} — ${lr.tests.map((t) => t.testCode || t.testName).filter(Boolean).join(', ')}`,
+            url: lr._id ? `/api/lab/reports/${lr._id}/preview` : '',
+            mimeType: 'application/pdf',
+            isStructuredLab: true,
+            extractedText: structuredText
+          });
         }
-        
-        results.push({
-          reportId: report._id || report.fileId || report.url,
-          reportName: reportName,
-          pageNumber: report.pageNumber || 1,
-          match: matchingLine || "Matching context hidden.",
-          keyword: keyword
+      }
+    });
+
+    // Deduplicate file-based reports cleanly by URL or fileId/_id, enriching with Report collection's cached text
+    const allReportsMap = new Map();
+    [...directReports, ...baseDocs, ...prevReports, ...doctorReports, ...apptDocs, ...labFileDocs].forEach((rep) => {
+      if (!rep) return;
+      const resolvedUrl = rep.url || rep.fileUrl || (rep.filename ? (rep.filename.startsWith('http') ? rep.filename : `/api/patients/reports/${encodeURIComponent(rep.filename)}`) : '');
+      const key = resolvedUrl || rep.fileId || (rep._id ? String(rep._id) : '');
+      if (!key) return;
+
+      const matchedDirect = resolvedUrl ? directByUrl.get(resolvedUrl) : null;
+      const existing = allReportsMap.get(key);
+      const merged = {
+        ...(existing || {}),
+        ...rep,
+        url: resolvedUrl || existing?.url || '',
+        fileName: rep.fileName || rep.name || existing?.fileName || 'Medical Report',
+        extractedText: rep.extractedText || rep.textContent || matchedDirect?.extractedText || existing?.extractedText || '',
+        aiSummaryText: rep.aiSummaryText || matchedDirect?.aiSummaryText || existing?.aiSummaryText || ''
+      };
+      allReportsMap.set(key, merged);
+    });
+
+    let candidateReports = [...Array.from(allReportsMap.values()), ...structuredLabDocs];
+
+    // Optional scope: 'selected' focuses only on the currently selected report
+    if (scope === 'selected' && selectedReportUrl) {
+      const selectedMatches = candidateReports.filter(
+        (r) => r.url === selectedReportUrl || String(r._id) === selectedReportUrl
+      );
+      if (selectedMatches.length > 0) candidateReports = selectedMatches;
+    }
+
+    // Include client's freshly generated active summary text on the selected report if DB write hasn't happened yet
+    if (activeSummaryText && selectedReportUrl) {
+      let attached = false;
+      candidateReports.forEach((rep) => {
+        if (rep.url === selectedReportUrl || String(rep._id) === selectedReportUrl) {
+          if (!rep.aiSummaryText) rep.aiSummaryText = String(activeSummaryText);
+          attached = true;
+        }
+      });
+      if (!attached && scope !== 'selected') {
+        candidateReports.unshift({
+          _id: 'active-summary',
+          fileName: 'Selected Report Summary',
+          url: selectedReportUrl,
+          aiSummaryText: String(activeSummaryText)
         });
       }
     }
 
-    if (allReports.length > 0 && hasNoTextCount === allReports.length) {
+    if (candidateReports.length === 0) {
+      return res.status(200).json({
+        success: true,
+        results: [],
+        searchedReportsCount: 0,
+        message: "No reports uploaded for this patient yet."
+      });
+    }
+
+    const results = [];
+    let readableReportCount = 0;
+    let ocrCreditsExhausted = false;
+    let ocrFallbackAttempted = 0;
+
+    for (const report of candidateReports) {
+      const reportName = report.fileName || report.reportName || report.name || 'Medical Report';
+      let docText = String(report.extractedText || report.textContent || '').trim();
+      const summaryText = String(report.aiSummaryText || '').trim();
+      const metaText = [report.notes, report.category, report.docType].filter(Boolean).join(' ').trim();
+
+      // On-demand extraction when uploaded PDF/image has no cached extractedText yet
+      if (!docText && !report.isStructuredLab && report.url) {
+        try {
+          const buf = await fetchFileBuffer(report.url);
+          const isPdf = (report.mimeType && report.mimeType.includes('pdf'))
+            || /\.pdf(\?|$)/i.test(report.url)
+            || (buf.length >= 4 && buf.slice(0, 4).toString() === '%PDF');
+
+          if (isPdf) {
+            docText = await extractPdfTextWithPages(buf);
+          }
+
+          // For scanned PDFs or images, try AI OCR if within cap & budget
+          if ((!docText || docText.replace(/<<<PAGE:\d+>>>/g, '').trim().length < 15) && ocrFallbackAttempted < 2) {
+            ocrFallbackAttempted += 1;
+            const hospIdForWallet = req.user?.hospitalId || user.hospitalId;
+            if (hospIdForWallet) {
+              const balanceCheck = await aiWalletService.checkBalance(hospIdForWallet);
+              if (balanceCheck.allowed) {
+                const validation = validateMedia(buf, report.mimeType || (isPdf ? 'application/pdf' : 'image/jpeg'), reportName);
+                if (validation.valid) {
+                  const ocrText = await aiService.extractReportText(
+                    buf.toString('base64'),
+                    validation.mimeType,
+                    {
+                      userId: req.user?._id,
+                      userName: req.user?.name || req.user?.username || 'Doctor',
+                      userRole: 'doctor',
+                      hospitalId: hospIdForWallet
+                    }
+                  );
+                  if (ocrText && ocrText.trim()) docText = ocrText.trim();
+                }
+              } else {
+                ocrCreditsExhausted = true;
+              }
+            }
+          }
+
+          if (docText) {
+            await cacheSearchableReportContent({
+              hospitalId: req.user?.hospitalId || user.hospitalId,
+              patientId: user._id,
+              fileUrl: report.url,
+              extractedText: docText
+            });
+          }
+        } catch (extractErr) {
+          console.warn(`[Report Search On-Demand Extract Skip] (${reportName}):`, extractErr.message);
+        }
+      }
+
+      const hasReadableSource = Boolean(docText || summaryText || metaText);
+      if (!hasReadableSource) continue;
+      readableReportCount += 1;
+
+      const reportHits = [];
+      if (docText) {
+        reportHits.push(
+          ...findMatchesInText(
+            docText,
+            cleanKeyword,
+            report.isStructuredLab ? 'Lab Report Record' : 'Report Document',
+            5
+          )
+        );
+      }
+      if (summaryText && reportHits.length < 5) {
+        reportHits.push(
+          ...findMatchesInText(summaryText, cleanKeyword, 'AI Summary', 5 - reportHits.length)
+        );
+      }
+      if (metaText && reportHits.length < 5) {
+        reportHits.push(
+          ...findMatchesInText(metaText, cleanKeyword, 'Report Notes', 5 - reportHits.length)
+        );
+      }
+
+      reportHits.forEach((hit) => {
+        results.push({
+          reportId: report._id || report.fileId || report.url,
+          reportName,
+          reportUrl: report.url || '',
+          mimeType: report.mimeType || 'application/pdf',
+          isStructuredLab: Boolean(report.isStructuredLab),
+          pageNumber: hit.pageNumber || 1,
+          match: hit.match,
+          matchSource: hit.matchSource,
+          keyword: cleanKeyword
+        });
+      });
+    }
+
+    if (readableReportCount === 0) {
       return res.status(200).json({
         success: false,
-        message: "No extracted text available for this report."
+        results: [],
+        searchedReportsCount: 0,
+        message: ocrCreditsExhausted
+          ? "This scanned report has no embedded text and AI OCR credits are exhausted. Generate a summary or search a text PDF."
+          : "No readable text could be extracted from these reports (scanned image without OCR)."
       });
     }
 
     res.status(200).json({
       success: true,
-      results
+      results,
+      searchedReportsCount: readableReportCount
     });
-
   } catch (error) {
     console.error('[Search Reports Route] Error:', error);
     res.status(500).json({

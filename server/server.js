@@ -16,14 +16,62 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 // server/server.js
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+
+function isReadableEnvFile(filePath) {
+    try {
+        return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    } catch (_) {
+        return false;
+    }
+}
+
+function loadServerEnvironment() {
+    const rawExplicit = process.env.DOTENV_CONFIG_PATH;
+    const trimmedExplicit = typeof rawExplicit === 'string' ? rawExplicit.trim() : '';
+
+    if (trimmedExplicit) {
+        const explicitPath = path.resolve(process.cwd(), trimmedExplicit);
+        if (!isReadableEnvFile(explicitPath)) {
+            throw new Error(
+                `[Startup Config Error] DOTENV_CONFIG_PATH must point to an existing file (${explicitPath}).`
+            );
+        }
+        require('dotenv').config({ path: explicitPath, override: false });
+        return explicitPath;
+    }
+
+    const candidates = [
+        path.resolve(__dirname, '.env'),
+        path.resolve(process.cwd(), '.env'),
+    ];
+
+    const seen = new Set();
+    for (const candidate of candidates) {
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        if (isReadableEnvFile(candidate)) {
+            require('dotenv').config({ path: candidate, override: false });
+            return candidate;
+        }
+    }
+    return null;
+}
+
 try {
+    loadServerEnvironment();
     const abdmSecurity = require('./src/modules/abdm/abdm.config').validateSecurityStartup();
     if (abdmSecurity.warnings && abdmSecurity.warnings.length > 0) {
         abdmSecurity.warnings.forEach((w) => console.warn(`⚠️ [ABDM Security Warning]: ${w}`));
     }
+    if (!abdmSecurity || !abdmSecurity.rateLimiter || abdmSecurity.rateLimiter.ok !== true) {
+        require('./src/middleware/rateLimiter').validateAbdmRateLimiterConfig();
+    }
 } catch (abdmCfgErr) {
-    console.error('❌ [ABDM Security Startup Error]:', abdmCfgErr.message);
+    const safeMsg = String(abdmCfgErr && abdmCfgErr.message ? abdmCfgErr.message : 'Startup security check failed')
+        .replace(/(redis|rediss|mongodb|mongodb\+srv|postgres|postgresql|mysql|amqps?):\/\/[^@\s]+@/gi, '$1://***@');
+    console.error('❌ [ABDM Security Startup Error]:', safeMsg);
     process.exit(1);
 }
 const app = require('./src/app');

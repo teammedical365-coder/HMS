@@ -367,7 +367,22 @@ router.post('/patients', verifyClinicStaff, async (req, res) => {
         // Duplicate check within this clinic by phone
         const existing = await ClinicPatient.findOne({ clinicId, phone: cleanPhone });
         if (existing) {
-            return res.status(200).json({ success: true, patient: existing, existing: true, message: `Patient already registered — ${existing.patientUid}` });
+            let abdmLinkResult = null;
+            if (req.body.abdmPreRegSessionId) {
+                try {
+                    const abhaService = require('../modules/abdm/abha.service');
+                    abdmLinkResult = await abhaService.finalizePreRegAbhaLink({
+                        hospitalId: clinicId,
+                        patient: existing,
+                        patientModel: 'ClinicPatient',
+                        sessionId: req.body.abdmPreRegSessionId,
+                        userId: (req.user && (req.user._id || req.user.id)) || null,
+                    });
+                } catch (abdmErr) {
+                    abdmLinkResult = { linked: false, status: 'FAILED', message: abdmErr.message };
+                }
+            }
+            return res.status(200).json({ success: true, patient: existing, existing: true, abdmLinkResult, message: `Patient already registered — ${existing.patientUid}` });
         }
 
         // Duplicate check within this clinic by Aadhaar if provided
@@ -408,10 +423,26 @@ router.post('/patients', verifyClinicStaff, async (req, res) => {
             relatives: cleanRelatives,
         });
 
+        let abdmLinkResult = null;
+        if (req.body.abdmPreRegSessionId) {
+            try {
+                const abhaService = require('../modules/abdm/abha.service');
+                abdmLinkResult = await abhaService.finalizePreRegAbhaLink({
+                    hospitalId: clinicId,
+                    patient,
+                    patientModel: 'ClinicPatient',
+                    sessionId: req.body.abdmPreRegSessionId,
+                    userId: (req.user && (req.user._id || req.user.id)) || null,
+                });
+            } catch (abdmErr) {
+                abdmLinkResult = { linked: false, status: 'FAILED', message: abdmErr.message };
+            }
+        }
+
         // Track in subscription (non-blocking)
         trackNewPatient(clinicId);
 
-        res.status(201).json({ success: true, patient, message: `Patient registered — ${patientUid}` });
+        res.status(201).json({ success: true, patient, abdmLinkResult, message: `Patient registered — ${patientUid}` });
     } catch (err) {
         if (err.code === 11000) {
             const field = Object.keys(err.keyPattern || {})[0] || 'field';

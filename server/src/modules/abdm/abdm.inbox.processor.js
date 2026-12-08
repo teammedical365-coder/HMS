@@ -14,6 +14,7 @@ const MAX_ATTEMPTS = 5;
 const ROUTES = [
     [/\/hip\/v3\/links\/link\/token$/i, 'onLinkToken'],
     [/\/token\/on-generate-token$/i, 'onLinkToken'],
+    [/\/patient\/share$/i, 'onPatientShare'],
     [/\/patient\/care-context\/discover$/i, 'onDiscover'],
     [/\/link\/care-context\/init$/i, 'onLinkInit'],
     [/\/link\/care-context\/confirm$/i, 'onLinkConfirm'],
@@ -41,7 +42,7 @@ async function processInbox(id) {
 
         let hospital = null;
         if (doc.hipId) {
-            hospital = await Hospital.findOne({ 'abdm.hipId': doc.hipId, isActive: true }).select('_id name abdm').lean();
+            hospital = await Hospital.findOne({ 'abdm.hipId': doc.hipId, isActive: true }).select('_id name clinicType abdm').lean();
         }
         // onLinkToken / onCareContextLinked correlate by our own request id, so hospital is optional there
         if (!hospital && handlerName !== 'onLinkToken' && handlerName !== 'onCareContextLinked') {

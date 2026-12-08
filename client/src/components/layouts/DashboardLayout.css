@@ -499,7 +499,9 @@
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 16px;
+  flex: 1;
+  min-width: 0;
 }
 
 .sidebar-toggle {
@@ -519,16 +521,24 @@
   align-items: center;
   gap: 8px;
   font-size: 0.875rem;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: nowrap;
 }
 
 .curr-page-name {
   font-weight: 700;
   color: var(--text-dark);
   text-transform: capitalize;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .path-slash {
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .path-user-role {
@@ -539,6 +549,8 @@
   border-radius: 6px;
   text-transform: uppercase;
   font-size: 0.75rem;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* User Profile Widget */
@@ -801,9 +813,37 @@
     background: transparent !important;
   }
   
-  /* Hide the page name and slash on mobile/tablet, keeping only the user role badge */
-  .curr-page-name, .path-slash {
-    display: none !important;
+  /* Keep page title / role badge consistently visible on tablet and mobile */
+  .topbar-left {
+    gap: 10px;
+  }
+
+  .breadcrumb-wrap,
+  .ca-topbar-breadcrumb {
+    gap: 6px;
+    font-size: 0.82rem;
+    min-width: 0;
+  }
+
+  .curr-page-name,
+  .ca-bc-user-type {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .path-slash,
+  .ca-bc-divider {
+    flex-shrink: 0;
+  }
+
+  .path-user-role,
+  .ca-bc-tag {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-size: 0.7rem;
+    padding: 2px 7px;
   }
 
   .erp-sidebar {
@@ -1643,10 +1683,40 @@
     gap: 8px !important;
   }
 
-  /* Breadcrumb: hide "Superadmin /" keep only CENTRAL ADMIN tag in one line */
+  /* Keep "<Page Title> / <ROLE>" readable on mobile viewports */
+  .erp-topbar {
+    padding: 0 10px;
+  }
+
+  .topbar-left {
+    gap: 8px;
+  }
+
+  .ca-topbar-actions {
+    gap: 6px;
+  }
+
+  .demo-mode-badge {
+    padding: 2px 6px !important;
+    font-size: 0.56rem !important;
+    letter-spacing: 0.02em !important;
+    gap: 4px !important;
+  }
+
   .ca-bc-user-type,
-  .ca-bc-divider {
-    display: none !important;
+  .curr-page-name {
+    font-size: 0.74rem;
+  }
+
+  .ca-bc-divider,
+  .path-slash {
+    flex-shrink: 0;
+  }
+
+  .path-user-role,
+  .ca-bc-tag {
+    font-size: 0.6rem;
+    padding: 2px 5px;
   }
 
   .ca-topbar-breadcrumb {

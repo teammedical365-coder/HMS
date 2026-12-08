@@ -25,6 +25,7 @@ import { confirmToast } from '../../utils/confirmToast';
 import AppointmentReports from '../../components/AppointmentReports';
 import PatientVialsSection from '../../components/vials/PatientVialsSection';
 import AbdmSection from '../../components/abdm/AbdmSection';
+import { canAccessAbhaForUser } from '../../utils/abdmAccess';
 
 const ClinicPatientProfile = () => {
     const { id: patientId } = useParams();
@@ -42,22 +43,7 @@ const ClinicPatientProfile = () => {
                          ['reception', 'receptionist', 'doctor', 'clinicdoctor', 'clinic doctor', 'staff', 'frontdesk'].includes(userRoleStr) ||
                          ['reception', 'receptionist', 'doctor', 'clinicdoctor', 'clinic doctor', 'staff', 'frontdesk'].includes(dynRoleStr);
 
-    const normalizedRole = (dynRoleStr || userRoleStr || '').trim().replace(/\s+/g, ' ');
-    const normalizedRoleCompact = normalizedRole.replace(/[\s_]+/g, '');
-    const isDeniedAbhaRole =
-        ['accountant', 'pharmacist', 'pharmacy', 'cashier', 'billing', 'otmanager', 'otstaff', 'doctorassistant', 'assistant', 'clinicalassistant'].includes(normalizedRoleCompact) ||
-        normalizedRole.includes('lab') ||
-        normalizedRole.includes('patholog') ||
-        normalizedRole.includes('phlebotom') ||
-        normalizedRole.includes('sample') ||
-        normalizedRole.includes('pharmac') ||
-        normalizedRole.includes('accountant');
-    const canAccessAbha = !isDeniedAbhaRole && (
-        isHospitalAdmin ||
-        isNurse ||
-        ['doctor', 'clinicdoctor', 'resident', 'residentdoctor', 'reception', 'receptionist', 'patient'].includes(normalizedRoleCompact) ||
-        ['abdm_manage', 'abha_manage', 'visit_intake', 'visit_diagnose', 'appointment_manage'].some((p) => permissions.includes(p))
-    );
+    const canAccessAbha = canAccessAbhaForUser(currentUser);
 
     const [patientData, setPatientData] = useState(null);
     const [timeline, setTimeline] = useState([]);
@@ -66,7 +52,8 @@ const ClinicPatientProfile = () => {
     const [activeTab, setActiveTab] = useState('timeline');
     const [abhaLoading, setAbhaLoading] = useState(false);
     const [abhaError, setAbhaError] = useState('');
-    const [abhaVisible, setAbhaVisible] = useState(canAccessAbha);
+    const [abhaDeniedByServer, setAbhaDeniedByServer] = useState(false);
+    const abhaVisible = canAccessAbha && !abhaDeniedByServer;
 
     // Report upload states
     const [file, setFile] = useState(null);
@@ -92,7 +79,7 @@ const ClinicPatientProfile = () => {
         try {
             const statusRes = await abdmAPI.getStatus(resolvedPatientId);
             if (statusRes?.success && statusRes.abdm) {
-                setAbhaVisible(true);
+                setAbhaDeniedByServer(false);
                 setPatientData((prev) => (prev ? {
                     ...prev,
                     abdm: {
@@ -104,7 +91,7 @@ const ClinicPatientProfile = () => {
         } catch (abhaErr) {
             const code = abhaErr?.response?.status;
             if (code === 403 || code === 401) {
-                setAbhaVisible(false);
+                setAbhaDeniedByServer(true);
             } else if (code !== 503) {
                 setAbhaError(abhaErr?.response?.data?.message || 'Unable to refresh ABHA status.');
             }
@@ -566,7 +553,9 @@ const ClinicPatientProfile = () => {
                                 ...updatedAbha
                             }
                         }));
-                        fetchAbhaStatus(patientData._id);
+                        if (canAccessAbha && patientData?._id) {
+                            fetchAbhaStatus(patientData._id);
+                        }
                     }}
                 />
             )}

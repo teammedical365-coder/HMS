@@ -270,23 +270,38 @@ const LAB_MANAGER_NAV_ITEMS = [
     }
 ];
 
-const resolveModuleTitleForPath = (pathname, fallbackTitle) => {
-    if (!pathname) return fallbackTitle;
-    if (pathname.startsWith('/lab/catalog')) return `${fallbackTitle} • Test Catalogue`;
-    if (pathname.startsWith('/lab/reports/review')) return `${fallbackTitle} • Final Report Review`;
-    if (pathname.startsWith('/lab/reports/released')) return `${fallbackTitle} • Released Reports`;
-    if (pathname.startsWith('/lab/reports/generate')) return `${fallbackTitle} • Report Generator`;
-    if (pathname.startsWith('/lab/reports')) return `${fallbackTitle} • Diagnostic Reports`;
-    if (pathname.startsWith('/lab/results/verification')) return `${fallbackTitle} • Verification Queue`;
-    if (pathname.startsWith('/lab/results/critical-alerts')) return `${fallbackTitle} • Critical Alerts`;
-    if (pathname.startsWith('/lab/results/entry')) return `${fallbackTitle} • Result Entry`;
-    if (pathname.startsWith('/lab/billing')) return fallbackTitle === 'Lab Accountant' ? 'Lab Accountant' : `${fallbackTitle} • Billing & Ledger`;
-    if (pathname.startsWith('/lab/orders/create')) return `${fallbackTitle} • Book Lab Order`;
-    if (pathname.startsWith('/lab/orders')) return `${fallbackTitle} • Clinical Orders`;
-    if (pathname.startsWith('/lab/patients')) return `${fallbackTitle} • Lab Patients`;
-    if (pathname.startsWith('/lab/accessioning')) return `${fallbackTitle} • Sample Accessioning`;
-    if (pathname.startsWith('/lab/locations')) return `${fallbackTitle} • Lab Locations`;
-    return fallbackTitle;
+const resolveModuleTitleForPath = (pathname) => {
+    if (!pathname) return 'Dashboard';
+    if (pathname.startsWith('/lab/dashboard')) return 'Dashboard';
+    if (pathname.startsWith('/lab/manager')) return 'Lab Manager Desk';
+    if (pathname.startsWith('/lab/reception')) return 'Lab Reception';
+    if (pathname.startsWith('/lab/collection/samples') || pathname.startsWith('/lab/samples/')) return pathname.startsWith('/lab/collection') ? 'Collection Workstation' : 'Sample Details';
+    if (pathname.startsWith('/lab/samples')) return 'Collection Workstation';
+    if (pathname.startsWith('/lab/collection')) return 'Sample Collection';
+    if (pathname.startsWith('/lab/catalog')) return 'Test Catalogue';
+    if (pathname.startsWith('/lab/reports/review')) return 'Final Report Review';
+    if (pathname.startsWith('/lab/reports/released')) return 'Released Reports';
+    if (pathname.startsWith('/lab/reports/generate')) return 'Report Generator';
+    if (pathname.startsWith('/lab/reports/templates')) return 'Report Templates';
+    if (pathname.startsWith('/lab/reports/delivery')) return 'Report Delivery';
+    if (pathname.startsWith('/lab/reports')) return 'Diagnostic Reports';
+    if (pathname.startsWith('/lab/results/verification') || pathname.startsWith('/lab/verification')) return 'Verification Queue';
+    if (pathname.startsWith('/lab/results/critical-alerts')) return 'Critical Alerts';
+    if (pathname.startsWith('/lab/results/entry')) return 'Result Entry';
+    if (pathname.startsWith('/lab/results/history')) return 'Result History';
+    if (pathname.startsWith('/lab/results')) return 'Results Desk';
+    if (pathname.startsWith('/lab/bench')) return 'Technical Bench';
+    if (pathname.startsWith('/lab/recollections')) return 'Recollections';
+    if (pathname.startsWith('/lab/sample-transfers') || pathname.startsWith('/lab/transfers')) return 'Sample Transfers';
+    if (pathname.startsWith('/lab/billing')) return 'Billing & Ledger';
+    if (pathname.startsWith('/lab/orders/create')) return 'Book Lab Order';
+    if (pathname.startsWith('/lab/orders')) return 'Clinical Orders';
+    if (pathname.startsWith('/lab/patients')) return 'Lab Patients';
+    if (pathname.startsWith('/lab/accessioning')) return 'Sample Accessioning';
+    if (pathname.startsWith('/lab/locations')) return 'Lab Locations';
+    if (pathname.startsWith('/lab/tests')) return 'Assigned Tests';
+    if (pathname.startsWith('/lab/completed')) return 'Completed Reports';
+    return 'Dashboard';
 };
 
 const resolvePortalConfig = (user) => {
@@ -322,6 +337,7 @@ const resolvePortalConfig = (user) => {
             mode: 'collection',
             portalTitle: 'Sample Collection',
             rolePillLabel: 'Sample Collector / Phlebotomist',
+            roleBadgeLabel: 'PHLEBOTOMIST',
             homePath: '/lab/collection',
             searchFallbackPath: '/lab/collection/samples',
             searchPlaceholder: 'Search sample barcode, order no, patient MRN',
@@ -334,6 +350,7 @@ const resolvePortalConfig = (user) => {
             mode: 'technician',
             portalTitle: 'Lab Technician',
             rolePillLabel: 'Lab Technician',
+            roleBadgeLabel: 'LAB TECH',
             homePath: '/lab/bench',
             searchFallbackPath: '/lab/bench',
             searchPlaceholder: 'Search sample barcode, test code, patient MRN',
@@ -346,6 +363,7 @@ const resolvePortalConfig = (user) => {
             mode: 'pathologist',
             portalTitle: 'Pathologist',
             rolePillLabel: 'Consultant Pathologist',
+            roleBadgeLabel: 'PATHOLOGIST',
             homePath: '/lab/verification',
             searchFallbackPath: '/lab/results/verification',
             searchPlaceholder: 'Search verification queue, report no, MRN, barcode',
@@ -358,6 +376,7 @@ const resolvePortalConfig = (user) => {
             mode: 'reception',
             portalTitle: 'Lab Receptionist',
             rolePillLabel: 'Lab Receptionist',
+            roleBadgeLabel: 'LAB RECEPTION',
             homePath: '/lab/reception',
             searchFallbackPath: '/lab/orders',
             searchPlaceholder: 'Search patients, MRN, order number, phone',
@@ -370,6 +389,7 @@ const resolvePortalConfig = (user) => {
             mode: 'accountant',
             portalTitle: 'Lab Accountant',
             rolePillLabel: 'Lab Accountant',
+            roleBadgeLabel: 'LAB ACCOUNTANT',
             homePath: '/lab/billing',
             searchFallbackPath: '/lab/billing',
             searchPlaceholder: 'Search invoices, order number, patient MRN',
@@ -382,6 +402,7 @@ const resolvePortalConfig = (user) => {
             mode: 'manager',
             portalTitle: 'Lab Manager',
             rolePillLabel: 'Laboratory Manager',
+            roleBadgeLabel: 'LAB MANAGER',
             homePath: '/lab/manager',
             searchFallbackPath: '/lab/orders',
             searchPlaceholder: 'Search orders, samples, reports, patient MRN',
@@ -393,6 +414,7 @@ const resolvePortalConfig = (user) => {
         mode: 'admin',
         portalTitle: 'Laboratory Administrator',
         rolePillLabel: 'Laboratory Administrator',
+        roleBadgeLabel: 'LAB ADMIN',
         homePath: '/lab/dashboard',
         searchFallbackPath: '/lab/orders',
         searchPlaceholder: 'Search orders, patient MRN, sample barcode',
@@ -560,7 +582,7 @@ const LabAdminShell = ({ children }) => {
             ? '/assets/logo.png'
             : '/logo.png';
 
-    const headerDisplayTitle = resolveModuleTitleForPath(location.pathname, portalCfg.portalTitle);
+    const headerDisplayTitle = resolveModuleTitleForPath(location.pathname);
 
     // Single-winner active route matcher (prevents parent + child routes from ever highlighting together)
     const activeItemPath = (() => {
@@ -686,19 +708,10 @@ const LabAdminShell = ({ children }) => {
                             >
                                 <FiMenu size={19} />
                             </button>
-                            <div className="lms-topbar-mobile-brand">
-                                {logoFallbackStep < 3 && (
-                                    <img
-                                        src={resolvedLogoSrc}
-                                        alt={actualHospitalName}
-                                        onError={() => setLogoFallbackStep((prev) => prev + 1)}
-                                    />
-                                )}
-                                {actualHospitalName && <span>{actualHospitalName}</span>}
-                            </div>
                             <div className="lms-topbar-title-group">
                                 <h1 className="lms-topbar-title">{headerDisplayTitle}</h1>
-                                <span className="lms-portal-badge">PORTAL</span>
+                                <span className="lms-topbar-slash" aria-hidden="true">/</span>
+                                <span className="lms-portal-badge">{portalCfg.roleBadgeLabel}</span>
                             </div>
                         </div>
 

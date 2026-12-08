@@ -1,88 +1,90 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { labAPI } from '../../utils/api';
 import { downloadPdfBlob, extractBlobErrorMessage, printPdfBlob } from '../../utils/labPdfActions';
-import { useAuth } from '../../store/hooks';
 import { useBranding } from '../../context/BrandingContext';
 import LabLayout from '../../components/lab/LabLayout';
 import LabResultModal from './LabResultModal';
 import {
-    FiCheckCircle, FiAlertOctagon, FiClock, FiRefreshCw,
-    FiAlertTriangle, FiCheckSquare, FiRotateCcw, FiXCircle,
-    FiCalendar, FiArrowRight, FiEye, FiDownload, FiPrinter
+    FiCheckCircle, FiAlertOctagon, FiRefreshCw, FiAlertTriangle,
+    FiArrowRight, FiEye, FiDownload, FiPrinter, FiFileText,
+    FiActivity, FiSearch, FiShield, FiX
 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import './LabResultEntry.css';
 
-const getTimeGreeting = () => {
-    const hr = new Date().getHours();
-    if (hr < 12) return 'Good morning';
-    if (hr < 17) return 'Good afternoon';
-    return 'Good evening';
+const getWorkflowBadge = (status) => {
+    const s = String(status || '').toUpperCase();
+    if (s === 'APPROVED') return { label: 'Approved', cls: 'pth-wf-approved' };
+    if (s === 'RELEASED') return { label: 'Released', cls: 'pth-wf-released' };
+    if (s === 'REJECTED') return { label: 'Rejected', cls: 'pth-wf-rejected' };
+    return { label: 'Ready For Review', cls: 'pth-wf-review' };
 };
 
-const formatBannerDate = (d) => {
-    try {
-        return d.toLocaleDateString('en-GB', {
-            weekday: 'short',
-            day: '2-digit',
-            month: 'short',
-            year: 'numeric'
-        });
-    } catch (_) {
-        return '';
+const getClinicalStateBadge = (row) => {
+    if (row.hasCriticalParameters || row.clinicalResultState === 'CRITICAL PANIC') {
+        return { label: 'CRITICAL PANIC', cls: 'pth-state-critical' };
     }
-};
-
-const formatSubmissionTime = (val) => {
-    if (!val) return '—';
-    try {
-        return new Date(val).toLocaleString([], {
-            day: '2-digit',
-            month: 'short',
-            hour: '2-digit',
-            minute: '2-digit'
-        });
-    } catch (_) {
-        return '—';
+    if (row.hasAbnormalParameters || row.clinicalResultState === 'OUT OF RANGE') {
+        return { label: 'OUT OF RANGE', cls: 'pth-state-abnormal' };
     }
+    return { label: 'NORMAL LIMITS', cls: 'pth-state-normal' };
 };
 
 const LabVerificationDashboard = () => {
     const navigate = useNavigate();
-    const { user } = useAuth();
     const { hospitalName: brandingHospitalName } = useBranding();
 
-    const [stats, setStats] = useState(null);
-    const [queue, setQueue] = useState([]);
+    const [kpis, setKpis] = useState({
+        pendingReview: 0,
+        awaitingRelease: 0,
+        rejected: 0,
+        released: 0,
+        actionable: 0,
+        total: 0,
+        avgReviewTatDisplay: 'N/A'
+    });
+    const [allReports, setAllReports] = useState([]);
     const [criticalAlerts, setCriticalAlerts] = useState([]);
-    const [finalizedReports, setFinalizedReports] = useState([]);
+
+    const [activeTab, setActiveTab] = useState('actionable'); // 'actionable' | 'pending' | 'approved' | 'rejected' | 'released' | 'all'
+    const [searchTerm, setSearchTerm] = useState('');
+    const [releasingId, setReleasingId] = useState(null);
     const [downloadingId, setDownloadingId] = useState(null);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState(null);
-    const [activeResultId, setActiveResultId] = useState(null);
+    const [reviewTarget, setReviewTarget] = useState(null);
 
-    const loadPathologistData = useCallback(async (isManual = false) => {
+    const loadWorkstationData = useCallback(async (isManual = false) => {
         if (isManual) setRefreshing(true);
         else setLoading(true);
         setError(null);
 
         try {
-            const [statsRes, queueRes, alertsRes, finalizedRes] = await Promise.all([
-                labAPI.results.getDashboardStats(),
-                labAPI.results.getVerificationQueue(),
-                labAPI.results.getCriticalAlerts({ alertStatus: 'PENDING' }),
-                labAPI.results.getHistoryList({ status: 'VERIFIED' }).catch(() => ({ results: [] }))
+            const [wsRes, alertsRes] = await Promise.all([
+                labAPI.results.getWorkstationQueue({ tab: 'all' }),
+                labAPI.results.getCriticalAlerts({ alertStatus: 'PENDING' }).catch(() => ({ alerts: [] }))
             ]);
 
-            if (statsRes?.success) setStats(statsRes.stats);
-            if (queueRes?.success) setQueue(queueRes.queue || []);
-            if (alertsRes?.success) setCriticalAlerts(alertsRes.alerts || []);
-            if (finalizedRes?.success) setFinalizedReports((finalizedRes.results || []).slice(0, 12));
+            if (wsRes?.success) {
+                setKpis(wsRes.kpis || {
+                    pendingReview: 0,
+                    awaitingRelease: 0,
+                    rejected: 0,
+                    released: 0,
+                    actionable: 0,
+                    total: 0,
+                    avgReviewTatDisplay: 'N/A'
+                });
+                setAllReports(wsRes.reports || []);
+            }
+            if (alertsRes?.success) {
+                setCriticalAlerts(alertsRes.alerts || []);
+            }
         } catch (err) {
-            console.error('Failed to load Pathologist dashboard:', err);
-            setError(err?.response?.data?.message || err?.message || 'Unable to load Pathologist verification overview.');
+            console.error('Failed to load Pathologist Workstation:', err);
+            setError(err?.response?.data?.message || err?.message || 'Unable to load Consultant Pathologist Workstation.');
         } finally {
             setLoading(false);
             setRefreshing(false);
@@ -90,128 +92,161 @@ const LabVerificationDashboard = () => {
     }, []);
 
     useEffect(() => {
-        loadPathologistData(false);
-    }, [loadPathologistData]);
+        loadWorkstationData(false);
+    }, [loadWorkstationData]);
 
+    const displayedReports = useMemo(() => {
+        let rows = allReports;
+        if (activeTab === 'actionable') {
+            rows = rows.filter((r) => ['GENERATED', 'UNDER_REVIEW', 'APPROVED'].includes(r.reportStatus));
+        } else if (activeTab === 'pending') {
+            rows = rows.filter((r) => ['GENERATED', 'UNDER_REVIEW'].includes(r.reportStatus));
+        } else if (activeTab === 'approved') {
+            rows = rows.filter((r) => r.reportStatus === 'APPROVED');
+        } else if (activeTab === 'rejected') {
+            rows = rows.filter((r) => r.reportStatus === 'REJECTED');
+        } else if (activeTab === 'released') {
+            rows = rows.filter((r) => r.reportStatus === 'RELEASED');
+        }
 
-    const handleDirectDownload = async (item) => {
-        setDownloadingId(item._id);
+        const q = searchTerm.trim().toLowerCase();
+        if (q) {
+            rows = rows.filter((r) => (
+                String(r.orderNumber || '').toLowerCase().includes(q)
+                || String(r.reportNumber || '').toLowerCase().includes(q)
+                || String(r.patientSnapshot?.name || '').toLowerCase().includes(q)
+                || String(r.patientSnapshot?.mrn || '').toLowerCase().includes(q)
+                || String(r.diagnosticPanel || '').toLowerCase().includes(q)
+            ));
+        }
+        return rows;
+    }, [allReports, activeTab, searchTerm]);
+
+    const handleReleaseReport = async (row) => {
+        if (!row?.reportId) {
+            toast.error('Please review and approve this result before releasing.');
+            return;
+        }
+        setReleasingId(row.reportId);
         try {
-            const blob = await labAPI.results.getResultPdfBlob(item._id, 'attachment');
-            downloadPdfBlob(blob, `${item.linkedReport?.reportNumber || item.orderNumber || 'Diagnostic_Report'}.pdf`);
-            toast.success('Finalized report PDF downloaded');
-        } catch (e) {
-            toast.error(await extractBlobErrorMessage(e, 'Failed to download PDF'));
+            const res = await labAPI.reports.releaseReport(row.reportId);
+            if (res?.success) {
+                toast.success(`Diagnostic report ${row.reportNumber || ''} officially released!`);
+                await loadWorkstationData(true);
+            }
+        } catch (err) {
+            toast.error(err?.response?.data?.message || err?.message || 'Failed to release report');
+        } finally {
+            setReleasingId(null);
+        }
+    };
+
+    const handleDownloadPdf = async (row) => {
+        const key = row.reportId || row.primaryResultId;
+        if (!key) return;
+        setDownloadingId(key);
+        try {
+            const blob = row.reportId
+                ? await labAPI.reports.getReportPdfBlob(row.reportId, 'attachment')
+                : await labAPI.results.getResultPdfBlob(row.primaryResultId, 'attachment');
+            downloadPdfBlob(blob, `${row.reportNumber || row.orderNumber || 'Diagnostic_Report'}.pdf`);
+            toast.success('Final diagnostic PDF downloaded');
+        } catch (err) {
+            toast.error(await extractBlobErrorMessage(err, 'Failed to download PDF'));
         } finally {
             setDownloadingId(null);
         }
     };
 
-    const handleDirectPrint = async (item) => {
-        setDownloadingId(item._id);
+    const handlePrintPdf = async (row) => {
+        const key = row.reportId || row.primaryResultId;
+        if (!key) return;
+        setDownloadingId(key);
         try {
-            const blob = await labAPI.results.getResultPdfBlob(item._id, 'inline');
+            const blob = row.reportId
+                ? await labAPI.reports.getReportPdfBlob(row.reportId, 'inline')
+                : await labAPI.results.getResultPdfBlob(row.primaryResultId, 'inline');
             printPdfBlob(blob);
-        } catch (e) {
-            toast.error(await extractBlobErrorMessage(e, 'Failed to open printable report'));
+        } catch (err) {
+            toast.error(await extractBlobErrorMessage(err, 'Failed to open printable PDF'));
         } finally {
             setDownloadingId(null);
         }
     };
 
-    const userName = user?.name || 'Pathologist';
-    const hospitalLabel = brandingHospitalName || 'Medical 365';
+    const hospitalLabel = brandingHospitalName || 'Laboratory';
 
-    // Strictly the 6 real database-driven metric cards specified in Part 5B
-    const metricCards = [
-        {
-            label: 'Pending Verification',
-            value: stats?.pendingVerification ?? stats?.submitted ?? 0,
-            sub: 'Submitted awaiting sign-off',
-            icon: <FiClock />,
-            iconBg: '#eff6ff',
-            iconColor: '#2563eb',
-            path: '/lab/results/verification?status=SUBMITTED'
-        },
-        {
-            label: 'Under Review',
-            value: stats?.underReview ?? 0,
-            sub: 'Active pathologist inspection',
-            icon: <FiEye />,
-            iconBg: '#f5f3ff',
-            iconColor: '#7c3aed',
-            path: '/lab/results/verification?status=UNDER_REVIEW'
-        },
-        {
-            label: 'Correction Requested',
-            value: stats?.correctionRequested ?? 0,
-            sub: 'Sent back to technician bench',
-            icon: <FiRotateCcw />,
-            iconBg: '#fff7ed',
-            iconColor: '#ea580c',
-            path: '/lab/results/history?status=CORRECTION_REQUESTED'
-        },
-        {
-            label: 'Critical Alerts',
-            value: stats?.criticalAlerts ?? stats?.pendingCriticalAlerts ?? 0,
-            sub: 'Unacknowledged panic values',
-            icon: <FiAlertOctagon />,
-            iconBg: '#fef2f2',
-            iconColor: '#dc2626',
-            alert: (stats?.criticalAlerts ?? stats?.pendingCriticalAlerts ?? 0) > 0,
-            path: '/lab/results/critical-alerts'
-        },
-        {
-            label: 'Verified Today',
-            value: stats?.verifiedToday ?? 0,
-            sub: `${stats?.verified ?? 0} total verified records`,
-            icon: <FiCheckCircle />,
-            iconBg: '#ecfdf5',
-            iconColor: '#059669',
-            path: '/lab/results/history?status=VERIFIED'
-        },
-        {
-            label: 'Rejected Results',
-            value: stats?.rejectedResults ?? stats?.rejected ?? 0,
-            sub: 'Returned with clinical reason',
-            icon: <FiXCircle />,
-            iconBg: '#fef2f2',
-            iconColor: '#b91c1c',
-            path: '/lab/results/history?status=REJECTED'
-        }
+    const heroTiles = [
+        { key: 'pending', label: 'Pending Review', val: loading ? '—' : kpis.pendingReview },
+        { key: 'approved', label: 'Awaiting Release', val: loading ? '—' : kpis.awaitingRelease },
+        { key: 'rejected', label: 'Rejected', val: loading ? '—' : kpis.rejected },
+        { key: 'released', label: 'Released', val: loading ? '—' : kpis.released },
+        { key: 'all', label: 'Avg Review TAT', val: loading ? '—' : (kpis.avgReviewTatDisplay || 'N/A') }
     ];
+
+    const tabLabel = activeTab === 'actionable'
+        ? 'actionable reports'
+        : activeTab === 'pending'
+            ? 'pending sign-off reports'
+            : activeTab === 'approved'
+                ? 'awaiting release reports'
+                : activeTab === 'rejected'
+                    ? 'rejected reports'
+                    : activeTab === 'released'
+                        ? 'released reports'
+                        : 'total reports';
 
     return (
         <LabLayout>
             <div className="lre-page">
-                {/* Welcome Banner */}
-                <section className="pth-welcome-card">
-                    <div>
-                        <div className="pth-greeting-row">
-                            <h1 className="pth-greeting-title">
-                                {getTimeGreeting()}, <span className="pth-greeting-accent">{userName}!</span>
+                {/* Crimson Hero Card: Consultant Pathologist Diagnostic Workstation (Screenshots 5 & 6) */}
+                <section className="pth-hero-crimson" aria-label="Consultant Pathologist Diagnostic Workstation">
+                    <div className="pth-hero-top">
+                        <div>
+                            <h1 className="pth-hero-title">
+                                <FiActivity size={21} />
+                                <span>Consultant Pathologist Diagnostic Workstation</span>
                             </h1>
-                            <span className="pth-role-badge">Pathologist</span>
+                            <p className="pth-hero-sub">
+                                Physician verification queue for specimen findings, abnormal panic values, and diagnostic report sign-off ({hospitalLabel}).
+                            </p>
                         </div>
-                        <p className="pth-welcome-sub">
-                            Welcome back to <strong>{hospitalLabel}</strong>. Review submitted laboratory findings, monitor critical alerts, and authorize diagnostic reports.
-                        </p>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <button
+                                type="button"
+                                className="lre-btn lre-btn-sm"
+                                onClick={() => loadWorkstationData(true)}
+                                disabled={loading || refreshing}
+                                style={{
+                                    background: 'rgba(255,255,255,0.16)',
+                                    border: '1px solid rgba(255,255,255,0.28)',
+                                    color: '#ffffff'
+                                }}
+                            >
+                                <FiRefreshCw size={13} className={(loading || refreshing) ? 'lre-spin' : ''} />
+                                <span>{refreshing ? 'Refreshing...' : 'Refresh Queue'}</span>
+                            </button>
+                        </div>
                     </div>
 
-                    <div className="pth-welcome-right">
-                        <span className="pth-date-pill">
-                            <FiCalendar size={13} />
-                            <span>{formatBannerDate(new Date())}</span>
-                        </span>
-                        <button
-                            type="button"
-                            className="lre-btn lre-btn-secondary"
-                            onClick={() => loadPathologistData(true)}
-                            disabled={loading || refreshing}
-                        >
-                            <FiRefreshCw size={14} className={(loading || refreshing) ? 'lre-spin' : ''} />
-                            <span>{refreshing ? 'Refreshing...' : 'Refresh'}</span>
-                        </button>
+                    <div className="pth-hero-kpis">
+                        {heroTiles.map((tile) => (
+                            <div
+                                key={tile.label}
+                                className="pth-hero-kpi-tile"
+                                onClick={() => setActiveTab(tile.key)}
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') setActiveTab(tile.key);
+                                }}
+                                title={`Filter queue by ${tile.label}`}
+                            >
+                                <span className="pth-hero-kpi-val">{tile.val}</span>
+                                <span className="pth-hero-kpi-lbl">{tile.label}</span>
+                            </div>
+                        ))}
                     </div>
                 </section>
 
@@ -222,50 +257,17 @@ const LabVerificationDashboard = () => {
                     </div>
                 )}
 
-                {/* 6 Real Database-Driven Overview Cards */}
-                <section className="pth-metrics-grid" aria-label="Pathologist Overview Metrics">
-                    {metricCards.map((card) => (
-                        <div
-                            key={card.label}
-                            className={`pth-metric-card ${card.alert ? 'alert-active' : ''}`}
-                            onClick={() => navigate(card.path)}
-                            role="button"
-                            tabIndex={0}
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') navigate(card.path);
-                            }}
-                        >
-                            <div className="pth-metric-top">
-                                <span className="pth-metric-label">{card.label}</span>
-                                <span
-                                    className="pth-metric-icon"
-                                    style={{ background: card.iconBg, color: card.iconColor }}
-                                >
-                                    {card.icon}
-                                </span>
-                            </div>
-                            <div
-                                className="pth-metric-value"
-                                style={card.alert ? { color: '#dc2626' } : undefined}
-                            >
-                                {loading ? '...' : card.value}
-                            </div>
-                            <div className="pth-metric-sub">{card.sub}</div>
-                        </div>
-                    ))}
-                </section>
-
-                {/* Real Database Critical Alerts Banner (Shown ONLY when pending critical alerts exist) */}
+                {/* Pending Critical Alerts Strip (when panic values await acknowledgement) */}
                 {criticalAlerts.length > 0 && (
                     <section className="lre-critical-banner" role="region" aria-label="Unacknowledged Critical Alerts">
                         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                             <FiAlertOctagon size={22} style={{ color: '#e11d48', flexShrink: 0 }} />
                             <div>
                                 <div style={{ fontWeight: 800, color: '#881337', fontSize: '14px' }}>
-                                    {criticalAlerts.length} Unacknowledged Critical Value Alert{criticalAlerts.length > 1 ? 's' : ''} Require Immediate Attention
+                                    {criticalAlerts.length} Unacknowledged Critical Value Alert{criticalAlerts.length > 1 ? 's' : ''}
                                 </div>
                                 <div style={{ fontSize: '12.5px', color: '#9f1239', marginTop: '2px' }}>
-                                    Latest: <strong>{criticalAlerts[0].patientName}</strong> ({criticalAlerts[0].orderNumber}) &mdash;{' '}
+                                    {criticalAlerts[0].patientName} ({criticalAlerts[0].orderNumber}) &mdash;{' '}
                                     {criticalAlerts[0].parameterName}: <strong>{criticalAlerts[0].criticalValue} {criticalAlerts[0].criticalThreshold?.unit || ''}</strong>
                                 </div>
                             </div>
@@ -281,254 +283,299 @@ const LabVerificationDashboard = () => {
                     </section>
                 )}
 
-                {/* Active Verification Queue Preview Table */}
+                {/* Diagnostic Reports Verification Queue (Screenshots 5, 6, 10) */}
                 <section className="lre-table-card">
-                    <div className="lre-card-head">
-                        <div>
-                            <h2 className="lre-card-title">Pathologist Verification Queue ({queue.length})</h2>
-                            <p className="lre-card-sub">
-                                Eligible technician-submitted results awaiting clinical verification and sign-off
-                            </p>
+                    <div className="lre-card-head" style={{ borderBottom: 'none', paddingBottom: '6px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <FiFileText size={17} style={{ color: '#b91c1c' }} />
+                            <h2 className="lre-card-title" style={{ margin: 0 }}>
+                                Diagnostic Reports Verification Queue
+                            </h2>
+                            <span style={{ fontSize: '12.5px', color: '#64748b', fontWeight: 600 }}>
+                                ({kpis.actionable} actionable &bull; {kpis.total} total)
+                            </span>
                         </div>
-                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                            <button
-                                type="button"
-                                className="lre-btn lre-btn-secondary lre-btn-sm"
-                                onClick={() => navigate('/lab/results/history')}
-                            >
-                                Verified Results / History
-                            </button>
-                            <button
-                                type="button"
-                                className="lre-btn lre-btn-primary lre-btn-sm"
-                                onClick={() => navigate('/lab/results/verification')}
-                            >
-                                <span>Full Verification Queue</span>
-                                <FiArrowRight size={13} />
-                            </button>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <div style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                border: '1px solid #cbd5e1',
+                                borderRadius: '8px',
+                                padding: '5px 10px',
+                                background: '#ffffff',
+                                minWidth: '210px'
+                            }}>
+                                <FiSearch size={13} style={{ color: '#94a3b8' }} />
+                                <input
+                                    type="text"
+                                    value={searchTerm}
+                                    onChange={(e) => setSearchTerm(e.target.value)}
+                                    placeholder="Search order #, patient, MRN..."
+                                    style={{ border: 'none', outline: 'none', fontSize: '12.5px', width: '100%', background: 'transparent' }}
+                                />
+                                {searchTerm && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSearchTerm('')}
+                                        style={{ border: 'none', background: 'transparent', color: '#94a3b8', cursor: 'pointer', display: 'inline-flex', padding: 0 }}
+                                        aria-label="Clear search"
+                                    >
+                                        <FiX size={13} />
+                                    </button>
+                                )}
+                            </div>
                         </div>
                     </div>
 
-                    {loading ? (
-                        <div className="lre-empty-box">
-                            <FiRefreshCw className="lre-spin" size={26} style={{ color: '#2563eb' }} />
-                            <h4>Loading Verification Queue...</h4>
-                            <p>Retrieving submitted findings from clinical laboratory benches.</p>
-                        </div>
-                    ) : queue.length === 0 ? (
-                        <div className="lre-empty-box">
-                            <FiCheckCircle size={36} style={{ color: '#16a34a' }} />
-                            <h4>All Submitted Results Verified</h4>
-                            <p>No pending laboratory results are currently awaiting Pathologist review.</p>
-                        </div>
-                    ) : (
-                        <div className="lre-table-scroll">
-                            <table className="lre-table">
-                                <thead>
-                                    <tr>
-                                        <th>Patient Name / MRN</th>
-                                        <th>Order Number</th>
-                                        <th>Sample Barcode</th>
-                                        <th>Test Name</th>
-                                        <th>Department</th>
-                                        <th>Technician</th>
-                                        <th>Submission Date</th>
-                                        <th>Priority</th>
-                                        <th>Result Status</th>
-                                        <th style={{ textAlign: 'right' }}>Action</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {queue.slice(0, 20).map((item) => {
-                                        const mrn = item.patientSnapshot?.mrn || item.patientSnapshot?.uhid || 'N/A';
-                                        const isStat = item.priority === 'STAT';
+                    {/* Filter Tabs Bar matching Screenshot 5 & 6 */}
+                    <div className="pth-tabs-bar">
+                        <button
+                            type="button"
+                            className={`pth-tab-pill ${activeTab === 'actionable' ? 'active' : ''}`}
+                            onClick={() => setActiveTab('actionable')}
+                        >
+                            Actionable ({kpis.actionable})
+                        </button>
+                        <button
+                            type="button"
+                            className={`pth-tab-pill ${activeTab === 'pending' ? 'active' : ''}`}
+                            onClick={() => setActiveTab('pending')}
+                        >
+                            Pending Sign-Off ({kpis.pendingReview})
+                        </button>
+                        <button
+                            type="button"
+                            className={`pth-tab-pill ${activeTab === 'approved' ? 'active' : ''}`}
+                            onClick={() => setActiveTab('approved')}
+                        >
+                            Awaiting Release ({kpis.awaitingRelease})
+                        </button>
+                        {kpis.rejected > 0 && (
+                            <button
+                                type="button"
+                                className={`pth-tab-pill ${activeTab === 'rejected' ? 'active' : ''}`}
+                                onClick={() => setActiveTab('rejected')}
+                            >
+                                Rejected ({kpis.rejected})
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            className={`pth-tab-pill ${activeTab === 'all' ? 'active' : ''}`}
+                            onClick={() => setActiveTab('all')}
+                        >
+                            All ({kpis.total})
+                        </button>
 
-                                        return (
-                                            <tr
-                                                key={String(item._id)}
-                                                className={item.hasCriticalParameters ? 'lre-row-critical' : isStat ? 'lre-row-stat' : ''}
-                                            >
-                                                <td>
-                                                    <div style={{ fontWeight: 800, color: '#0f172a' }}>
-                                                        {item.patientSnapshot?.name || 'Registered Patient'}
-                                                    </div>
-                                                    <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '2px' }}>
-                                                        MRN: {mrn} &bull; {item.patientSnapshot?.age ?? '—'}y / {item.patientSnapshot?.gender || '—'}
-                                                    </div>
-                                                </td>
-                                                <td style={{ fontWeight: 700, color: '#334155' }}>
-                                                    {item.orderNumber}
-                                                </td>
-                                                <td>
-                                                    <span className="lre-mono">{item.barcode}</span>
-                                                </td>
-                                                <td>
-                                                    <div style={{ fontWeight: 700, color: '#1d4ed8' }}>{item.testName}</div>
-                                                    <div style={{ fontSize: '11px', color: '#64748b' }}>{item.testCode}</div>
-                                                </td>
-                                                <td>{item.department || 'General Pathology'}</td>
-                                                <td>{item.submittedByName || item.enteredByName || 'Lab Technician'}</td>
-                                                <td style={{ whiteSpace: 'nowrap', fontSize: '12px', color: '#475569' }}>
-                                                    {formatSubmissionTime(item.submittedAt || item.updatedAt)}
-                                                </td>
-                                                <td>
-                                                    {isStat ? (
-                                                        <span className="lre-badge lre-badge-stat">STAT</span>
-                                                    ) : item.priority === 'Urgent' ? (
-                                                        <span className="lre-badge lre-badge-urgent">Urgent</span>
-                                                    ) : (
-                                                        <span className="lre-badge lre-badge-routine">Routine</span>
-                                                    )}
-                                                </td>
-                                                <td>
-                                                    <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                                                        <span className={`lre-badge ${item.resultStatus === 'UNDER_REVIEW' ? 'lre-badge-review' : 'lre-badge-submitted'}`}>
-                                                            {String(item.resultStatus).replace(/_/g, ' ')}
-                                                        </span>
-                                                        {item.hasCriticalParameters && (
-                                                            <span className="lre-badge lre-badge-critical">CRITICAL</span>
-                                                        )}
-                                                    </div>
-                                                </td>
-                                                <td style={{ textAlign: 'right' }}>
-                                                    <button
-                                                        type="button"
-                                                        className={`lre-btn lre-btn-sm ${item.hasCriticalParameters ? 'lre-btn-danger' : 'lre-btn-success'}`}
-                                                        onClick={() => setActiveResultId(item._id)}
-                                                    >
-                                                        <FiCheckSquare size={13} />
-                                                        <span>Review &amp; Verify</span>
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
-                        </div>
-                    )}
-                </section>
-
-                {/* Finalized Diagnostic Reports — Direct Pathologist Download & Print */}
-                <section className="lre-table-card" style={{ marginTop: '20px' }}>
-                    <div className="lre-card-head">
-                        <div>
-                            <h2 className="lre-card-title">Finalized Diagnostic Reports ({finalizedReports.length})</h2>
-                            <p className="lre-card-sub">
-                                Digitally verified pathology reports ready for immediate PDF download, printing, or audited amendment
-                            </p>
-                        </div>
                         <button
                             type="button"
                             className="lre-btn lre-btn-secondary lre-btn-sm"
-                            onClick={() => navigate('/lab/results/history?status=VERIFIED')}
+                            onClick={() => navigate('/lab/reports')}
+                            style={{ marginLeft: 'auto' }}
                         >
-                            <span>View All Finalized Reports</span>
+                            <span>Open Diagnostic Reports Portal</span>
                             <FiArrowRight size={13} />
                         </button>
                     </div>
 
-                    {finalizedReports.length === 0 ? (
-                        <div className="lre-empty-box" style={{ padding: '28px 16px' }}>
-                            <p style={{ margin: 0, color: '#64748b' }}>No finalized reports yet. Approved reports appear here with one-click PDF download.</p>
+                    {loading ? (
+                        <div className="lre-empty-box">
+                            <FiRefreshCw className="lre-spin" size={26} style={{ color: '#b91c1c' }} />
+                            <h4>Loading Verification Queue...</h4>
+                            <p>Fetching technician-pushed panels, clinical findings, and approval states.</p>
+                        </div>
+                    ) : displayedReports.length === 0 ? (
+                        <div className="lre-empty-box">
+                            <FiCheckCircle size={36} style={{ color: '#16a34a' }} />
+                            <h4>No Reports in Current View</h4>
+                            <p>
+                                {searchTerm
+                                    ? 'No diagnostic reports matched your search filter.'
+                                    : 'No laboratory requisitions currently match this workflow filter.'}
+                            </p>
                         </div>
                     ) : (
-                        <div className="lre-table-scroll">
-                            <table className="lre-table">
-                                <thead>
-                                    <tr>
-                                        <th>Patient / MRN</th>
-                                        <th>Report / Order No.</th>
-                                        <th>Test / Panel</th>
-                                        <th>Department</th>
-                                        <th>Finalized By</th>
-                                        <th>Finalized On</th>
-                                        <th>Status</th>
-                                        <th style={{ textAlign: 'right' }}>Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {finalizedReports.map((item) => {
-                                        const mrn = item.patientSnapshot?.mrn || item.patientSnapshot?.uhid || 'N/A';
-                                        const busy = downloadingId === item._id;
-                                        return (
-                                            <tr key={String(item._id)}>
-                                                <td>
-                                                    <div style={{ fontWeight: 800, color: '#0f172a' }}>{item.patientSnapshot?.name || 'Patient'}</div>
-                                                    <div style={{ fontSize: '11.5px', color: '#64748b' }}>
-                                                        MRN: {mrn} &bull; {item.patientSnapshot?.age ?? '—'}y / {item.patientSnapshot?.gender || '—'}
-                                                    </div>
-                                                </td>
-                                                <td>
-                                                    <div className="lre-mono" style={{ fontWeight: 700, color: '#0f172a' }}>
-                                                        {item.linkedReport?.reportNumber || 'FINALIZED'}
-                                                    </div>
-                                                    <div style={{ fontSize: '11px', color: '#64748b' }}>Order: {item.orderNumber}</div>
-                                                </td>
-                                                <td>
-                                                    <div style={{ fontWeight: 700, color: '#1d4ed8' }}>{item.testName}</div>
-                                                    <div style={{ fontSize: '11px', color: '#64748b' }}>
-                                                        {item.testCode}{item.revisionNumber > 1 ? ` • Rev #${item.revisionNumber}` : ''}
-                                                    </div>
-                                                </td>
-                                                <td>{item.department || 'General Pathology'}</td>
-                                                <td style={{ fontWeight: 600, color: '#15803d' }}>{item.verifiedByName || 'Pathologist'}</td>
-                                                <td style={{ whiteSpace: 'nowrap', fontSize: '12px', color: '#475569' }}>
-                                                    {formatSubmissionTime(item.verifiedAt || item.updatedAt)}
-                                                </td>
-                                                <td>
-                                                    <span className="lre-badge lre-badge-verified">FINALIZED</span>
-                                                </td>
-                                                <td style={{ textAlign: 'right' }}>
-                                                    <div style={{ display: 'inline-flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <>
+                            <div className="lre-table-scroll">
+                                <table className="lre-table">
+                                    <thead>
+                                        <tr>
+                                            <th>ORDER #</th>
+                                            <th>PATIENT / MRN</th>
+                                            <th>DIAGNOSTIC PANEL</th>
+                                            <th style={{ minWidth: '210px' }}>CLINICAL RESULT STATE</th>
+                                            <th>REPORT WORKFLOW STATUS</th>
+                                            <th>PRIORITY</th>
+                                            <th style={{ textAlign: 'right' }}>PHYSICIAN ACTION</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {displayedReports.map((row) => {
+                                            const mrn = row.patientSnapshot?.mrn || row.patientSnapshot?.uhid || 'N/A';
+                                            const stateBadge = getClinicalStateBadge(row);
+                                            const wfBadge = getWorkflowBadge(row.reportStatus);
+                                            const prioUpper = String(row.priority || 'Routine').toUpperCase();
+                                            const isPendingReview = ['GENERATED', 'UNDER_REVIEW'].includes(row.reportStatus);
+                                            const isApproved = row.reportStatus === 'APPROVED';
+                                            const isReleased = row.reportStatus === 'RELEASED';
+                                            const isReleasing = releasingId === row.reportId;
+                                            const isPdfBusy = downloadingId === (row.reportId || row.primaryResultId);
+
+                                            return (
+                                                <tr
+                                                    key={String(row._id)}
+                                                    className={row.hasCriticalParameters ? 'lre-row-critical' : ''}
+                                                >
+                                                    <td>
                                                         <button
                                                             type="button"
-                                                            className="lre-btn lre-btn-secondary lre-btn-sm"
-                                                            onClick={() => setActiveResultId(item._id)}
-                                                            title="View / Amend Report"
+                                                            onClick={() => setReviewTarget(row)}
+                                                            style={{
+                                                                border: 'none',
+                                                                background: 'transparent',
+                                                                padding: 0,
+                                                                color: '#2563eb',
+                                                                fontWeight: 700,
+                                                                cursor: 'pointer',
+                                                                textAlign: 'left'
+                                                            }}
                                                         >
-                                                            <FiEye size={13} />
-                                                            <span>View</span>
+                                                            {row.orderNumber || 'N/A'}
                                                         </button>
-                                                        <button
-                                                            type="button"
-                                                            className="lre-btn lre-btn-secondary lre-btn-sm"
-                                                            onClick={() => handleDirectPrint(item)}
-                                                            disabled={busy}
-                                                            title="Print Finalized PDF"
-                                                        >
-                                                            <FiPrinter size={13} />
-                                                            <span>Print</span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            className="lre-btn lre-btn-primary lre-btn-sm"
-                                                            onClick={() => handleDirectDownload(item)}
-                                                            disabled={busy}
-                                                            title="Download Finalized PDF"
-                                                        >
-                                                            <FiDownload size={13} />
-                                                            <span>{busy ? '...' : 'Download PDF'}</span>
-                                                        </button>
-                                                    </div>
-                                                </td>
-                                            </tr>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
-                        </div>
+                                                        {row.reportNumber && !String(row.reportNumber).startsWith('PENDING-') && (
+                                                            <div className="lre-mono" style={{ fontSize: '10.8px', color: '#64748b', marginTop: '2px' }}>
+                                                                {row.reportNumber}
+                                                            </div>
+                                                        )}
+                                                    </td>
+
+                                                    <td>
+                                                        <div style={{ fontWeight: 700, color: '#0f172a' }}>
+                                                            {row.patientSnapshot?.name || 'Registered Patient'}
+                                                        </div>
+                                                        <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '2px' }}>
+                                                            {mrn}
+                                                        </div>
+                                                    </td>
+
+                                                    <td style={{ fontWeight: 700, color: '#1e293b' }}>
+                                                        {row.diagnosticPanel}
+                                                    </td>
+
+                                                    <td>
+                                                        <span className={`pth-state-pill ${stateBadge.cls}`}>
+                                                            {stateBadge.label === 'NORMAL LIMITS' && <FiCheckCircle size={11} />}
+                                                            {stateBadge.label === 'CRITICAL PANIC' && <FiAlertOctagon size={11} />}
+                                                            {stateBadge.label}
+                                                        </span>
+                                                        <div style={{ fontSize: '12px', color: '#475569', marginTop: '4px', lineHeight: 1.35, maxWidth: '260px' }}>
+                                                            {row.reportStatus === 'REJECTED' && row.rejectionReason
+                                                                ? `Rejected: ${row.rejectionReason}`
+                                                                : (row.benchSummary || row.clinicalFindings || 'Bench run completed')}
+                                                        </div>
+                                                    </td>
+
+                                                    <td>
+                                                        <span className={`pth-wf-pill ${wfBadge.cls}`}>
+                                                            {wfBadge.label}
+                                                        </span>
+                                                    </td>
+
+                                                    <td>
+                                                        {prioUpper === 'STAT' ? (
+                                                            <span className="lre-badge lre-badge-stat">STAT</span>
+                                                        ) : prioUpper === 'URGENT' ? (
+                                                            <span className="lre-badge lre-badge-urgent">URGENT</span>
+                                                        ) : (
+                                                            <span className="lre-badge lre-badge-routine">ROUTINE</span>
+                                                        )}
+                                                    </td>
+
+                                                    <td style={{ textAlign: 'right' }}>
+                                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                                                            {isPendingReview && (
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-crimson lre-btn-sm"
+                                                                    onClick={() => setReviewTarget(row)}
+                                                                >
+                                                                    <FiShield size={13} />
+                                                                    <span>Review &amp; Sign-Off</span>
+                                                                </button>
+                                                            )}
+
+                                                            {isApproved && (
+                                                                <button
+                                                                    type="button"
+                                                                    className="lre-btn lre-btn-emerald lre-btn-sm"
+                                                                    onClick={() => handleReleaseReport(row)}
+                                                                    disabled={isReleasing}
+                                                                >
+                                                                    <FiCheckCircle size={13} />
+                                                                    <span>{isReleasing ? 'Releasing...' : 'Release'}</span>
+                                                                </button>
+                                                            )}
+
+                                                            {isReleased && (
+                                                                <>
+                                                                    <button
+                                                                        type="button"
+                                                                        className="lre-btn lre-btn-primary lre-btn-sm"
+                                                                        onClick={() => handleDownloadPdf(row)}
+                                                                        disabled={isPdfBusy}
+                                                                    >
+                                                                        <FiDownload size={13} />
+                                                                        <span>{isPdfBusy ? '...' : 'Download PDF'}</span>
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        className="lre-btn lre-btn-secondary lre-btn-sm"
+                                                                        onClick={() => handlePrintPdf(row)}
+                                                                        disabled={isPdfBusy}
+                                                                    >
+                                                                        <FiPrinter size={13} />
+                                                                        <span>Print</span>
+                                                                    </button>
+                                                                </>
+                                                            )}
+
+                                                            <button
+                                                                type="button"
+                                                                className="lre-btn lre-btn-secondary lre-btn-sm"
+                                                                onClick={() => setReviewTarget(row)}
+                                                            >
+                                                                <FiEye size={13} />
+                                                                <span>View</span>
+                                                            </button>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <div style={{ padding: '12px 20px', borderTop: '1px solid #e2e8f0', fontSize: '12.5px', color: '#64748b' }}>
+                                Showing <strong>{displayedReports.length}</strong> of <strong>{allReports.length}</strong> {tabLabel}{' '}
+                                <span style={{ color: '#94a3b8' }}>({kpis.total} total loaded)</span>
+                            </div>
+                        </>
                     )}
                 </section>
 
-                {/* Pathologist Review Modal */}
-                {activeResultId && (
+                {/* Pathologist Clinical Review & 2-Step Approval Modal */}
+                {reviewTarget && (
                     <LabResultModal
                         isOpen={true}
-                        onClose={() => setActiveResultId(null)}
-                        resultId={activeResultId}
+                        onClose={() => setReviewTarget(null)}
+                        reportId={reviewTarget.reportId}
+                        reportRow={reviewTarget}
+                        resultId={reviewTarget.primaryResultId}
                         mode="verification"
-                        onActionSuccess={() => loadPathologistData(true)}
+                        onActionSuccess={() => loadWorkstationData(true)}
                     />
                 )}
             </div>

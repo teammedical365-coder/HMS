@@ -12,19 +12,49 @@
 const rateLimit = require('express-rate-limit');
 const config = require('./abdm.config');
 const AbdmInbox = require('../../models/abdmInbox.model');
+const {
+    buildAbdmStore,
+    validateAbdmRateLimiterConfig,
+    registerAbdmStoreResetListener,
+} = require('../../middleware/rateLimiter');
 
 // Matches /v3/.., /api/v3/.., /api/callbacks/v3/.., /v0.5/.., /hip/.., /user-initiated-linking/..,
 // /consent/v3/.., /data-flow/.., /patient-share/..   (suffix routing happens in the processor)
 const ABDM_CALLBACK_PATH = /^\/(?:(?:api\/)?(?:callbacks\/)?v3\/|v0\.5\/|hip\/|user-initiated-linking\/|consent\/v3\/|data-flow\/|patient-share\/)/;
 
+// Ensure cluster rate-limiter configuration fails closed even if this module is mounted standalone
+validateAbdmRateLimiterConfig();
+
 // ABDM calls from a small set of IPs: do NOT use the 200/15min general limiter.
-const abdmCallbackLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    limit: 600,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: { code: 429, message: 'Too many requests' } },
+// Uses the shared external rate-limit store in clustered deployments (never MemoryStore when shared store is configured),
+// and rebuilds dynamically if setAbdmRateLimitStoreFactory() is called after module import.
+let cachedAbdmCallbackLimiter = null;
+registerAbdmStoreResetListener(() => {
+    cachedAbdmCallbackLimiter = null;
 });
+
+function getAbdmCallbackLimiter() {
+    if (!cachedAbdmCallbackLimiter) {
+        cachedAbdmCallbackLimiter = rateLimit({
+            windowMs: 60 * 1000,
+            limit: Number(process.env.ABDM_CALLBACK_RATE_LIMIT_MAX) || 600,
+            standardHeaders: true,
+            legacyHeaders: false,
+            store: buildAbdmStore('abdm_callback'),
+            validate: { creationStack: false },
+            message: { error: { code: 429, message: 'Too many requests' } },
+        });
+    }
+    return cachedAbdmCallbackLimiter;
+}
+
+const abdmCallbackLimiter = (req, res, next) => getAbdmCallbackLimiter()(req, res, next);
+abdmCallbackLimiter.resetKey = (key) => getAbdmCallbackLimiter().resetKey(key);
+abdmCallbackLimiter.getKey = (key) => getAbdmCallbackLimiter().getKey(key);
+
+if (String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim()) {
+    getAbdmCallbackLimiter();
+}
 
 const DRIFT_MS = 15 * 60 * 1000;
 const ALLOWED_CALLBACK_ALGORITHMS = ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'PS256'];
@@ -40,7 +70,40 @@ const lastKidRefreshAt = new Map();
 let cachedPublicKeyPem = null;
 let importedPublicKey = null;
 
-const deny = (res, status, message) => res.status(status).json({ error: { code: status, message } });
+const callbackStats = {
+    totalAccepted: 0,
+    totalDuplicates: 0,
+    totalRejected: 0,
+    lastEvent: null,
+};
+
+function recordCallbackStat(type, { status = null, path = null, requestId = null, reason = null } = {}) {
+    if (type === 'ACCEPTED') callbackStats.totalAccepted += 1;
+    else if (type === 'DUPLICATE') callbackStats.totalDuplicates += 1;
+    else if (type === 'REJECTED') callbackStats.totalRejected += 1;
+    callbackStats.lastEvent = {
+        type,
+        httpStatus: status,
+        path: path || null,
+        requestId: requestId || null,
+        reason: reason || null,
+        at: new Date().toISOString(),
+    };
+}
+
+const deny = (res, status, message, meta = {}) => {
+    recordCallbackStat('REJECTED', { status, path: meta.path, requestId: meta.requestId, reason: message });
+    if (status === 401 || status === 503) {
+        console.warn(`[ABDM] callback rejected status=${status} path=${meta.path || '-'} reason=${message}`);
+    }
+    const errBody = {
+        code: status,
+        message,
+        errorCategory: meta.errorCategory || 'CALLBACK_ERROR',
+    };
+    if (meta.code) errBody.errorCode = meta.code;
+    return res.status(status).json({ error: errBody });
+};
 
 async function getJose() {
     if (!joseMod) joseMod = await import('jose'); // works from CommonJS; jose v6 is ESM-only
@@ -53,6 +116,8 @@ async function buildRemoteJwks(forceReset = false) {
     if (!jwksCheck.valid || !jwksCheck.url) {
         throw new Error(jwksCheck.reason || 'Invalid ABDM_JWKS_URL');
     }
+    const client = require('./abdm.client');
+    client.assertOutboundAllowed(jwksCheck.url, { method: 'GET', operation: 'jwksFetch' });
     if (forceReset || !jwks || cachedJwksUrl !== jwksCheck.url) {
         cachedJwksUrl = jwksCheck.url;
         const options = {
@@ -62,12 +127,15 @@ async function buildRemoteJwks(forceReset = false) {
         };
         if (jwksCheck.url.includes('abdm.gov.in')) {
             try {
-                const client = require('./abdm.client');
                 if (client.isConfigured()) {
                     const gwToken = await client.getGatewayToken();
                     if (gwToken) options.headers = { Authorization: `Bearer ${gwToken}` };
                 }
-            } catch (_) {}
+            } catch (err) {
+                if (err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
+                    throw err;
+                }
+            }
         }
         jwks = jose.createRemoteJWKSet(new URL(jwksCheck.url), options);
     }
@@ -147,12 +215,13 @@ async function verifySignature(token) {
 }
 
 async function verifyAbdmCallback(req, res, next) {
+    const reqMeta = { path: req.path, requestId: req.get('REQUEST-ID') || null };
     try {
-        if (!config.isConfigured()) return deny(res, 503, 'ABDM is not configured on this server');
+        if (!config.isConfigured()) return deny(res, 503, 'ABDM is not configured on this server', reqMeta);
 
         // 1. X-CM-ID is REQUIRED and must match
         const cm = String(req.get('X-CM-ID') || '').trim().toLowerCase();
-        if (!cm || cm !== config.xCmId.toLowerCase()) return deny(res, 401, 'Invalid or missing X-CM-ID');
+        if (!cm || cm !== config.xCmId.toLowerCase()) return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
 
         // 2. Cryptographic signature verification (JWKS or configured public key)
         const isProductionOrStaging =
@@ -164,7 +233,7 @@ async function verifyAbdmCallback(req, res, next) {
         const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 
         if (hasVerificationKey) {
-            if (!token) return deny(res, 401, 'Missing bearer token');
+            if (!token) return deny(res, 401, 'Missing bearer token', reqMeta);
             try {
                 const verified = await verifySignature(token);
                 req.abdmJwtPayload = {
@@ -173,10 +242,17 @@ async function verifyAbdmCallback(req, res, next) {
                     exp: verified.payload.exp
                 };
             } catch (sigErr) {
-                return deny(res, 401, 'Invalid or expired gateway callback signature');
+                if (sigErr && (sigErr.isOutboundBlocked || sigErr.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
+                    return deny(res, 503, sigErr.message || 'LOCAL_ABDM_OUTBOUND_BLOCKED', {
+                        ...reqMeta,
+                        errorCategory: 'LOCAL_ABDM_OUTBOUND_BLOCKED',
+                        code: 'LOCAL_ABDM_OUTBOUND_BLOCKED',
+                    });
+                }
+                return deny(res, 401, 'Invalid or expired gateway callback signature', reqMeta);
             }
         } else if (isProductionOrStaging || !config.allowUnsignedCallbacks) {
-            return deny(res, 503, 'Callback signature verification is required (configure ABDM_JWKS_URL or ABDM_CALLBACK_PUBLIC_KEY)');
+            return deny(res, 503, 'Callback signature verification is required (configure ABDM_JWKS_URL or ABDM_CALLBACK_PUBLIC_KEY)', reqMeta);
         } else {
             if (!warnedUnsigned) {
                 warnedUnsigned = true;
@@ -187,40 +263,46 @@ async function verifyAbdmCallback(req, res, next) {
         // 3. Basic shape + replay window & mandatory timestamp
         const body = req.body;
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
-            return deny(res, 400, 'Malformed callback body');
+            return deny(res, 400, 'Malformed callback body', reqMeta);
         }
 
         const rawTimestamp = req.get('TIMESTAMP') || (body && body.timestamp);
-        if (!rawTimestamp) return deny(res, 400, 'Missing mandatory callback timestamp');
+        if (!rawTimestamp) return deny(res, 400, 'Missing mandatory callback timestamp', reqMeta);
         const ts = Date.parse(rawTimestamp);
-        if (Number.isNaN(ts)) return deny(res, 400, 'Invalid callback timestamp format');
-        if (Math.abs(Date.now() - ts) > DRIFT_MS) return deny(res, 400, 'Callback timestamp outside allowed window');
+        if (Number.isNaN(ts)) return deny(res, 400, 'Invalid callback timestamp format', reqMeta);
+        if (Math.abs(Date.now() - ts) > DRIFT_MS) return deny(res, 400, 'Callback timestamp outside allowed window', reqMeta);
 
         return next();
     } catch (err) {
         console.error('[ABDM] callback verification error:', err.message);
-        return deny(res, 500, 'Verification error');
+        return deny(res, 500, 'Verification error', reqMeta);
     }
 }
 
 async function abdmCallbackHandler(req, res) {
     const requestId = String(req.get('REQUEST-ID') || (req.body && req.body.requestId) || '').trim();
-    if (!requestId) return deny(res, 400, 'REQUEST-ID header is required');
+    if (!requestId) return deny(res, 400, 'REQUEST-ID header is required', { path: req.path });
 
-    const hipId = String(req.get('X-HIP-ID') || (req.body && (req.body.hipId || (req.body.hip && req.body.hip.id))) || '').trim() || null;
+    const hipId = String(req.get('X-HIP-ID') || (req.body && (req.body.hipId || (req.body.hip && req.body.hip.id) || (req.body.metaData && req.body.metaData.hipId))) || '').trim() || null;
+    // Scan & Share (/patient/share) requires synchronous HTTP 200 ACK per ABDM HIE-CM v3 specification
+    const ackStatus = /\/patient\/share$/i.test(String(req.path || '')) ? 200 : 202;
 
     let doc;
     try {
         doc = await AbdmInbox.create({ requestId, path: req.path, hipId, payload: req.body, status: 'RECEIVED' });
     } catch (err) {
-        if (err && err.code === 11000) return res.status(202).json({ status: 'ACK', duplicate: true }); // already have it
+        if (err && err.code === 11000) {
+            recordCallbackStat('DUPLICATE', { status: ackStatus, path: req.path, requestId });
+            return res.status(ackStatus).json({ status: 'ACK', duplicate: true }); // already have it
+        }
         console.error('[ABDM] inbox write failed:', err.message);
-        return deny(res, 500, 'Could not record callback');
+        return deny(res, 500, 'Could not record callback', { path: req.path, requestId });
     }
 
+    recordCallbackStat('ACCEPTED', { status: ackStatus, path: req.path, requestId });
     // Log path + id only. Never log the payload (patient identifiers).
     console.log(`[ABDM] callback ${req.path} request-id=${requestId}`);
-    res.status(202).json({ status: 'ACK', requestId });
+    res.status(ackStatus).json({ status: 'ACK', requestId });
 
     setImmediate(() => {
         require('./abdm.inbox.processor').processInbox(doc._id)
@@ -228,4 +310,13 @@ async function abdmCallbackHandler(req, res) {
     });
 }
 
-module.exports = { ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbackHandler, verifySignature };
+function getLastCallbackStats() {
+    return {
+        totalAccepted: callbackStats.totalAccepted,
+        totalDuplicates: callbackStats.totalDuplicates,
+        totalRejected: callbackStats.totalRejected,
+        lastEvent: callbackStats.lastEvent ? { ...callbackStats.lastEvent } : null,
+    };
+}
+
+module.exports = { ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbackHandler, verifySignature, getLastCallbackStats };

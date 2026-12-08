@@ -1,9 +1,15 @@
 'use strict';
 const svc = require('./abdm.bridge.service');
 
-const fail = (res, err) => res.status(err.status || 500).json({ success: false, message: err.message || 'ABDM bridge request failed' });
+const fail = (res, err) => {
+    const body = { success: false, message: err.message || 'ABDM bridge request failed' };
+    if (err && err.code) body.code = err.code;
+    if (err && err.abdmCode) body.abdmCode = err.abdmCode;
+    return res.status(err.status || 500).json(body);
+};
 
 exports.getConfig = async (req, res) => { try { res.json(await svc.getBridgeConfig()); } catch (e) { fail(res, e); } };
+exports.getReadiness = async (req, res) => { try { res.json(await svc.getPlatformReadiness()); } catch (e) { fail(res, e); } };
 
 // The URL is taken ONLY from ABDM_BRIDGE_URL. Any body value is ignored on purpose.
 exports.registerUrl = async (req, res) => {

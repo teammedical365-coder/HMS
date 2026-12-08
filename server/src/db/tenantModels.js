@@ -18,7 +18,7 @@ const bcrypt = require('bcryptjs');
 
 const userSchema = new mongoose.Schema({
     name: { type: String, required: true, minlength: 2 },
-    email: { type: String, required: true, lowercase: true, trim: true, match: /^\S+@\S+\.\S+$/ },
+    email: { type: String, required: false, lowercase: true, trim: true, match: /^\S+@\S+\.\S+$/ },
     password: { type: String, required: false },
     phone: { type: String, required: true, match: /^\d{10}$/ },
     role: { type: mongoose.Schema.Types.Mixed, default: 'patient' },
@@ -34,26 +34,56 @@ const userSchema = new mongoose.Schema({
     state: String,
     zipCode: String,
     mrn: { type: String, unique: true, sparse: true },
-    aadhaarNumber: { type: String, required: true, match: /^\d{12}$/, unique: true, trim: true },
+    aadhaarNumber: { type: String, required: false, match: /^\d{12}$/, unique: true, sparse: true, trim: true },
     isAadhaarVerified: { type: Boolean, default: false },
     // ABDM / ABHA Integration
     abdm: {
-        abhaNumber:      { type: String, sparse: true, trim: true, default: null },
-        abhaAddress:     { type: String, sparse: true, trim: true, lowercase: true, default: null },
+        abhaNumber:      { type: String, trim: true, default: null },
+        abhaAddress:     { type: String, trim: true, lowercase: true, default: null },
+        abhaAddressList: { type: [String], default: undefined },
         abhaName:        { type: String, default: null },   // exactly as ABDM returns it (needed for link tokens)
         abhaGender:      { type: String, default: null },   // 'M' | 'F' | 'O'
         abhaYearOfBirth: { type: Number, default: null },
+        dayOfBirth:      { type: String, default: null },
+        monthOfBirth:    { type: String, default: null },
+        fullDob:         { type: String, default: null },
+        abhaMobile:      { type: String, default: null },
         kycVerified:     { type: Boolean, default: false },
         isVerified:      { type: Boolean, default: false },
         verifiedAt:      { type: Date, default: null },
         linkedAt:        { type: Date, default: null },
+        lastSyncedAt:    { type: Date, default: null },
         status:          { type: String, enum: ['Not Linked', 'Verified', 'Pending', 'Failed'], default: 'Not Linked' },
+        identityStatus:  { type: String, enum: ['MATCHED', 'MISMATCH', 'MANUAL_REVIEW', 'PENDING_VERIFICATION', 'UNVERIFIED'], default: 'UNVERIFIED' },
+        matchScore:      { type: Number, default: null },
+        matchReasons:    { type: [String], default: [] },
+        verifiedMethod:  { type: String, default: null },
+        manualReviewId:  { type: mongoose.Schema.Types.ObjectId, ref: 'AbdmReviewAudit', default: null },
+        reviewedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        reviewedAt:      { type: Date, default: null },
     },
-    age: { type: Number, required: true, min: 1 },
+    age: { type: Number, required: false, min: 1 },
     patientType: { type: String, enum: ['Primary', 'Partner'], default: 'Primary' },
     departments: [{ type: String }],
     avatar: { type: String, default: null }
 }, { timestamps: true });
+
+const { attachAbdmMappingGuards } = require('../utils/abdmMappingGuard');
+
+userSchema.index(
+    { hospitalId: 1, 'abdm.abhaNumber': 1 },
+    { unique: true, partialFilterExpression: { 'abdm.abhaNumber': { $type: 'string', $gt: '' } } }
+);
+userSchema.index(
+    { hospitalId: 1, 'abdm.abhaAddress': 1 },
+    { unique: true, partialFilterExpression: { 'abdm.abhaAddress': { $type: 'string', $gt: '' } } }
+);
+
+attachAbdmMappingGuards(userSchema, {
+    tenantField: 'hospitalId',
+    mrnField: 'patientId',
+    facilityLabel: 'facility',
+});
 
 userSchema.pre('save', async function (next) {
     if (!this.isModified('password')) return next();
@@ -457,6 +487,14 @@ function getTenantModels(tenantDb) {
         SyncEvent: require('../models/syncEvent.model'),
         LocalInstallation: require('../models/localInstallation.model'),
         SyncConflict: require('../models/syncConflict.model'),
+        // ABDM models remain master-DB bound (keyed strictly by hospitalId) so root callbacks and cross-portal workflows share consistent state
+        AbdmTxn: require('../models/abdmTxn.model'),
+        AbdmConsentAgreement: require('../models/abdmConsentAgreement.model'),
+        AbdmLinkToken: require('../models/abdmLinkToken.model'),
+        AbdmCareContext: require('../models/abdmCareContext.model'),
+        AbdmConsent: require('../models/abdmConsent.model'),
+        AbdmBridge: require('../models/abdmBridge.model'),
+        AbdmInbox: require('../models/abdmInbox.model'),
     };
 
     tenantDb.__cachedTenantModels = models;

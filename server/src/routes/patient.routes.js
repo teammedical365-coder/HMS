@@ -672,6 +672,33 @@ router.post('/:id/documents', verifyToken, resolveTenant, consentUpload.single('
             tags: ['patient-document', req.file.mimetype]
         });
 
+        let extractedText = '';
+        if (req.file.mimetype === 'application/pdf' || /\.pdf$/i.test(req.file.originalname || '')) {
+            try {
+                const pdfParse = require('pdf-parse');
+                let pageNum = 0;
+                const parsed = await pdfParse(req.file.buffer, {
+                    pagerender: (pageData) => pageData.getTextContent().then((tc) => {
+                        pageNum += 1;
+                        let lastY;
+                        let text = '';
+                        for (const item of tc.items) {
+                            if (lastY === item.transform[5] || !lastY) {
+                                text += item.str + ' ';
+                            } else {
+                                text += '\n' + item.str + ' ';
+                            }
+                            lastY = item.transform[5];
+                        }
+                        return `\n<<<PAGE:${pageNum}>>>\n` + text;
+                    })
+                });
+                extractedText = String(parsed?.text || '').trim();
+            } catch (pdfErr) {
+                console.warn('[document-upload PDF extract warning]:', pdfErr.message);
+            }
+        }
+
         const docEntry = {
             fileName: req.file.originalname,
             docType: req.body.docType || 'General',
@@ -679,7 +706,8 @@ router.post('/:id/documents', verifyToken, resolveTenant, consentUpload.single('
             fileId: result.fileId,
             mimeType: req.file.mimetype,
             uploadedAt: new Date(),
-            uploadedBy: req.user.name || req.user._id
+            uploadedBy: req.user.name || req.user._id,
+            extractedText
         };
 
         if (!user.fertilityProfile) user.fertilityProfile = {};

@@ -32,14 +32,27 @@ const clinicPatientSchema = new mongoose.Schema({
     abdm: {
         abhaNumber:      { type: String, sparse: true, trim: true, default: null },
         abhaAddress:     { type: String, sparse: true, trim: true, lowercase: true, default: null },
+        abhaAddressList: { type: [String], default: undefined },
         abhaName:        { type: String, default: null },   // exactly as ABDM returns it (needed for link tokens)
         abhaGender:      { type: String, default: null },   // 'M' | 'F' | 'O'
         abhaYearOfBirth: { type: Number, default: null },
+        dayOfBirth:      { type: String, default: null },
+        monthOfBirth:    { type: String, default: null },
+        fullDob:         { type: String, default: null },
+        abhaMobile:      { type: String, default: null },
         kycVerified:     { type: Boolean, default: false },
         isVerified:      { type: Boolean, default: false },
         verifiedAt:      { type: Date, default: null },
         linkedAt:        { type: Date, default: null },
+        lastSyncedAt:    { type: Date, default: null },
         status:          { type: String, enum: ['Not Linked', 'Verified', 'Pending', 'Failed'], default: 'Not Linked' },
+        identityStatus:  { type: String, enum: ['MATCHED', 'MISMATCH', 'MANUAL_REVIEW', 'PENDING_VERIFICATION', 'UNVERIFIED'], default: 'UNVERIFIED' },
+        matchScore:      { type: Number, default: null },
+        matchReasons:    { type: [String], default: [] },
+        verifiedMethod:  { type: String, default: null },
+        manualReviewId:  { type: mongoose.Schema.Types.ObjectId, ref: 'AbdmReviewAudit', default: null },
+        reviewedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        reviewedAt:      { type: Date, default: null },
     },
 
     // Medical profile
@@ -114,5 +127,13 @@ clinicPatientSchema.index(
         partialFilterExpression: { 'abdm.abhaAddress': { $type: 'string', $gt: '' } }
     }
 );
+
+const { attachAbdmMappingGuards } = require('../utils/abdmMappingGuard');
+
+attachAbdmMappingGuards(clinicPatientSchema, {
+    tenantField: 'clinicId',
+    mrnField: 'patientUid',
+    facilityLabel: 'clinic',
+});
 
 module.exports = mongoose.model('ClinicPatient', clinicPatientSchema);

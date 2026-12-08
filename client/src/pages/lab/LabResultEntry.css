@@ -905,3 +905,327 @@
         grid-template-columns: 1fr;
     }
 }
+
+/* ============================================================================
+   ANALYZER FEEDING WORKSTATION & PATHOLOGIST CLINICAL REVIEW ADDITIONS
+   ============================================================================ */
+.lrm-entry-summary-card {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    padding: 14px 18px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+}
+
+.lrm-grid-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.lrm-grid-title-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.lrm-grid-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.lrm-profile-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+.lrm-profile-normal { background: #dcfce7; color: #15803d; }
+.lrm-profile-abnormal { background: #fef3c7; color: #b45309; }
+.lrm-profile-critical { background: #fee2e2; color: #b91c1c; }
+
+.lrm-autofill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 13px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1e293b;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+.lrm-autofill-btn:hover:not(:disabled) {
+    background: #f8fafc;
+    border-color: #3b82f6;
+    color: #1d4ed8;
+}
+
+.lrm-autofill-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.lrm-analyzer-fields-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+}
+
+.lrm-review-summary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    padding: 14px 18px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+}
+
+.lrm-complete-banner {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    color: #047857;
+    font-size: 12.8px;
+    font-weight: 600;
+}
+
+.lrm-panel-group-box {
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #ffffff;
+}
+
+.lrm-panel-group-head {
+    padding: 9px 15px;
+    background: #f8fafc;
+    border-bottom: 1px solid #e2e8f0;
+    font-size: 13px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.lrm-confirm-box {
+    padding: 16px 18px;
+    border-radius: 12px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1e3a8a;
+}
+
+.lrm-confirm-title {
+    margin: 0 0 6px;
+    font-size: 14.5px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #1e40af;
+}
+
+.lrm-auth-check-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: 10px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    font-size: 12.8px;
+    line-height: 1.45;
+    color: #0f172a;
+    cursor: pointer;
+}
+
+.lre-btn-crimson {
+    background: #991b1b;
+    color: #ffffff;
+    border: 1px solid #991b1b;
+}
+
+.lre-btn-crimson:hover:not(:disabled) {
+    background: #7f1d1d;
+    border-color: #7f1d1d;
+}
+
+.lre-btn-emerald {
+    background: #0d9488;
+    color: #ffffff;
+    border: 1px solid #0d9488;
+}
+
+.lre-btn-emerald:hover:not(:disabled) {
+    background: #0f766e;
+    border-color: #0f766e;
+}
+
+/* Consultant Pathologist Diagnostic Workstation Crimson Hero */
+.pth-hero-crimson {
+    background: linear-gradient(135deg, #991b1b 0%, #881337 55%, #7f1d1d 100%);
+    border-radius: 18px;
+    padding: 24px 28px;
+    color: #ffffff;
+    box-shadow: 0 12px 28px rgba(127, 29, 29, 0.22);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.pth-hero-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+
+.pth-hero-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 800;
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    letter-spacing: -0.02em;
+}
+
+.pth-hero-sub {
+    margin: 6px 0 0;
+    font-size: 13.5px;
+    color: rgba(254, 226, 226, 0.9);
+    line-height: 1.45;
+}
+
+.pth-hero-kpis {
+    display: flex;
+    align-items: stretch;
+    gap: 14px;
+    flex-wrap: wrap;
+}
+
+.pth-hero-kpi-tile {
+    min-width: 118px;
+    padding: 13px 18px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.pth-hero-kpi-tile:hover {
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.pth-hero-kpi-val {
+    font-size: 22px;
+    font-weight: 800;
+    color: #ffffff;
+    line-height: 1.1;
+}
+
+.pth-hero-kpi-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: rgba(254, 226, 226, 0.92);
+}
+
+.pth-tabs-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    border-bottom: 1px solid #e2e8f0;
+    background: #ffffff;
+}
+
+.pth-tab-pill {
+    padding: 6px 13px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #64748b;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+}
+
+.pth-tab-pill:hover {
+    color: #0f172a;
+    background: #f8fafc;
+}
+
+.pth-tab-pill.active {
+    color: #b91c1c;
+    background: #fef2f2;
+    border-color: #fecaca;
+}
+
+.pth-state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 10.8px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+.pth-state-normal { background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; }
+.pth-state-abnormal { background: #fef3c7; color: #b45309; border: 1px solid #fde68a; }
+.pth-state-critical { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; }
+
+.pth-wf-pill {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.pth-wf-review { background: #ede9fe; color: #6d28d9; }
+.pth-wf-approved { background: #d1fae5; color: #047857; }
+.pth-wf-rejected { background: #fee2e2; color: #b91c1c; }
+.pth-wf-released { background: #dbeafe; color: #1d4ed8; }
+
+@media (max-width: 768px) {
+    .lrm-entry-summary-card,
+    .lrm-review-summary,
+    .lrm-analyzer-fields-grid {
+        grid-template-columns: 1fr;
+    }
+}

@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom';
 import { receptionAPI, publicAPI, hospitalAPI, uploadAPI, admissionAPI, patientAuthAPI, bedAPI, ipdClinicalAPI, policyAPI, patientPolicyAPI } from '../../utils/api';
 import PatientPolicySection, { EMPTY_POLICY_DRAFT, hasAnyPolicyInput } from '../../components/insurance/PatientPolicySection';
+import AbdmRegistrationWidget from '../../components/abdm/AbdmRegistrationWidget';
+import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import socket from '../../utils/socket';
 import { useAuth } from '../../store/hooks';
 import { getSubdomain } from '../../utils/subdomain';
@@ -154,6 +156,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
     const [departmentFilter, setDepartmentFilter] = useState('');
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const [isEditingProfileOnly, setIsEditingProfileOnly] = useState(false);
+    const [abdmPreReg, setAbdmPreReg] = useState(null);
 
     const timeOfDay = new Date().getHours() < 12 ? 'Morning' : new Date().getHours() < 17 ? 'Afternoon' : 'Evening';
 
@@ -163,6 +166,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         } else {
             setSelectedPatientId(null);
             setIsEditingProfileOnly(false);
+            setAbdmPreReg(null);
             setViewMode('list');
             navigate('/reception/dashboard?view=desk', { replace: true });
         }
@@ -997,6 +1001,8 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             handleEditPatient(location.state.patient, location.state?.isEditingExisting || false);
         } else if (viewParam === 'intake') {
             handleNewWalkIn();
+        } else if (viewParam === 'scan-share') {
+            setViewMode('scan-share');
         } else if (viewParam === 'transactions') {
             fetchTransactions();
             setViewMode('transactions');
@@ -1202,6 +1208,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         setVerifyingAadhaar(false);
         setProfilePhoto(null);
         setProfilePhotoPreview(null);
+        setAbdmPreReg(null);
         setIntakeForm({
             title: 'Mrs.', firstName: '', middleName: '', lastName: '',
             dob: '', age: '', gender: '', mobile: '', email: '',
@@ -1993,12 +2000,21 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                     email: intakeForm.email,
                     phone: intakeForm.mobile,
                     age: intakeForm.age,
+                    dob: intakeForm.dob,
+                    gender: intakeForm.gender,
                     aadhaarNumber: intakeForm.aadhaar,
+                    ...(abdmPreReg?.sessionId ? { abdmPreRegSessionId: abdmPreReg.sessionId } : {}),
                     ...(hasPolicyInput && !canBook ? { insurancePolicy: policyDraft } : {})
                 });
 
                 if (regRes.success && regRes.user) {
                     userId = regRes.user._id;
+                    if (regRes.abdmLinkResult?.linked) {
+                        toast.success('ABHA verified & linked to new patient profile!');
+                    } else if (regRes.abdmLinkResult && abdmPreReg?.sessionId) {
+                        toast.error(regRes.abdmLinkResult.message || 'Patient registered, but ABHA linking was blocked due to identity check.');
+                    }
+                    setAbdmPreReg(null);
                     if (isPatientPortal) {
                         const pU = JSON.parse(localStorage.getItem('patientUser') || '{}');
                         pU.linkedPatientProfileId = userId;
@@ -2633,6 +2649,30 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
 
                         {/* MAIN FORM AREA */}
                         <section className="reg-form-area" data-lenis-prevent="true">
+                            {!selectedPatientId && !isEditingProfileOnly && (
+                                <AbdmRegistrationWidget
+                                    formDemographics={{
+                                        name: `${intakeForm.firstName || ''} ${intakeForm.lastName || ''}`.trim(),
+                                        gender: intakeForm.gender,
+                                        dob: intakeForm.dob,
+                                        age: intakeForm.age,
+                                        mobile: intakeForm.mobile,
+                                    }}
+                                    onVerifiedChange={setAbdmPreReg}
+                                    onApplyDemographics={(fill) => {
+                                        setIntakeForm((prev) => ({
+                                            ...prev,
+                                            firstName: fill.firstName || prev.firstName,
+                                            lastName: fill.lastName ?? prev.lastName,
+                                            gender: fill.gender || prev.gender,
+                                            dob: fill.dob || prev.dob,
+                                            age: fill.age || prev.age,
+                                            mobile: fill.mobile || prev.mobile,
+                                        }));
+                                    }}
+                                    onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`)}
+                                />
+                            )}
                             <form onSubmit={handleSave}>
                                 {/* CARD 1: PATIENT IDENTITY & KYC */}
                                 <div className="reg-form-card" id="reg-step-card-1">
@@ -3241,6 +3281,14 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                     </div>
                 </main>
                 {renderCameraModal()}
+            </div>
+        );
+    }
+
+    if (viewMode === 'scan-share' && !isPatientPortal) {
+        return (
+            <div className="reception-dashboard" style={{ maxWidth: '1280px', margin: '0 auto', padding: '20px' }}>
+                <ScanShareDashboard onBack={() => navigate('/reception/dashboard')} />
             </div>
         );
     }
@@ -4388,6 +4436,29 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                         </button>
                                     </div>
                                 </div>
+                                {!isPatientPortal && (
+                                    <div
+                                        className="rec-quick-card rec-split-card rec-split-blue"
+                                        onClick={() => navigate('/reception/dashboard?view=scan-share')}
+                                    >
+                                        <div className="rec-card-top-half">
+                                            <div className="rec-card-icon-box rec-box-blue">
+                                                <FiCheckCircle />
+                                            </div>
+                                            <div className="rec-card-content">
+                                                <h4>ABDM Scan & Share</h4>
+                                                <p>Counter QR check-ins, OPD tokens & ABHA identity reviews</p>
+                                            </div>
+                                        </div>
+
+                                        <div className="rec-card-bottom-half">
+                                            <button className="rec-action-btn rec-btn-blue">
+                                                <span>Open Scan & Share</span>
+                                                <span className="rec-btn-arrow">→</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         </div>
 

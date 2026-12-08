@@ -84,14 +84,27 @@ const userSchema = new mongoose.Schema({
     abdm: {
         abhaNumber:      { type: String, sparse: true, trim: true, default: null },
         abhaAddress:     { type: String, sparse: true, trim: true, lowercase: true, default: null },
+        abhaAddressList: { type: [String], default: undefined },
         abhaName:        { type: String, default: null },   // exactly as ABDM returns it (needed for link tokens)
         abhaGender:      { type: String, default: null },   // 'M' | 'F' | 'O'
         abhaYearOfBirth: { type: Number, default: null },
+        dayOfBirth:      { type: String, default: null },
+        monthOfBirth:    { type: String, default: null },
+        fullDob:         { type: String, default: null },
+        abhaMobile:      { type: String, default: null },
         kycVerified:     { type: Boolean, default: false },
         isVerified:      { type: Boolean, default: false },
         verifiedAt:      { type: Date, default: null },
         linkedAt:        { type: Date, default: null },
+        lastSyncedAt:    { type: Date, default: null },
         status:          { type: String, enum: ['Not Linked', 'Verified', 'Pending', 'Failed'], default: 'Not Linked' },
+        identityStatus:  { type: String, enum: ['MATCHED', 'MISMATCH', 'MANUAL_REVIEW', 'PENDING_VERIFICATION', 'UNVERIFIED'], default: 'UNVERIFIED' },
+        matchScore:      { type: Number, default: null },
+        matchReasons:    { type: [String], default: [] },
+        verifiedMethod:  { type: String, default: null },
+        manualReviewId:  { type: mongoose.Schema.Types.ObjectId, ref: 'AbdmReviewAudit', default: null },
+        reviewedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        reviewedAt:      { type: Date, default: null },
     },
 
     age: { 
@@ -155,8 +168,19 @@ userSchema.index({ hospitalId: 1, phone: 1 }, { unique: true, partialFilterExpre
 userSchema.index({ hospitalId: 1, email: 1 }, { unique: true, partialFilterExpression: { email: { $type: "string" } } });
 userSchema.index({ hospitalId: 1, aadhaarNumber: 1 }, { unique: true, partialFilterExpression: { aadhaarNumber: { $type: "string" } } });
 userSchema.index({ hospitalId: 1, patientId: 1 }, { unique: true, partialFilterExpression: { patientId: { $type: "string" } } });
+// NOTE: Legacy non-unique { sparse: true } ABDM indexes remain declared until scripts/migrate-abdm-unique-indexes.js --apply
+// audits for duplicates, drops legacy indexes safely (avoiding IndexOptionsConflict / startup E11000 crashes), and creates
+// compound unique partialFilterExpression indexes on live Atlas. Application-level 1:1 enforcement runs below via pre('save').
 userSchema.index({ hospitalId: 1, 'abdm.abhaNumber': 1 }, { sparse: true });
 userSchema.index({ hospitalId: 1, 'abdm.abhaAddress': 1 }, { sparse: true });
+
+const { attachAbdmMappingGuards } = require('../utils/abdmMappingGuard');
+
+attachAbdmMappingGuards(userSchema, {
+    tenantField: 'hospitalId',
+    mrnField: 'patientId',
+    facilityLabel: 'facility',
+});
 
 userSchema.pre('save', async function (next) {
     if (!this.isModified('password')) return next();

@@ -344,7 +344,6 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
 
 const TopBar = ({ toggleSidebar, sidebarOpen }) => {
     const { user } = useAuth();
-    const { branding, hospitalName } = useBranding();
     const dispatch = useAppDispatch();
     const navigate = useNavigate();
     const location = useLocation();
@@ -417,18 +416,47 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
         return (name || 'U').split(' ').map(n => n[0]).join('').toUpperCase().substring(0, 2);
     };
 
-    const getCentralAdminTag = () => {
-        const path = location.pathname;
-        if (path === '/supremeadmin') return 'CENTRAL ADMIN';
-        if (path.includes('question-library')) return 'QUESTION LIBRARY';
-        if (path.includes('consent')) return 'CONSENT HUB';
-        if (path.includes('roles')) return 'ROLES & PERMISSIONS';
-        if (path.includes('users')) return 'MANAGE STAFF';
-        if (path.includes('revenue')) return 'REVENUE ANALYTICS';
-        return 'CENTRAL ADMIN';
+    const formatRoleLabel = (userObj, isFreeOpd) => {
+        if (isFreeOpd) return 'Doctor OPD';
+        const raw = String(userObj?.roleName || userObj?._roleData?.name || userObj?.role || '').trim();
+        if (!raw) return 'User';
+        const normalized = raw.toLowerCase().replace(/[\s_-]+/g, '');
+        const roleMap = {
+            hospitaladmin: 'Hospital Admin',
+            centraladmin: 'Super Admin',
+            superadmin: 'Super Admin',
+            reception: 'Receptionist',
+            receptionist: 'Receptionist',
+            doctor: 'Doctor',
+            clinicdoctor: 'Clinic Doctor',
+            resident: 'Resident Doctor',
+            residentdoctor: 'Resident Doctor',
+            doctorassistant: 'Doctor Assistant',
+            assistant: 'Clinical Assistant',
+            clinicalassistant: 'Clinical Assistant',
+            staffnurse: 'Staff Nurse',
+            headnurse: 'Head Nurse',
+            nurse: 'Nurse',
+            otmanager: 'OT Manager',
+            otstaff: 'OT Staff',
+            labadmin: 'Lab Admin',
+            labmanager: 'Lab Manager',
+            labtechnician: 'Lab Technician',
+            labreceptionist: 'Lab Receptionist',
+            pathologist: 'Pathologist',
+            phlebotomist: 'Phlebotomist',
+            accountant: 'Accountant',
+            cashier: 'Cashier',
+            pharmacist: 'Pharmacist',
+            patient: 'Patient',
+        };
+        return roleMap[normalized] || raw.replace(/[_-]+/g, ' ');
     };
 
-    const getPageTitle = (pathname) => {
+    const getPageTitle = (pathname, search = '') => {
+        const searchParams = new URLSearchParams(search || '');
+        const view = (searchParams.get('view') || '').toLowerCase();
+
         if (pathname === '/opd/tray') return 'Doctor Patient Tray';
         if (pathname === '/opd/appointments') return 'Appointment Management';
         if (pathname === '/opd/money-tracker') return 'Payment & History';
@@ -440,27 +468,85 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
         if (pathname === '/nurse/appointments') return 'Appointments';
         if (pathname.startsWith('/nurse/patient/') || pathname.startsWith('/nurse/ipd/patient/')) return 'Patient IPD Care';
         if (pathname === '/ipd/command-center' || pathname === '/nurse/command-center') return 'IPD Command Center';
-        if (pathname === '/doctor/dashboard') return 'Doctor Dashboard';
+        if (pathname === '/doctor/dashboard' || pathname === '/doctor/cases') return 'Doctor Dashboard';
+        if (pathname.startsWith('/doctor/patients/')) return 'Patient Profile';
         if (pathname === '/doctor/patients') return 'My Patients';
+        if (pathname === '/doctor/ai-assistant') return 'AI Clinical Assistant';
         if (pathname === '/doctor/ipd-patients') return 'IPD Clinical Records';
         if (pathname.startsWith('/doctor/ipd/patient/')) return 'IPD Patient Clinical Workspace';
         if (pathname === '/doctor/surgeries' || pathname === '/doctor/surgery-referrals' || pathname === '/doctor/surgery-plans') return 'Surgeries';
         if (pathname.includes('/doctor/patient/')) return 'Patient Consultation Details';
+        if (pathname === '/patient/dashboard') return 'Patient Dashboard';
+        if (pathname === '/patient/book-appointment') return 'Book Appointment';
         if (pathname.includes('/patient/')) return 'Patient Profile';
-        if (pathname === '/reception/dashboard') return 'Reception Dashboard';
+        if (pathname === '/reception/dashboard') {
+            if (view === 'intake') return 'Patient Registration';
+            if (view === 'scan-share') return 'ABDM Scan & Share';
+            if (view === 'transactions') return 'Transactions';
+            return 'Reception Dashboard';
+        }
         if (pathname === '/reception/patients') return 'Patient Search';
+        if (pathname === '/reception/refunds') return 'Cash Refunds';
         if (pathname === '/assistant/dashboard') return 'Doctor Assistant Dashboard';
         if (pathname === '/assistant/queue') return 'Patient Preparation Queue';
-        if (pathname.startsWith('/assistant/preparation/')) return 'Patient Preparation';
+        if (pathname === '/assistant/question-library') return 'Question Library';
+        if (pathname.startsWith('/assistant/preparation')) return 'Patient Preparation';
         if (pathname === '/ot/dashboard' || pathname === '/ot-dashboard') return 'OT Command Center';
         if (pathname === '/ot/planned') return 'Planned Surgeries';
         if (pathname === '/ot/schedule') return 'OT Surgery Schedule';
         if (pathname === '/ot/rooms') return 'OT Rooms Live Suite Board';
-        if (pathname === '/hospitaladmin') return 'Hospital Overview';
+        if (pathname === '/ot/pre-op') return 'Pre-Op Clearance';
+        if (pathname === '/ot/in-progress' || pathname === '/ot/in-ot') return 'In-OT Surgeries';
+        if (pathname === '/ot/post-op') return 'Post-Op Recovery';
+        if (pathname === '/ot/completed') return 'Completed Surgeries';
+        if (pathname === '/ot/surgeons') return 'Surgeons & Teams';
+        if (pathname === '/ot/reports') return 'OT Reports';
+        if (pathname === '/accountant/dashboard') return 'Dashboard';
+        if (pathname === '/accountant/financial-records') return 'Financial Records';
+        if (pathname === '/accountant/refunds') return 'Refunds';
+        if (pathname === '/accountant/history') return 'Payment History';
+        if (pathname === '/billing/patient') return 'Patient Billing';
+        if (pathname === '/cashier/billing') return 'Billing & Payments';
+        if (pathname === '/pharmacy/inventory') return 'Pharmacy Inventory';
+        if (pathname === '/pharmacy/orders') return 'Pharmacy Orders';
+        if (pathname === '/pharmacy/purchase-invoices') return 'Purchase Invoices';
+        if (pathname === '/pharmacy/returns') return 'Pharmacy Returns';
+        if (pathname === '/pharmacy/vendor-returns') return 'Vendor Returns';
+        if (pathname === '/pharmacy/collections') return 'Pharmacy Collections';
+        if (pathname === '/pharmacy/departments') return 'Pharmacy Departments';
+        if (pathname === '/hospitaladmin') return 'Dashboard';
+        if (pathname === '/hospitaladmin/question-library') return 'Question Library';
+        if (pathname === '/hospitaladmin/vials') return 'Vial Management';
+        if (pathname === '/hospitaladmin/refunds') return 'Refund Requests';
+        if (pathname === '/hospitaladmin/packages') return 'Package Management';
+        if (pathname === '/hospitaladmin/data-migration') return 'Data Migration';
+        if (pathname === '/hospitaladmin/local-sync' || pathname === '/hospitaladmin/settings') return 'Local Sync & Settings';
+        if (pathname === '/admin') return 'Admin Dashboard';
+        if (pathname === '/admin/users') return 'Manage Staff';
+        if (pathname === '/admin/doctors') return 'Doctors';
+        if (pathname === '/admin/labs') return 'Lab Management';
+        if (pathname === '/admin/lab-tests') return 'Lab Tests';
+        if (pathname === '/admin/pharmacy') return 'Pharmacy Management';
+        if (pathname === '/admin/reception') return 'Reception Management';
+        if (pathname === '/admin/services') return 'Services';
+        if (pathname === '/admin/roles') return 'Roles & Permissions';
+        if (pathname === '/admin/medicines') return 'Medicines';
+        if (pathname === '/admin/question-library') return 'Question Library';
+        if (pathname === '/admin/test-packages') return 'Test Packages';
+        if (pathname === '/admin/consent') return 'Consent Hub';
+        if (pathname === '/supremeadmin/revenue') return 'Revenue Analytics';
         if (pathname === '/supremeadmin') return 'System Overview';
+        if (pathname === '/appointment') return 'Appointment';
+        if (pathname === '/appointment/success') return 'Appointment Confirmed';
+        if (pathname === '/lab-reports') return 'Lab Reports';
+        if (pathname === '/dashboard' || pathname === '/my-dashboard') return 'Dashboard';
+
         const lastPart = pathname.split('/').filter(Boolean).pop();
-        return lastPart ? decodeURIComponent(lastPart).replace(/-/g, ' ') : 'Dashboard';
+        return lastPart ? decodeURIComponent(lastPart).replace(/[-_]+/g, ' ') : 'Dashboard';
     };
+
+    const pageTitle = getPageTitle(location.pathname, location.search);
+    const roleLabel = formatRoleLabel(user, isFreeDoctorOpd);
 
     return (
         <header className={`erp-topbar ${isCentralAdmin ? 'ca-erp-topbar' : ''}`}>
@@ -472,34 +558,18 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
                 </button>
                 {isCentralAdmin ? (
                     <div className="ca-topbar-breadcrumb">
-                        <span className="ca-bc-user-type">Superadmin</span>
+                        <span className="ca-bc-user-type">{pageTitle}</span>
                         <span className="ca-bc-divider">/</span>
-                        <span className="ca-bc-tag">{getCentralAdminTag()}</span>
+                        <span className="ca-bc-tag">{roleLabel}</span>
                     </div>
                 ) : (
-                    <div className="breadcrumb-wrap flex flex-nowrap whitespace-nowrap overflow-x-auto overflow-y-hidden items-center" style={{ gap: '6px' }}>
-                        {(branding?.logoUrl || branding?.logo) && (
-                            <img
-                                src={branding.logoUrl || branding.logo}
-                                alt={hospitalName || 'Hospital'}
-                                onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                                style={{ height: '26px', width: 'auto', maxWidth: '88px', objectFit: 'contain', borderRadius: '4px', flexShrink: 0 }}
-                            />
-                        )}
-                        {hospitalName && (
-                            <>
-                                <span style={{ fontWeight: 800, color: '#0f172a', fontSize: '0.9rem' }}>
-                                    {hospitalName}
-                                </span>
-                                <span className="path-slash" style={{ opacity: 0.45 }}>|</span>
-                            </>
-                        )}
+                    <div className="breadcrumb-wrap">
                         <span className="curr-page-name capitalize">
-                            {getPageTitle(location.pathname)}
+                            {pageTitle}
                         </span>
                         <span className="path-slash">/</span>
                         <span className="path-user-role" style={isFreeDoctorOpd ? { color: '#0d9488', fontWeight: 700 } : undefined}>
-                            {isFreeDoctorOpd ? 'Doctor OPD' : user?.role}
+                            {roleLabel}
                         </span>
                     </div>
                 )}
