@@ -1,7 +1,7 @@
-################################################################################
-# This .gitignore file was automatically created by Microsoft(R) Visual Studio.
-################################################################################
 
+################################################################################
+# Microsoft Visual Studio
+################################################################################
 *.config
 *.vsidx
 /.vs/crm.slnx/v18/.wsuo
@@ -10,16 +10,20 @@
 /.vs/slnx.sqlite
 /.vs/VSWorkspaceState.json
 
-# Environment variables & secrets (FINDING-18 Remediation)
+################################################################################
+# Environment variables and secrets
+################################################################################
 .env
 .env.*
 !.env.example
 !.env.local.example
+
 server/.env
 server/.testenv
 server/.env_live
 client/.env
 client/.env.*
+
 *.pem
 *.key
 *.cert
@@ -28,11 +32,65 @@ id_ecdsa
 *.p8
 *.p12
 
-# Node & Build artifacts
+################################################################################
+# Node dependencies and build artifacts
+################################################################################
 node_modules/
+**/node_modules/
+
 dist/
 build/
+coverage/
 .cache/
+client/dist-abdm-test/
+
+################################################################################
+# Logs and debugging
+################################################################################
+*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+################################################################################
+# Local testing artifacts
+################################################################################
+.playwright-mcp/
+playwright-report/
+test-results/
+
+################################################################################
+# ABDM testing screenshots and temporary evidence
+################################################################################
+abdm-ft/screenshots/
+abdm-ft/**/*.png
+abdm-ft/**/*.jpg
+abdm-ft/**/*.jpeg
+abdm-ft/**/*.webp
+abdm-ft/**/*.mp4
+abdm-ft/**/*.webm
+abdm-ft/**/trace/
+abdm-ft/**/traces/
+abdm-ft/**/videos/
+
+################################################################################
+# Operating system files
+################################################################################
+.DS_Store
+Thumbs.db
+
+################################################################################
+# Temporary files
+################################################################################
+*.tmp
+*.temp
+*.bak
+
+# ABDM generated files
+abdm-ft/__pycache__/
+abdm-ft/*.zip
+abdm-ft/*.before-abdm-run.xlsx
+abdm-ft/Medical365-M1-UI-Draft-Report-screenshots.json
+abdm-ft/env.json
+# Generated ABDM reports
+abdm-ft/Medical365-M1-UI-Draft-Report.pdf

@@ -1,5 +1,38 @@
-node_modules
+
+# Dependencies
+node_modules/
+
+# Environment variables and secrets
 .env
+.env.*
+!.env.example
+!.env.local.example
 .testenv
+.env_live
+
+# Visual Studio
 .vs/
-.env_live/
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+
+# Runtime files
+pids/
+*.pid
+*.seed
+
+# Build and coverage
+dist/
+build/
+coverage/
+
+# Temporary files
+.tmp/
+temp/
+.cache/
+
+# OS files
+.DS_Store
+Thumbs.db
