@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://hms-n6nk.onrender.com/api/$1"
+      "destination": "https://api.medical365.in/api/$1"
     },
     {
       "source": "/(.*)",
