@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { abdmPhase3API } from '../../utils/abdmApi';
 import toast from 'react-hot-toast';
 import {
@@ -19,12 +19,17 @@ import {
 import AbdmConsentBlock from './AbdmConsentBlock';
 import AbdmAadhaarInput from './AbdmAadhaarInput';
 import {
+    ABHA_ADDRESS_EXISTS_MESSAGE,
+    ABHA_ADDRESS_POLICY_RULES,
+    ABHA_EMPTY_MOBILE_SEARCH_MESSAGE,
     INITIAL_ABDM_DECLARATIONS,
     MOBILE_INVALID_MESSAGE,
     getLoggedInWorkerName,
     hasLiveMobileError,
     isAbdmConsentComplete,
+    isAbhaAddressAlreadyExistsError,
     validateAadhaarNumber,
+    validateAbhaAddressPolicy,
     validateMobileNumber,
 } from '../../utils/abdmValidation';
 import './AbdmSection.css';
@@ -68,9 +73,12 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
     // Search & address discovery state
     const [addressInfo, setAddressInfo] = useState(null);
     const [mobileSearchResults, setMobileSearchResults] = useState([]);
+    const [mobileSearchEmpty, setMobileSearchEmpty] = useState(false);
     const [selectedAccountIndex, setSelectedAccountIndex] = useState('');
     const [addressSuggestions, setAddressSuggestions] = useState([]);
     const [customAbhaAddress, setCustomAbhaAddress] = useState('');
+    const [customAddressConflict, setCustomAddressConflict] = useState(false);
+    const customAddressInputRef = useRef(null);
     const [postCreateMobileOtpTxn, setPostCreateMobileOtpTxn] = useState('');
     const [postCreateMobileOtp, setPostCreateMobileOtp] = useState('');
     const [postCreateEmailOtpTxn, setPostCreateEmailOtpTxn] = useState('');
@@ -130,9 +138,11 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setMaxResends(2);
         setAddressInfo(null);
         setMobileSearchResults([]);
+        setMobileSearchEmpty(false);
         setSelectedAccountIndex('');
         setAddressSuggestions([]);
         setCustomAbhaAddress('');
+        setCustomAddressConflict(false);
         setPostCreateMobileOtpTxn('');
         setPostCreateMobileOtp('');
         setPostCreateEmailOtpTxn('');
@@ -181,6 +191,8 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setResendCount(0);
         setAddressInfo(null);
         setMobileSearchResults([]);
+        setMobileSearchEmpty(false);
+        setCustomAddressConflict(false);
         setSelectedAccountIndex('');
         setMobileFieldTouched(false);
         setModalMode(nextMode);
@@ -589,17 +601,20 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
 
     const handleSaveCustomAddress = async (e) => {
         e.preventDefault();
-        if (!customAbhaAddress.trim()) {
-            setErrorMessage('Select a suggestion or enter your desired ABHA address');
+        const policyCheck = validateAbhaAddressPolicy(customAbhaAddress);
+        if (!policyCheck.valid) {
+            setCustomAddressConflict(false);
+            setErrorMessage(policyCheck.error);
             return;
         }
         setLoading(true);
         setErrorMessage('');
+        setCustomAddressConflict(false);
         try {
             const res = await abdmPhase3API.createAbhaAddress({
                 patientId,
                 txnId,
-                abhaAddress: customAbhaAddress.trim(),
+                abhaAddress: policyCheck.normalized,
                 preferred: 1,
             });
             if (res.success) {
@@ -610,7 +625,13 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 closeModal();
             }
         } catch (err) {
-            setErrorMessage(extractErrMsg(err, 'Could not save ABHA address'));
+            if (isAbhaAddressAlreadyExistsError(err)) {
+                setCustomAddressConflict(true);
+                setErrorMessage(ABHA_ADDRESS_EXISTS_MESSAGE);
+            } else {
+                setCustomAddressConflict(false);
+                setErrorMessage(extractErrMsg(err, 'Could not save ABHA address'));
+            }
         } finally {
             setLoading(false);
         }
@@ -776,7 +797,9 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         }
         setLoading(true);
         setErrorMessage('');
+        setInfoBanner('');
         setMobileSearchResults([]);
+        setMobileSearchEmpty(false);
         try {
             const res = await abdmPhase3API.searchMobile({ patientId, mobile: mobCheck.value });
             setTxnId(res.txnId || '');
@@ -785,7 +808,8 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
             if (list.length > 0) {
                 setSelectedAccountIndex(String(list[0].index));
             } else {
-                setInfoBanner('No ABHA accounts were found for this mobile number.');
+                setMobileSearchEmpty(true);
+                setInfoBanner(ABHA_EMPTY_MOBILE_SEARCH_MESSAGE);
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'Mobile ABHA search failed'));
@@ -1495,7 +1519,10 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                 className={`abdm-input ${(hasLiveMobileError(mobileInput) || (mobileFieldTouched && !validateMobileNumber(mobileInput).valid)) ? 'abdm-input-error' : ''}`}
                                                 placeholder="10-digit Mobile Number"
                                                 value={mobileInput}
-                                                onChange={(e) => setMobileInput(e.target.value)}
+                                                onChange={(e) => {
+                                                    setMobileSearchEmpty(false);
+                                                    setMobileInput(e.target.value);
+                                                }}
                                                 onBlur={() => setMobileFieldTouched(true)}
                                                 autoFocus
                                             />
@@ -1509,6 +1536,31 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                             </p>
                                         )}
                                     </div>
+
+                                    {mobileSearchEmpty && mobileSearchResults.length === 0 && (
+                                        <div className="abdm-modal-footer" style={{ justifyContent: 'flex-start', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+                                            <button
+                                                type="button"
+                                                className="abdm-btn abdm-btn-primary abdm-btn-sm"
+                                                onClick={() => switchModeTab('create')}
+                                            >
+                                                Create ABHA
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                onClick={() => {
+                                                    setMobileSearchEmpty(false);
+                                                    setInfoBanner('');
+                                                    setErrorMessage('');
+                                                    setMobileInput('');
+                                                }}
+                                            >
+                                                Try Another Mobile
+                                            </button>
+                                            <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={closeModal}>Cancel</button>
+                                        </div>
+                                    )}
 
                                     {mobileSearchResults.length > 0 && (
                                         <>
@@ -1724,7 +1776,11 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                         key={s}
                                                         type="button"
                                                         className="abdm-chip-btn"
-                                                        onClick={() => setCustomAbhaAddress(s)}
+                                                        onClick={() => {
+                                                            setCustomAbhaAddress(s);
+                                                            setCustomAddressConflict(false);
+                                                            setErrorMessage('');
+                                                        }}
                                                     >
                                                         {s}
                                                     </button>
@@ -1733,20 +1789,113 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                         </div>
                                     )}
 
-                                    <form onSubmit={handleSaveCustomAddress} className="abdm-form-group">
-                                        <label className="abdm-input-label">Set Preferred ABHA Address</label>
-                                        <div className="abdm-inline-row">
-                                            <input
-                                                type="text"
-                                                className="abdm-input"
-                                                placeholder="customname@abdm or handle"
-                                                value={customAbhaAddress}
-                                                onChange={(e) => setCustomAbhaAddress(e.target.value)}
-                                            />
-                                            <button type="submit" className="abdm-btn abdm-btn-primary abdm-btn-sm" disabled={loading}>
-                                                Save Address
-                                            </button>
-                                        </div>
+                                    <form onSubmit={handleSaveCustomAddress} className="abdm-form-group" noValidate>
+                                        <label className="abdm-input-label" htmlFor="abdm-custom-address-input">Set Preferred ABHA Address</label>
+                                        {(() => {
+                                            const policyCheck = validateAbhaAddressPolicy(customAbhaAddress);
+                                            return (
+                                                <>
+                                                    <div className="abdm-inline-row">
+                                                        <input
+                                                            ref={customAddressInputRef}
+                                                            id="abdm-custom-address-input"
+                                                            type="text"
+                                                            className={`abdm-input ${!policyCheck.empty && !policyCheck.valid ? 'abdm-input-error' : ''}`}
+                                                            placeholder="customname@sbx or handle (8–18 chars)"
+                                                            value={customAbhaAddress}
+                                                            onChange={(e) => {
+                                                                setCustomAbhaAddress(e.target.value);
+                                                                setCustomAddressConflict(false);
+                                                                setErrorMessage('');
+                                                            }}
+                                                        />
+                                                        <button
+                                                            type="submit"
+                                                            className="abdm-btn abdm-btn-primary abdm-btn-sm"
+                                                            disabled={loading || !policyCheck.valid}
+                                                        >
+                                                            Save Address
+                                                        </button>
+                                                    </div>
+
+                                                    <div
+                                                        className="abdm-address-policy-box"
+                                                        style={{
+                                                            marginTop: '8px',
+                                                            padding: '10px 12px',
+                                                            borderRadius: '8px',
+                                                            border: '1px solid #e2e8f0',
+                                                            background: '#f8fafc',
+                                                            fontSize: '12px',
+                                                        }}
+                                                    >
+                                                        <div style={{ fontWeight: 700, color: '#0f172a', marginBottom: '4px' }}>
+                                                            ABHA Address Policy Rules
+                                                        </div>
+                                                        <ul style={{ margin: 0, paddingLeft: '16px', listStyle: 'none' }}>
+                                                            {ABHA_ADDRESS_POLICY_RULES.map((rule) => {
+                                                                const met = !policyCheck.empty && Boolean(policyCheck.rules[rule.key]);
+                                                                return (
+                                                                    <li
+                                                                        key={rule.key}
+                                                                        style={{
+                                                                            color: met ? '#15803d' : '#b91c1c',
+                                                                            fontWeight: met ? 600 : 500,
+                                                                            marginBottom: '2px',
+                                                                        }}
+                                                                    >
+                                                                        {met ? '✓' : '✗'} {rule.label}
+                                                                    </li>
+                                                                );
+                                                            })}
+                                                        </ul>
+                                                    </div>
+
+                                                    {customAddressConflict && (
+                                                        <div
+                                                            className="abdm-alert-box abdm-alert-warning"
+                                                            style={{ marginTop: '10px' }}
+                                                            role="alert"
+                                                        >
+                                                            <div style={{ fontWeight: 700, marginBottom: '4px' }}>
+                                                                {ABHA_ADDRESS_EXISTS_MESSAGE}
+                                                            </div>
+                                                            <div style={{ fontSize: '12.5px', marginBottom: '8px' }}>
+                                                                {abdm?.maskedAbhaAddress
+                                                                    ? `Current linked ABHA address: ${abdm.maskedAbhaAddress}. Choose how to continue:`
+                                                                    : 'You may proceed with the existing assigned ABHA address or enter a different custom ABHA address.'}
+                                                            </div>
+                                                            <div className="abdm-action-row" style={{ marginTop: 0, gap: '8px', flexWrap: 'wrap' }}>
+                                                                <button
+                                                                    type="button"
+                                                                    className="abdm-btn abdm-btn-primary abdm-btn-sm"
+                                                                    onClick={() => {
+                                                                        setCustomAddressConflict(false);
+                                                                        setErrorMessage('');
+                                                                        toast.success('Proceeding with existing ABHA address.');
+                                                                        closeModal();
+                                                                    }}
+                                                                >
+                                                                    Proceed with Existing ABHA Address
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                                    onClick={() => {
+                                                                        setCustomAddressConflict(false);
+                                                                        setErrorMessage('');
+                                                                        setCustomAbhaAddress('');
+                                                                        setTimeout(() => customAddressInputRef.current?.focus(), 0);
+                                                                    }}
+                                                                >
+                                                                    Create New ABHA Address
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                </>
+                                            );
+                                        })()}
                                     </form>
 
                                     {requiresMobilePrompt && (

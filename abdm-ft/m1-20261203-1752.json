@@ -1,0 +1,63 @@
+{
+  "skill": "abdm-m1",
+  "set": "M1 ABHA creation, verification, scan and share, NHA, revised 21 October 2026",
+  "entity": "private",
+  "run_started": "2026-12-03T12:21:41Z",
+  "run_finished": "2026-12-04T05:30:00Z",
+  "client_id": "SBXI...7160",
+  "cases": [
+    {
+      "id": "CRT_ABHA_104",
+      "outcome": "failed",
+      "evidence": "screen",
+      "attachment": "screenshots/CRT_ABHA_104/01-pre-reg-invalid-aadhaar.png",
+      "observed": [
+        "Pre-Reg lacked client-side Aadhaar check before Consent/Start; maxLength=12 truncates >12 digits",
+        "Profile refused '12345' with zero calls showing 'Please enter a valid 12-digit Aadhaar number' instead of 'Aadhaar Number is not valid'; input unmasked"
+      ]
+    },
+    {
+      "id": "CRT_ABHA_102",
+      "outcome": "failed",
+      "evidence": "screen",
+      "attachment": "screenshots/CRT_ABHA_102/02-profile-consent-modal-en.png",
+      "observed": [
+        "GET /api/abdm/abha/consent-template?language=en => 200 OK",
+        "Word-for-word T&Cs paragraph not displayed visually; only 4 of 5 declaration checkboxes rendered in AbdmSection (alternateDocumentOptIn filtered); worker/beneficiary name confirmations not rendered visually; Pre-Reg shows 1 combined checkbox"
+      ]
+    },
+    {
+      "id": "VRFY_ABHA_301",
+      "outcome": "failed",
+      "evidence": "screen",
+      "attachment": "screenshots/VRFY_ABHA_301/03-profile-invalid-mobile.png",
+      "observed": [
+        "Zero /api/abdm/* API calls on blank, '12345', stripped letters, and stripped special chars",
+        "Message wording differed from 'Please enter a valid mobile number.'; maxLength=10 truncates >10 digits silently"
+      ]
+    },
+    {
+      "id": "VRFY_ABHA_401",
+      "outcome": "failed",
+      "evidence": "screen",
+      "attachment": "screenshots/VRFY_ABHA_401/01-pre-reg-invalid-aadhaar-login.png",
+      "observed": [
+        "Pre-Reg Aadhaar Check sent POST /api/abdm/abha/consent 200 and POST /api/abdm/abha/pre-reg/start 400 for '12345'",
+        "Profile refused '12345' with zero calls showing 'Please enter a valid 12-digit Aadhaar number'"
+      ]
+    },
+    {
+      "id": "SHARE_PATIENT_PROFILE_701",
+      "outcome": "needs-human",
+      "evidence": "human",
+      "attachment": "screenshots/SHARE_PATIENT_PROFILE_701/01-counter-qr-status.png",
+      "reason": "Gateway SBXID_087160 bridge URL still points to webhook.site; live services=[]; Pacific Hospital HIP Not Registered; awaiting human PHR tester"
+    },
+    {
+      "id": "SHARE_PATIENT_PROFILE_702",
+      "outcome": "needs-human",
+      "evidence": "human",
+      "reason": "Blocked by SHARE_PATIENT_PROFILE_701 bridge/HIP prerequisites and awaiting human PHR tester with 2nd counter QR and 2nd ABHA address"
+    }
+  ]
+}

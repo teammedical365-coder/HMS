@@ -495,6 +495,13 @@ function getTenantModels(tenantDb) {
         AbdmConsent: require('../models/abdmConsent.model'),
         AbdmBridge: require('../models/abdmBridge.model'),
         AbdmInbox: require('../models/abdmInbox.model'),
+        // ABDM M3 (HIU) models also remain master-DB bound and tenant-keyed strictly by hospitalId
+        AbdmM3ConsentRequest: require('../models/abdmM3ConsentRequest.model'),
+        AbdmM3ConsentArtefact: require('../models/abdmM3ConsentArtefact.model'),
+        AbdmM3HealthInfoRequest: require('../models/abdmM3HealthInfoRequest.model'),
+        AbdmM3DataPushTxn: require('../models/abdmM3DataPushTxn.model'),
+        AbdmM3RetrievedRecord: require('../models/abdmM3RetrievedRecord.model'),
+        AbdmM3AuditEvent: require('../models/abdmM3AuditEvent.model'),
     };
 
     tenantDb.__cachedTenantModels = models;

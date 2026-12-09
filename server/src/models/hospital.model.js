@@ -129,10 +129,21 @@ const hospitalSchema = new mongoose.Schema({
     // Entity type — 'hospital' for full hospitals, 'clinic' for small simple clinics
     clinicType: { type: String, enum: ['hospital', 'clinic'], default: 'hospital' },
 
-    // ABDM / HIP Configuration (National Health Authority)
+    // ABDM / HIP & HIU Configuration (National Health Authority)
     abdm: {
         enabled: { type: Boolean, default: false },
         hipId:   { type: String, trim: true, unique: true, sparse: true },   // = HFR facility ID in production
+        // Nullable HIU ID without inline unique/sparse index (avoids E11000 under Mongoose autoIndex)
+        hiuId:   {
+            type: String,
+            trim: true,
+            default: null,
+            set: (v) => {
+                if (v === undefined || v === null) return null;
+                const s = String(v).trim();
+                return s || null;
+            },
+        },
     },
 
     // Central Admin controlled clinical accreditation status (e.g., NABH)

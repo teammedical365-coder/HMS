@@ -18,9 +18,12 @@ const {
     registerAbdmStoreResetListener,
 } = require('../../middleware/rateLimiter');
 
-// Matches /v3/.., /api/v3/.., /api/callbacks/v3/.., /v0.5/.., /hip/.., /user-initiated-linking/..,
-// /consent/v3/.., /data-flow/.., /patient-share/..   (suffix routing happens in the processor)
-const ABDM_CALLBACK_PATH = /^\/(?:(?:api\/)?(?:callbacks\/)?v3\/|v0\.5\/|hip\/|user-initiated-linking\/|consent\/v3\/|data-flow\/|patient-share\/)/;
+// Matches /v3/.., /api/v3/.., /callbacks/v3/.., /api/callbacks/v3/.., /v0.5/.., /hip/..,
+// /user-initiated-linking/.., /consent/v3/.., /data-flow/.., /patient-share/.., and
+// /api/hiecm/(patient-share|hip|user-initiated-linking|consent|data-flow|v3|v0.5)/.. (plus /hiecm/..).
+// Suffix routing happens in abdm.inbox.processor.js.
+const ABDM_CALLBACK_PATH = /^\/(?:(?:api\/)?(?:(?:callbacks|hiecm)\/)?(?:v3\/|v0\.5\/|hip\/|hiu\/|user-initiated-linking\/|consent\/v3\/|data-flow\/|patient-share\/))/;
+const PATIENT_SHARE_CALLBACK_SUFFIX = /(?:\/patient\/share|\/patient-share\/v3\/share|\/patients\/profile\/share)$/i;
 
 // Ensure cluster rate-limiter configuration fails closed even if this module is mounted standalone
 validateAbdmRateLimiterConfig();
@@ -284,12 +287,13 @@ async function abdmCallbackHandler(req, res) {
     if (!requestId) return deny(res, 400, 'REQUEST-ID header is required', { path: req.path });
 
     const hipId = String(req.get('X-HIP-ID') || (req.body && (req.body.hipId || (req.body.hip && req.body.hip.id) || (req.body.metaData && req.body.metaData.hipId))) || '').trim() || null;
-    // Scan & Share (/patient/share) requires synchronous HTTP 200 ACK per ABDM HIE-CM v3 specification
-    const ackStatus = /\/patient\/share$/i.test(String(req.path || '')) ? 200 : 202;
+    const hiuId = require('./m3/m3.callback.service').extractSafeHiuId(req);
+    // Scan & Share (/patient/share or /api/hiecm/patient-share/v3/share) requires synchronous HTTP 200 ACK per ABDM HIE-CM v3 specification
+    const ackStatus = PATIENT_SHARE_CALLBACK_SUFFIX.test(String(req.path || '')) ? 200 : 202;
 
     let doc;
     try {
-        doc = await AbdmInbox.create({ requestId, path: req.path, hipId, payload: req.body, status: 'RECEIVED' });
+        doc = await AbdmInbox.create({ requestId, path: req.path, hipId, hiuId, payload: req.body, status: 'RECEIVED' });
     } catch (err) {
         if (err && err.code === 11000) {
             recordCallbackStat('DUPLICATE', { status: ackStatus, path: req.path, requestId });
@@ -319,4 +323,4 @@ function getLastCallbackStats() {
     };
 }
 
-module.exports = { ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbackHandler, verifySignature, getLastCallbackStats };
+module.exports = { ABDM_CALLBACK_PATH, PATIENT_SHARE_CALLBACK_SUFFIX, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbackHandler, verifySignature, getLastCallbackStats };

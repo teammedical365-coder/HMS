@@ -7,6 +7,7 @@ const schema = new mongoose.Schema({
     requestId: { type: String, required: true },          // REQUEST-ID header
     path: { type: String, required: true },
     hipId: { type: String, default: null, index: true },
+    hiuId: { type: String, default: null, index: true },
     hospitalId: { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital', default: null },
     payload: { type: mongoose.Schema.Types.Mixed, default: {} },
     status: {

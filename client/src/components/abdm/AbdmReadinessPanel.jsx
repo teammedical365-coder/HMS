@@ -275,9 +275,36 @@ const AbdmReadinessPanel = ({ mode = 'platform', hospitals = [] }) => {
                 <div className="abdm-field-box">
                     <span className="abdm-field-label"><FiLink style={{ marginRight: '4px' }} /> Callback & JWKS Security</span>
                     <div style={{ marginTop: '4px', display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                        <StatusPill ok={Boolean(readiness.httpsBridge)} okLabel="HTTPS Bridge" badLabel="Bridge URL Unset" />
-                        <StatusPill ok={Boolean(readiness.callbackVerificationReady)} okLabel="JWKS Active" badLabel="JWKS Pending" />
+                        <StatusPill
+                            ok={Boolean(readiness.httpsBridge)}
+                            okLabel="HTTPS Bridge"
+                            badLabel={readiness.bridgeUrlConfigured ? 'Invalid Bridge URL' : 'Bridge URL Unset'}
+                        />
+                        <StatusPill
+                            ok={Boolean(readiness.callbackVerificationReady)}
+                            okLabel="JWKS Active"
+                            badLabel={readiness.jwksConfigured && readiness.jwksValid === false ? 'JWKS Invalid' : 'JWKS Pending'}
+                        />
                     </div>
+                </div>
+
+                <div className="abdm-field-box">
+                    <span className="abdm-field-label">Outbound Policy & Readiness</span>
+                    <div style={{ marginTop: '4px', display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        <StatusPill
+                            ok={!readiness.outboundGuardBlocked}
+                            okLabel="Outbound Allowed"
+                            badLabel="Outbound Blocked"
+                        />
+                        <StatusPill
+                            ok={Boolean(readiness.env === 'sandbox' ? readiness.sandboxReady : readiness.readyForLiveTraffic)}
+                            okLabel={readiness.env === 'sandbox' ? 'Sandbox Ready' : 'Live Ready'}
+                            badLabel={readiness.configReady ? 'Config Ready (Blocked)' : 'Config Incomplete'}
+                        />
+                    </div>
+                    <small style={{ color: '#64748b', display: 'block', marginTop: '4px' }}>
+                        Guard: {readiness.outboundGuardMode || 'unknown'} · Live Traffic: {readiness.readyForLiveTraffic ? 'Yes' : 'No'}
+                    </small>
                 </div>
 
                 <div className="abdm-field-box">

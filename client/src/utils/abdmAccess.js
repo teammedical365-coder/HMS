@@ -139,3 +139,256 @@ export function canAccessAbhaForUser(user) {
 
     return isAllowedCoreRole || isAllowedAdminRole || isAllowedCustomClinicalRole;
 }
+
+const M3_CLINICAL_PRACTITIONER_COMPACTS = new Set([
+    'doctor',
+    'clinicdoctor',
+    'resident',
+    'residentdoctor',
+    'nurse',
+    'staffnurse',
+    'headnurse',
+    'labornurse',
+    'maternitynurse',
+]);
+
+const M3_ADMIN_GOVERNANCE_COMPACTS = new Set([
+    'hospitaladmin',
+    'clinicadmin',
+]);
+
+const M3_DENIED_ROLE_COMPACTS = new Set([
+    'accountant',
+    'pharmacist',
+    'pharmacy',
+    'lab',
+    'labadmin',
+    'labmanager',
+    'labreceptionist',
+    'labtechnician',
+    'technician',
+    'pathologist',
+    'pathology',
+    'phlebotomist',
+    'samplecollector',
+    'samplecollection',
+    'labaccountant',
+    'cashier',
+    'billing',
+    'billingstaff',
+    'otmanager',
+    'otstaff',
+    'doctorassistant',
+    'assistant',
+    'clinicalassistant',
+    'reception',
+    'receptionist',
+]);
+
+const M3_CUSTOM_PERMISSIONS = {
+    INITIATE: ['abdm_hiu_manage', 'abdm_manage', 'visit_diagnose'],
+    VIEW_SUMMARY: ['abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage', 'visit_diagnose'],
+    DECRYPT_FHIR: ['abdm_hiu_view', 'abdm_hiu_manage', 'visit_diagnose'],
+    VIEW_RECORDS: ['abdm_hiu_view', 'abdm_hiu_manage', 'visit_diagnose'],
+    ADMIN_PURGE: ['abdm_hiu_manage', 'abdm_manage'],
+    READINESS: ['abdm_hiu_manage', 'abdm_manage', 'admin_manage_roles', 'admin_view_stats'],
+};
+
+function readStorageAuthUser(key) {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+            return parsed;
+        }
+    } catch {
+        // ignore corrupted storage entry and fall back
+    }
+    return null;
+}
+
+function isVerifiedPatientCandidate(candidate) {
+    if (!candidate || typeof candidate !== 'object') return false;
+    if (candidate.isPacificDemo || candidate.isDemoAccount) return false;
+    const roleCompact = resolveNormalizedAbhaRole(candidate).replace(/[\s_&-]+/g, '');
+    if (roleCompact !== 'patient') return false;
+    return Boolean(candidate.hospitalId);
+}
+
+/**
+ * Strictly resolve an authenticated Patient Portal user.
+ * Prefers `patientUser` and never allows a staff user object to be interpreted as patient identity.
+ */
+export function getPatientAuthUser(fallbackCandidate = null) {
+    const candidates = [
+        readStorageAuthUser('patientUser'),
+        readStorageAuthUser('user'),
+        fallbackCandidate,
+    ];
+    for (const candidate of candidates) {
+        if (isVerifiedPatientCandidate(candidate)) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
+/**
+ * Strictly resolve an authenticated hospital/clinic staff user (`localStorage.user` only).
+ */
+export function getStaffAuthUser() {
+    return readStorageAuthUser('user');
+}
+
+export function getCurrentAuthUser(options = {}) {
+    if (typeof localStorage === 'undefined' && !options?.fallbackUser) return null;
+    const context = String(options?.context || 'auto').toLowerCase();
+    if (context === 'patient') {
+        return getPatientAuthUser(options?.fallbackUser || null);
+    }
+    if (context === 'staff') {
+        return getStaffAuthUser();
+    }
+    if (typeof window !== 'undefined') {
+        const pathname = String(window.location?.pathname || '').toLowerCase();
+        if (/^\/patient\/(?:dashboard|book-appointment)(?:\/|$)/.test(pathname)) {
+            return getPatientAuthUser(options?.fallbackUser || null);
+        }
+    }
+    for (const key of ['user', 'patientUser']) {
+        const parsed = readStorageAuthUser(key);
+        if (parsed) return parsed;
+    }
+    return null;
+}
+
+function getTrustedM3RolePermissions(user) {
+    if (!user || typeof user !== 'object') return [];
+    return (user._roleData && Array.isArray(user._roleData.permissions))
+        ? user._roleData.permissions
+        : [];
+}
+
+export function getM3UserRoleProfile(user) {
+    if (!user || typeof user !== 'object') {
+        return {
+            valid: false,
+            roleNormalized: '',
+            roleCompact: '',
+            isPlatformAdmin: false,
+            isPatient: false,
+            isClinicalPractitioner: false,
+            isHospitalAdmin: false,
+            isDeniedRole: true,
+            isDemo: false,
+            permissions: [],
+        };
+    }
+    const isDemo = Boolean(user.isPacificDemo || user.isDemoAccount);
+    const roleNormalized = resolveNormalizedAbhaRole(user);
+    const roleCompact = roleNormalized.replace(/[\s_&-]+/g, '');
+    const permissions = getTrustedM3RolePermissions(user);
+
+    const platformAdmin = isPlatformAdminForAbha(user);
+    const isPatient = roleCompact === 'patient';
+    const isDeniedRole = isDemo || M3_DENIED_ROLE_COMPACTS.has(roleCompact);
+    const isClinicalPractitioner = !isDeniedRole && M3_CLINICAL_PRACTITIONER_COMPACTS.has(roleCompact);
+    const isHospitalAdmin = !isDeniedRole && (
+        M3_ADMIN_GOVERNANCE_COMPACTS.has(roleCompact) ||
+        (roleCompact === 'admin' && (permissions.includes('admin_manage_roles') || permissions.includes('admin_view_stats')))
+    );
+
+    return {
+        valid: !isDemo && Boolean(roleCompact),
+        roleNormalized,
+        roleCompact,
+        isPlatformAdmin: platformAdmin,
+        isPatient,
+        isClinicalPractitioner,
+        isHospitalAdmin,
+        isDeniedRole,
+        isDemo,
+        permissions,
+    };
+}
+
+export function canAccessM3HiuAction(user, action = 'VIEW_SUMMARY', options = {}) {
+    if (!user || typeof user !== 'object') return false;
+    if (user.isPacificDemo || user.isDemoAccount) return false;
+
+    const normalizedAction = String(action || 'VIEW_SUMMARY').trim().toUpperCase();
+    const isDecryptAction = normalizedAction === 'DECRYPT_FHIR' || normalizedAction === 'VIEW_RECORDS';
+    const normalizedRole = resolveNormalizedAbhaRole(user);
+    const roleCompact = normalizedRole.replace(/[\s_&-]+/g, '');
+
+    if (isPlatformAdminForAbha(user)) {
+        if (isDecryptAction && options.requireTargetHospital && !options.targetHospitalId) {
+            return false;
+        }
+        return true;
+    }
+    if (roleCompact === 'superadmin' || roleCompact === 'centraladmin') return false;
+    if (!user.hospitalId) return false;
+
+    if (roleCompact === 'patient') {
+        return normalizedAction === 'VIEW_SUMMARY' || isDecryptAction;
+    }
+
+    if (M3_DENIED_ROLE_COMPACTS.has(roleCompact)) return false;
+    if (user._roleData && user._roleData.hospitalId && String(user._roleData.hospitalId) !== String(user.hospitalId)) {
+        return false;
+    }
+
+    const perms = getTrustedM3RolePermissions(user);
+    const hasRoleData = Boolean(user._roleData && typeof user._roleData === 'object');
+
+    const isClinicalPractitioner = M3_CLINICAL_PRACTITIONER_COMPACTS.has(roleCompact);
+    const isHospitalAdmin = M3_ADMIN_GOVERNANCE_COMPACTS.has(roleCompact) || (
+        roleCompact === 'admin' &&
+        (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats'))
+    );
+    const requiredPerms = M3_CUSTOM_PERMISSIONS[normalizedAction] || M3_CUSTOM_PERMISSIONS.DECRYPT_FHIR;
+    const hasCustomPerm = Boolean(hasRoleData && requiredPerms.some((p) => perms.includes(p)));
+
+    // Strict separation: Hospital/Clinic governance admins CANNOT decrypt clinical FHIR without explicit clinical permission
+    if (isDecryptAction) {
+        return isClinicalPractitioner || hasCustomPerm;
+    }
+
+    if (normalizedAction === 'ADMIN_PURGE' || normalizedAction === 'READINESS') {
+        return isHospitalAdmin || hasCustomPerm;
+    }
+    return isClinicalPractitioner || isHospitalAdmin || hasCustomPerm;
+}
+
+export function canAccessM3HiuSummary(user) {
+    return canAccessM3HiuAction(user, 'VIEW_SUMMARY');
+}
+
+export function canInitiateM3Hiu(user) {
+    return canAccessM3HiuAction(user, 'INITIATE');
+}
+
+export function canInspectM3Readiness(user) {
+    return canAccessM3HiuAction(user, 'READINESS');
+}
+
+export function canDecryptM3Fhir(user, options = {}) {
+    return canAccessM3HiuAction(user, 'DECRYPT_FHIR', options);
+}
+
+export function canAdminPurgeM3(user) {
+    return canAccessM3HiuAction(user, 'ADMIN_PURGE');
+}
+
+/**
+ * Staff HIU route access (/doctor/abdm-hiu and /abdm/hiu): excludes patient self-service accounts
+ * (patients view their own ABDM external records inside /patient/dashboard -> Medical Records).
+ */
+export function canAccessM3HiuStaffRoute(user) {
+    const profile = getM3UserRoleProfile(user);
+    if (!profile.valid || profile.isPatient || profile.isDeniedRole) return false;
+    return canAccessM3HiuAction(user, 'VIEW_SUMMARY');
+}

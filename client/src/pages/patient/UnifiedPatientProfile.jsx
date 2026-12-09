@@ -46,8 +46,9 @@ import FamilyHealthTree from './FamilyHealthTree';
 import PatientVialsSection from '../../components/vials/PatientVialsSection';
 import DoctorIPDOrdersPanel from '../../components/ipd/DoctorIPDOrdersPanel';
 import AbdmSection from '../../components/abdm/AbdmSection';
+import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { HipCareContextPanel } from '../../components/abdm/hip';
-import { canAccessAbhaForUser } from '../../utils/abdmAccess';
+import { canAccessAbhaForUser, canAccessM3HiuSummary } from '../../utils/abdmAccess';
 
 const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const { id: patientId, department: deptParam } = useParams();
@@ -68,6 +69,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const isDoctor = dynRole.includes('doctor') || userRole.includes('doctor');
     const isNurse = dynRole.includes('nurse') || userRole.includes('nurse') || permissions.includes('nurse_access');
     const canAccessAbha = canAccessAbhaForUser(currentUser);
+    const m3HiuVisible = canAccessM3HiuSummary(currentUser);
 
     const [searchParams] = useSearchParams();
 
@@ -963,6 +965,9 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                 />
             )}
 
+            {m3HiuVisible && patientData?._id && (
+                <AbdmHiuDashboard patient={patientData} compact={true} />
+            )}
             {canManageHipCareContexts && patientData?._id && (
                 <HipCareContextPanel
                     patient={patientData}

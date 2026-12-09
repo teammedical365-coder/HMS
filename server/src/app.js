@@ -320,6 +320,10 @@ const { ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbac
     require('./modules/abdm/abdm.callbacks');
 app.post(ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbackHandler);
 
+const { dataPushPath, abdmM3DataPushLimiter, verifyM3DataPush, m3DataPushHandler, m3Router } =
+    require('./modules/abdm/m3/m3.routes');
+app.post(dataPushPath, abdmM3DataPushLimiter, verifyM3DataPush, m3DataPushHandler);
+
 // ── Global rate limit (200 req / 15 min per IP) ───────────────────────────────
 app.use('/api/', generalLimiter);
 
@@ -445,6 +449,7 @@ const { bridgeRouter } = require('./modules/abdm/abdm.bridge.routes');
 app.use('/api/abdm/bridge', bridgeRouter);
 app.use('/api/abdm/scan-share', require('./modules/abdm/abdm.scanShare.routes'));
 app.use('/api/abdm/hip', require('./modules/abdmHip/abdmHip.routes'));
+app.use('/api/abdm/m3', m3Router);
 
 // ── Serve Frontend in Production (if client/dist exists) ──────────────────────
 const clientDistPath = path.join(__dirname, '../../client/dist');

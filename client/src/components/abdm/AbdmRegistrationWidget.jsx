@@ -13,6 +13,7 @@ import {
 import AbdmConsentBlock from './AbdmConsentBlock';
 import AbdmAadhaarInput from './AbdmAadhaarInput';
 import {
+    ABHA_EMPTY_MOBILE_SEARCH_MESSAGE,
     INITIAL_ABDM_DECLARATIONS,
     MOBILE_INVALID_MESSAGE,
     getLoggedInWorkerName,
@@ -80,6 +81,7 @@ const AbdmRegistrationWidget = ({
     const [recordedConsent, setRecordedConsent] = useState(null);
     const [mobileEdited, setMobileEdited] = useState(false);
     const [mobileFieldTouched, setMobileFieldTouched] = useState(false);
+    const [mobileSearchEmpty, setMobileSearchEmpty] = useState(false);
 
     const workerName = getLoggedInWorkerName();
     const beneficiaryName = formDemographics?.name || '';
@@ -143,6 +145,7 @@ const AbdmRegistrationWidget = ({
         setMobile('');
         setMobileEdited(false);
         setMobileFieldTouched(false);
+        setMobileSearchEmpty(false);
         setVerifiedData(null);
         if (onVerifiedChange) onVerifiedChange(null);
     };
@@ -158,6 +161,7 @@ const AbdmRegistrationWidget = ({
         setMobileAccounts([]);
         setSelectedIndex('');
         setMobileFieldTouched(false);
+        setMobileSearchEmpty(false);
     };
 
     const recordPreRegConsent = async (purpose) => {
@@ -181,6 +185,7 @@ const AbdmRegistrationWidget = ({
 
     const handleSearchMobile = async () => {
         setMobileFieldTouched(true);
+        setMobileSearchEmpty(false);
         const mobCheck = validateMobileNumber(currentMobile);
         if (!mobCheck.valid) {
             setErrorMessage(mobCheck.error);
@@ -189,13 +194,18 @@ const AbdmRegistrationWidget = ({
         }
         setLoading(true);
         setErrorMessage('');
+        setInfoBanner('');
         try {
             const res = await abdmPhase3API.searchMobile({ mobile: mobCheck.value });
             setTxnId(res.txnId || '');
             const list = res.accounts || [];
             setMobileAccounts(list);
-            if (list.length > 0) setSelectedIndex(String(list[0].index));
-            else setInfoBanner('No ABHA accounts found for this mobile number.');
+            if (list.length > 0) {
+                setSelectedIndex(String(list[0].index));
+            } else {
+                setMobileSearchEmpty(true);
+                setInfoBanner(ABHA_EMPTY_MOBILE_SEARCH_MESSAGE);
+            }
         } catch (err) {
             setErrorMessage(extractErr(err, 'Mobile ABHA search failed'));
         } finally {
@@ -352,10 +362,15 @@ const AbdmRegistrationWidget = ({
                 return;
             }
             if (res.success && res.verified) {
+                const shouldAutoApply = !res.existingPatient && (!res.identityCheck || res.identityCheck.allowAutoLink !== false);
+                const nextVerified = shouldAutoApply ? { ...res, _demographicsApplied: true } : res;
                 setAadhaarNumber(''); // Never retain Aadhaar in client state after verification
-                setVerifiedData(res);
+                setVerifiedData(nextVerified);
                 setStep(3);
-                if (onVerifiedChange) onVerifiedChange(res);
+                if (shouldAutoApply && onApplyDemographics && res.verifiedAbha?.suggestedFormFill) {
+                    onApplyDemographics(res.verifiedAbha.suggestedFormFill);
+                }
+                if (onVerifiedChange) onVerifiedChange(nextVerified);
                 toast.success('ABHA verified with ABDM!');
             }
         } catch (err) {
@@ -508,6 +523,7 @@ const AbdmRegistrationWidget = ({
                                                 value={currentMobile}
                                                 onChange={(e) => {
                                                     setMobileEdited(true);
+                                                    setMobileSearchEmpty(false);
                                                     setMobile(e.target.value);
                                                 }}
                                                 onBlur={() => setMobileFieldTouched(true)}
@@ -520,6 +536,30 @@ const AbdmRegistrationWidget = ({
                                             <p className="abdm-field-error" role="alert">
                                                 {MOBILE_INVALID_MESSAGE}
                                             </p>
+                                        )}
+                                        {mobileSearchEmpty && mobileAccounts.length === 0 && (
+                                            <div className="abdm-action-row" style={{ marginTop: '10px', gap: '8px', flexWrap: 'wrap' }}>
+                                                <button
+                                                    type="button"
+                                                    className="abdm-btn abdm-btn-primary abdm-btn-sm"
+                                                    onClick={() => switchTab('create')}
+                                                >
+                                                    Create ABHA
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                    onClick={() => {
+                                                        setMobile('');
+                                                        setMobileEdited(true);
+                                                        setMobileSearchEmpty(false);
+                                                        setInfoBanner('');
+                                                        setErrorMessage('');
+                                                    }}
+                                                >
+                                                    Try Another Mobile
+                                                </button>
+                                            </div>
                                         )}
                                         {mobileAccounts.length > 0 && (
                                             <div className="abdm-account-list">
@@ -649,23 +689,44 @@ const AbdmRegistrationWidget = ({
                             )}
 
                             {verifiedData.identityCheck && !verifiedData.identityCheck.allowAutoLink && (
-                                <div className="abdm-alert-box abdm-alert-warning">
-                                    <strong>Identity Mismatch ({verifiedData.identityCheck.decision}):</strong>{' '}
-                                    {(verifiedData.identityCheck.reasons || []).join('; ')}.{' '}
-                                    Registration can proceed safely without ABHA, or match the form fields to the verified ABHA holder.
+                                <div className="abdm-alert-box abdm-alert-warning" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                    <span>
+                                        <strong>Identity Mismatch ({verifiedData.identityCheck.decision}):</strong>{' '}
+                                        {(verifiedData.identityCheck.reasons || []).join('; ')}.{' '}
+                                        Registration can proceed safely without ABHA, or align the form with the verified ABHA holder.
+                                    </span>
+                                    {!verifiedData.existingPatient && onApplyDemographics && verifiedData.verifiedAbha?.suggestedFormFill && (
+                                        <button
+                                            type="button"
+                                            className="abdm-btn abdm-btn-secondary abdm-btn-sm"
+                                            onClick={() => {
+                                                const updated = { ...verifiedData, _demographicsApplied: true };
+                                                onApplyDemographics(verifiedData.verifiedAbha.suggestedFormFill);
+                                                setVerifiedData(updated);
+                                                if (onVerifiedChange) onVerifiedChange(updated);
+                                            }}
+                                        >
+                                            Apply &amp; Lock Verified Demographics
+                                        </button>
+                                    )}
                                 </div>
                             )}
 
                             {(!verifiedData.identityCheck || verifiedData.identityCheck.allowAutoLink) && !verifiedData.existingPatient && (
                                 <div className="abdm-alert-box abdm-alert-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                                     <span>
-                                        ABHA verified and ready to link automatically upon patient registration.
+                                        ABHA verified — verified demographic fields are locked read-only and will link automatically upon patient registration. Click Clear ABHA above to unlock.
                                     </span>
                                     {onApplyDemographics && verifiedData.verifiedAbha.suggestedFormFill && (
                                         <button
                                             type="button"
                                             className="abdm-btn abdm-btn-secondary abdm-btn-sm"
-                                            onClick={() => onApplyDemographics(verifiedData.verifiedAbha.suggestedFormFill)}
+                                            onClick={() => {
+                                                const updated = { ...verifiedData, _demographicsApplied: true };
+                                                onApplyDemographics(verifiedData.verifiedAbha.suggestedFormFill);
+                                                setVerifiedData(updated);
+                                                if (onVerifiedChange) onVerifiedChange(updated);
+                                            }}
                                         >
                                             Fill Verified Demographics into Form
                                         </button>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
@@ -10,6 +10,8 @@ import MobileDatePicker from '../../components/MobileDatePicker';
 import AbdmRegistrationWidget from '../../components/abdm/AbdmRegistrationWidget';
 import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
+import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
+import { getAbdmLockedFields } from '../../utils/abdmValidation';
 import { AbdmHipDashboard } from '../../components/abdm/hip';
 
 // ─── PDF HELPERS ──────────────────────────────────────────────────────────────
@@ -626,6 +628,7 @@ const ClinicDashboard = () => {
                     <div style={{ display: 'grid', gap: '16px' }}>
                         <AbdmReadinessPanel mode="clinic" />
                         <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />
+                        <AbdmHiuDashboard compact={true} />
                         <AbdmHipDashboard mode="clinic" />
                     </div>
                 )}
@@ -1200,6 +1203,7 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
     const [msg, setMsg] = useState({ type: '', text: '' });
     const [justRegistered, setJustRegistered] = useState(null);
     const [abdmPreReg, setAbdmPreReg] = useState(null);
+    const abdmLockedFields = useMemo(() => getAbdmLockedFields(abdmPreReg), [abdmPreReg]);
     // Reports state
     const [patientReports, setPatientReports] = useState([]);
     const [viewReport, setViewReport] = useState(null);
@@ -1661,8 +1665,27 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
                             {/* Added paddingBottom so native DatePicker popup isn't clipped by the bottom of screen/emulator */}
                             <form onSubmit={handleRegister} className="clinic-form-grid" style={{ paddingBottom: '120px' }}>
                                 <div className="clinic-form-group">
-                                    <label>Full Name *</label>
-                                    <input className="clinic-input" placeholder="Patient's full name" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} required minLength={2} maxLength={50} />
+                                    <label>
+                                        Full Name *
+                                        {abdmLockedFields.name && (
+                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                        )}
+                                    </label>
+                                    <input
+                                        className="clinic-input"
+                                        placeholder="Patient's full name"
+                                        value={form.name}
+                                        onChange={e => {
+                                            if (abdmLockedFields.name) return;
+                                            setForm(f => ({ ...f, name: e.target.value }));
+                                        }}
+                                        readOnly={abdmLockedFields.name}
+                                        title={abdmLockedFields.name ? 'Locked from verified ABHA profile (click Clear ABHA to edit manually)' : undefined}
+                                        style={abdmLockedFields.name ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : undefined}
+                                        required
+                                        minLength={2}
+                                        maxLength={50}
+                                    />
                                 </div>
                                 <div className="clinic-form-group">
                                     <label>Phone *</label>
@@ -1671,11 +1694,28 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
                                         onChange={e => setForm(f => ({ ...f, phone: e.target.value.replace(/\D/g, '').slice(0, 10) }))} required  pattern="\d{10}"  title="Phone number must be exactly 10 digits" />
                                 </div>
                                 <div className="clinic-form-group">
-                                    <label>Age *</label>
-                                    <input className="clinic-input" type="text" placeholder="Age" maxLength={3}
-                                        value={form.age} 
-                                        onChange={e => setForm(f => ({ ...f, age: e.target.value.replace(/\D/g, '').slice(0, 3) }))} 
-                                        required pattern="^[1-9]\d{0,2}$" title="Age must be a positive number up to 3 digits" />
+                                    <label>
+                                        Age *
+                                        {abdmLockedFields.age && (
+                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                        )}
+                                    </label>
+                                    <input
+                                        className="clinic-input"
+                                        type="text"
+                                        placeholder="Age"
+                                        maxLength={3}
+                                        value={form.age}
+                                        onChange={e => {
+                                            if (abdmLockedFields.age) return;
+                                            setForm(f => ({ ...f, age: e.target.value.replace(/\D/g, '').slice(0, 3) }));
+                                        }}
+                                        readOnly={abdmLockedFields.age}
+                                        style={abdmLockedFields.age ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : undefined}
+                                        required
+                                        pattern="^[1-9]\d{0,2}$"
+                                        title={abdmLockedFields.age ? 'Locked from verified ABHA profile (click Clear ABHA to edit manually)' : 'Age must be a positive number up to 3 digits'}
+                                    />
                                 </div>
                                 <div className="clinic-form-group">
                                     <label>Aadhaar Number *</label>
@@ -1690,20 +1730,54 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
                                         value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} required />
                                 </div>
                                 <div className="clinic-form-group">
-                                    <label>Date of Birth *</label>
-                                    <MobileDatePicker className="clinic-input" value={form.dob} onChange={e => setForm(f => ({ ...f, dob: e.target.value }))} required placeholder="Select DOB" />
+                                    <label>
+                                        Date of Birth *
+                                        {abdmLockedFields.dob && (
+                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                        )}
+                                    </label>
+                                    <MobileDatePicker
+                                        className="clinic-input"
+                                        value={form.dob}
+                                        onChange={e => {
+                                            if (abdmLockedFields.dob) return;
+                                            setForm(f => ({ ...f, dob: e.target.value }));
+                                        }}
+                                        disabled={abdmLockedFields.dob}
+                                        required
+                                        placeholder="Select DOB"
+                                    />
                                 </div>
                                 <div className="clinic-form-group">
-                                    <label>Gender *</label>
-                                    <select className="clinic-input hide-on-mobile" value={form.gender} onChange={e => setForm(f => ({ ...f, gender: e.target.value }))} required>
+                                    <label>
+                                        Gender *
+                                        {abdmLockedFields.gender && (
+                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                        )}
+                                    </label>
+                                    <select
+                                        className="clinic-input hide-on-mobile"
+                                        value={form.gender}
+                                        onChange={e => {
+                                            if (abdmLockedFields.gender) return;
+                                            setForm(f => ({ ...f, gender: e.target.value }));
+                                        }}
+                                        disabled={abdmLockedFields.gender}
+                                        style={abdmLockedFields.gender ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : undefined}
+                                        required
+                                    >
                                         <option value="">Select Gender</option>
                                         <option>Male</option><option>Female</option><option>Other</option>
                                     </select>
                                     <div className="clinic-custom-month-dropdown show-on-mobile" style={{ width: '100%' }}>
-                                        <div className="custom-dropdown-selected" onClick={() => setShowGenderDropdown(!showGenderDropdown)}>
+                                        <div
+                                            className="custom-dropdown-selected"
+                                            style={abdmLockedFields.gender ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', opacity: 0.75 } : undefined}
+                                            onClick={() => !abdmLockedFields.gender && setShowGenderDropdown(!showGenderDropdown)}
+                                        >
                                             {form.gender || 'Select Gender'} <span>▼</span>
                                         </div>
-                                        {showGenderDropdown && (
+                                        {showGenderDropdown && !abdmLockedFields.gender && (
                                             <div className="custom-dropdown-options" style={{ width: '100%' }}>
                                                 {['Male', 'Female', 'Other'].map(g => (
                                                     <div key={g} className="custom-dropdown-option" onClick={() => { setForm(f => ({ ...f, gender: g })); setShowGenderDropdown(false); }}>

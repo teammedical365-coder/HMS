@@ -5,9 +5,10 @@ import { doctorAPI, admissionAPI } from '../../utils/api';
 import { 
     FiUsers, FiActivity, FiFileText, FiHeart, FiLock, 
     FiZap, FiPackage, FiClipboard, FiCheckCircle, FiCpu,
-    FiChevronRight, FiLayers
+    FiChevronRight, FiLayers, FiShield
 } from 'react-icons/fi';
 import { FaFlask, FaCapsules, FaStethoscope } from 'react-icons/fa';
+import { canAccessM3HiuSummary } from '../../utils/abdmAccess';
 import './DoctorDashboard.css';
 
 const DoctorDashboard = () => {
@@ -245,6 +246,24 @@ const DoctorDashboard = () => {
                                 <div className="doc-quick-ai-orb"></div>
                             </div>
                         </div>
+
+                        {canAccessM3HiuSummary(user) && (
+                            <div
+                                className="doc-quick-access-card"
+                                onClick={() => navigate('/doctor/abdm-hiu')}
+                                title="Open ABDM M3 HIU Consent & Health Information Orchestration"
+                            >
+                                <div className="doc-quick-left">
+                                    <div className="doc-quick-icon-wrapper doc-ipd-icon-wrap">
+                                        <FiShield className="doc-quick-icon" />
+                                    </div>
+                                    <div className="doc-quick-info">
+                                        <h3 className="doc-quick-title">ABDM HIU</h3>
+                                        <p className="doc-quick-desc">HIE-CM v3 consent orchestration &amp; health info request tracker</p>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
                     </div>
                 </div>
 

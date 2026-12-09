@@ -25,8 +25,9 @@ import { confirmToast } from '../../utils/confirmToast';
 import AppointmentReports from '../../components/AppointmentReports';
 import PatientVialsSection from '../../components/vials/PatientVialsSection';
 import AbdmSection from '../../components/abdm/AbdmSection';
+import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { HipCareContextPanel } from '../../components/abdm/hip';
-import { canAccessAbhaForUser } from '../../utils/abdmAccess';
+import { canAccessAbhaForUser, canAccessM3HiuSummary } from '../../utils/abdmAccess';
 
 const ClinicPatientProfile = () => {
     const { id: patientId } = useParams();
@@ -45,6 +46,7 @@ const ClinicPatientProfile = () => {
                          ['reception', 'receptionist', 'doctor', 'clinicdoctor', 'clinic doctor', 'staff', 'frontdesk'].includes(dynRoleStr);
 
     const canAccessAbha = canAccessAbhaForUser(currentUser);
+    const m3HiuVisible = canAccessM3HiuSummary(currentUser);
 
     const [patientData, setPatientData] = useState(null);
     const [timeline, setTimeline] = useState([]);
@@ -563,6 +565,9 @@ const ClinicPatientProfile = () => {
                 />
             )}
 
+            {m3HiuVisible && patientData?._id && (
+                <AbdmHiuDashboard patient={patientData} compact={true} />
+            )}
             {canManageHipCareContexts && patientData?._id && (
                 <HipCareContextPanel
                     patient={patientData}
