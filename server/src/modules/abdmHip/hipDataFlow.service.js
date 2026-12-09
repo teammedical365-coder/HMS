@@ -154,6 +154,41 @@ function createHipDataFlowService({
             };
         }
 
+        const isDataPushEnabled = () => {
+            if (config && config !== defaultConfig && typeof config.dataPushEnabled === 'boolean') {
+                return config.dataPushEnabled;
+            }
+            if (process.env.ABDM_DATAPUSH_ENABLED !== undefined) {
+                return String(process.env.ABDM_DATAPUSH_ENABLED).trim().toLowerCase() === 'true';
+            }
+            return Boolean(config && config.dataPushEnabled);
+        };
+
+        if (!isDataPushEnabled()) {
+            const disabledMsg = 'Health information data push is disabled (ABDM_DATAPUSH_ENABLED=false)';
+            job.status = 'FAILED';
+            job.error = { code: 'ABDM_DATA_PUSH_DISABLED', message: disabledMsg };
+            await job.save();
+
+            await gateway.sendOnHealthInfoRequest({
+                hipId: effectiveHipId,
+                body: {
+                    hiRequest: { transactionId, sessionStatus: 'ERRORED' },
+                    error: { code: 'ABDM-9999', message: disabledMsg },
+                    response: { requestId },
+                },
+            });
+
+            return {
+                accepted: false,
+                deferred: true,
+                status: 'FAILED',
+                errorCode: 'ABDM_DATA_PUSH_DISABLED',
+                message: disabledMsg,
+                transactionId,
+            };
+        }
+
         job.status = 'ACKNOWLEDGED';
         job.ackSentAt = new Date();
         await job.save();
@@ -196,6 +231,51 @@ function createHipDataFlowService({
         const hospital = await patientResolver.resolveActiveHospitalById(hospitalId);
         const effectiveHipId = (hospital && hospital.abdm && hospital.abdm.hipId) || job.hipId;
 
+        const isDataPushEnabled = () => {
+            if (config && config !== defaultConfig && typeof config.dataPushEnabled === 'boolean') {
+                return config.dataPushEnabled;
+            }
+            if (process.env.ABDM_DATAPUSH_ENABLED !== undefined) {
+                return String(process.env.ABDM_DATAPUSH_ENABLED).trim().toLowerCase() === 'true';
+            }
+            return Boolean(config && config.dataPushEnabled);
+        };
+
+        if (!isDataPushEnabled()) {
+            const disabledMsg = 'Health information data push is disabled (ABDM_DATAPUSH_ENABLED=false)';
+            const wasAcknowledged = Boolean(job.ackSentAt);
+            job.status = 'FAILED';
+            job.error = { code: 'ABDM_DATA_PUSH_DISABLED', message: disabledMsg };
+            if (wasAcknowledged) {
+                await gateway.sendHealthInfoNotify({
+                    hipId: effectiveHipId,
+                    body: {
+                        notification: {
+                            consentId: job.consentId,
+                            transactionId: job.transactionId,
+                            doneAt: formatAbdmTimestamp(new Date()),
+                            notifier: { type: 'HIP', id: effectiveHipId },
+                            statusNotification: {
+                                sessionStatus: 'FAILED',
+                                hipId: effectiveHipId,
+                                statusResponses: [],
+                            },
+                        },
+                    },
+                }).catch(() => {});
+                job.notifySentAt = new Date();
+            }
+            await job.save();
+            return {
+                status: 'FAILED',
+                deferred: true,
+                errorCode: 'ABDM_DATA_PUSH_DISABLED',
+                message: disabledMsg,
+                pagesPushed: 0,
+                careContextStatuses: [],
+            };
+        }
+
         // Check 20-minute transfer SLA deadline
         if (job.slaDeadlineAt && Date.now() > new Date(job.slaDeadlineAt).getTime()) {
             job.status = 'FAILED';
@@ -232,14 +312,47 @@ function createHipDataFlowService({
             return { status: 'REJECTED', errorCode: 'ABDM-1062', pagesPushed: 0, careContextStatuses: [] };
         }
 
+        const consentAbha = String(artefact.patientAbhaAddress || '').trim().toLowerCase();
+        if (!consentAbha || consentAbha === 'unknown@abdm') {
+            job.status = 'REJECTED';
+            job.error = { code: 'ABDM-1062', message: 'Consent artefact missing valid patient ABHA address' };
+            await job.save();
+            return { status: 'REJECTED', errorCode: 'ABDM-1062', pagesPushed: 0, careContextStatuses: [] };
+        }
+
+        let resolvedConsentPatient = null;
+        if (typeof patientResolver.discoverMatchingPatient === 'function') {
+            try {
+                const match = await patientResolver.discoverMatchingPatient({
+                    hospitalId,
+                    abhaAddress: consentAbha,
+                });
+                if (match && match.patient) {
+                    resolvedConsentPatient = match.patient;
+                }
+            } catch (_) {
+                // Fall back cleanly to strict abhaAddress query filtering
+            }
+        }
+
         job.status = 'PROCESSING';
         await job.save();
 
-        // Filter LINKED care contexts strictly scoped to hospitalId, consented refs, hiTypes, and requested dateRange
-        const allLinked = await execMany(HipCareContext, {
+        // Filter LINKED care contexts strictly scoped to hospitalId AND consenting patient (never cross-patient)
+        const careContextQuery = {
             hospitalId,
             linkStatus: 'LINKED',
-        });
+        };
+        if (resolvedConsentPatient && resolvedConsentPatient.patientId) {
+            careContextQuery.patientId = resolvedConsentPatient.patientId;
+            if (resolvedConsentPatient.patientModel) {
+                careContextQuery.patientModel = resolvedConsentPatient.patientModel;
+            }
+        } else {
+            careContextQuery.abhaAddress = consentAbha;
+        }
+
+        const patientLinked = await execMany(HipCareContext, careContextQuery);
 
         const allowedRefSet = Array.isArray(artefact.careContexts) && artefact.careContexts.length > 0
             ? new Set(artefact.careContexts.map((c) => c.careContextReference).filter(Boolean))
@@ -250,7 +363,18 @@ function createHipDataFlowService({
         const reqFromMs = job.dateRange && job.dateRange.from ? new Date(job.dateRange.from).getTime() : null;
         const reqToMs = job.dateRange && job.dateRange.to ? new Date(job.dateRange.to).getTime() : null;
 
-        const targetContexts = allLinked.filter((cc) => {
+        const targetContexts = patientLinked.filter((cc) => {
+            const ccAbha = cc.abhaAddress ? String(cc.abhaAddress).trim().toLowerCase() : null;
+            if (ccAbha && ccAbha !== consentAbha) return false;
+            if (!ccAbha && (!resolvedConsentPatient || String(cc.patientId) !== String(resolvedConsentPatient.patientId))) {
+                return false;
+            }
+            if (resolvedConsentPatient && resolvedConsentPatient.patientId && String(cc.patientId) !== String(resolvedConsentPatient.patientId)) {
+                return false;
+            }
+            if (resolvedConsentPatient && resolvedConsentPatient.patientModel && cc.patientModel && cc.patientModel !== resolvedConsentPatient.patientModel) {
+                return false;
+            }
             if (allowedRefSet && !allowedRefSet.has(cc.referenceNumber)) return false;
             if (allowedHiTypeSet && !allowedHiTypeSet.has(cc.hiType)) return false;
             const recMs = cc.recordDate ? new Date(cc.recordDate).getTime() : 0;
@@ -278,6 +402,9 @@ function createHipDataFlowService({
                 });
                 if (!patient) {
                     throw new Error('Linked patient record not found within tenant');
+                }
+                if (patient.abhaAddress && String(patient.abhaAddress).trim().toLowerCase() !== consentAbha) {
+                    throw new Error('Patient ABHA address does not match consent artefact');
                 }
 
                 const sourceRecord = await patientResolver.resolveClinicalSourceRecord({

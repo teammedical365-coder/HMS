@@ -2,6 +2,7 @@
 const defaultConfig = require('../abdm/abdm.config');
 const defaultLinkingService = require('./hipLinking.service');
 const defaultPatientResolver = require('./hipPatientResolver.service');
+const { isMockCareContextLinkEnabled } = require('./hipGateway.adapter');
 
 function isAutoHookEnabled() {
     const raw = String(process.env.ABDM_M2_AUTO_HOOK_ENABLED || '').trim().toLowerCase();
@@ -88,11 +89,20 @@ function createHipAutoHookService({
             status: 'READY',
         });
 
+        const mockTokenUsable = Boolean(
+            isMockCareContextLinkEnabled() &&
+            readyToken &&
+            readyToken.status === 'READY' &&
+            readyToken.tokenHash &&
+            (!readyToken.expiresAt || new Date(readyToken.expiresAt).getTime() > Date.now())
+        );
+
         const tokenUsable = Boolean(
             readyToken &&
-            (typeof readyToken.isUsable === 'function'
-                ? readyToken.isUsable()
-                : (readyToken.status === 'READY' && readyToken.tokenEncrypted && (!readyToken.expiresAt || new Date(readyToken.expiresAt).getTime() > Date.now())))
+            (mockTokenUsable ||
+                (typeof readyToken.isUsable === 'function'
+                    ? readyToken.isUsable()
+                    : (readyToken.status === 'READY' && readyToken.tokenEncrypted && (!readyToken.expiresAt || new Date(readyToken.expiresAt).getTime() > Date.now()))))
         );
 
         if (tokenUsable) {
@@ -126,12 +136,13 @@ function createHipAutoHookService({
     }
 
     /**
-     * Hook 1: OPD Consultation Completed / Prescription Saved (Master DB `Appointment`).
+     * Hook 1: OPD Consultation Completed / Prescription Saved (Master DB `Appointment` or `ClinicalVisit`).
      * Guaranteed fail-safe: NEVER throws to caller.
      */
     async function onOpdConsultationCompleted({
         hospitalId,
         appointmentId,
+        sourceModel = 'Appointment',
         patientId,
         patientModel = 'User',
         recordDate = new Date(),
@@ -146,6 +157,9 @@ function createHipAutoHookService({
             const pre = await _checkPreconditions(hospitalId, patientId, patientModel);
             if (!pre.ok) return { skipped: pre.skipped, reason: pre.reason };
 
+            const effectiveSourceModel = String(sourceModel || '').trim() === 'ClinicalVisit'
+                ? 'ClinicalVisit'
+                : 'Appointment';
             const dateLabel = formatSafeDateLabel(recordDate);
             const createdRefs = [];
             const careContexts = [];
@@ -157,7 +171,7 @@ function createHipAutoHookService({
                     patientModel: pre.patient.patientModel,
                     hiType: 'OPConsultation',
                     sourceDb: 'master',
-                    sourceModel: 'Appointment',
+                    sourceModel: effectiveSourceModel,
                     sourceRecordId: String(appointmentId),
                     recordDate,
                     display: `OPD Visit - ${dateLabel}`,
@@ -173,7 +187,7 @@ function createHipAutoHookService({
                     patientModel: pre.patient.patientModel,
                     hiType: 'Prescription',
                     sourceDb: 'master',
-                    sourceModel: 'Appointment',
+                    sourceModel: effectiveSourceModel,
                     sourceRecordId: String(appointmentId),
                     recordDate,
                     display: `Prescription - ${dateLabel}`,

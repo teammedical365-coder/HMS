@@ -12,7 +12,13 @@ const {
     isM2HipCallbackPath,
     dispatch: dispatchM2HipCallback,
 } = require('../abdmHip/hipCallback.dispatcher');
-const { HipLinkToken, HipCareContext, HipSmsNotification } = require('../../models/abdmHip');
+const {
+    HipLinkToken,
+    HipCareContext,
+    HipSmsNotification,
+    HipDiscoverySession,
+    HipConsentArtefact,
+} = require('../../models/abdmHip');
 
 const MAX_ATTEMPTS = 5;
 
@@ -39,15 +45,21 @@ async function processInbox(id) {
 
     try {
         if (isM2HipCallbackPath(doc.path)) {
-            let m2Hospital = doc.hipId
-                ? await Hospital.findOne({ 'abdm.hipId': doc.hipId, isActive: true }).select('_id name clinicType abdm').lean()
+            const payload = doc.payload || {};
+            const nestedHipId = (payload.notification && payload.notification.consentDetail && payload.notification.consentDetail.hip && payload.notification.consentDetail.hip.id)
+                ? String(payload.notification.consentDetail.hip.id).trim()
+                : null;
+            const initialHipId = doc.hipId || nestedHipId || null;
+
+            let m2Hospital = initialHipId
+                ? await Hospital.findOne({ 'abdm.hipId': initialHipId, isActive: true }).select('_id name clinicType abdm').lean()
                 : null;
             let resolvedHospitalId = m2Hospital ? m2Hospital._id : null;
-            let resolvedHipId = doc.hipId || (m2Hospital && m2Hospital.abdm && m2Hospital.abdm.hipId) || null;
+            let resolvedHipId = initialHipId || (m2Hospital && m2Hospital.abdm && m2Hospital.abdm.hipId) || null;
 
-            const corrRequestId = doc.payload && (
-                (doc.payload.response && doc.payload.response.requestId) ||
-                (doc.payload.resp && doc.payload.resp.requestId)
+            const corrRequestId = payload && (
+                (payload.response && payload.response.requestId) ||
+                (payload.resp && payload.resp.requestId)
             );
             if (!resolvedHospitalId && corrRequestId) {
                 const cleanCorr = String(corrRequestId).trim();
@@ -57,6 +69,41 @@ async function processInbox(id) {
                 if (corrDoc) {
                     resolvedHospitalId = corrDoc.hospitalId || null;
                     resolvedHipId = resolvedHipId || corrDoc.hipId || null;
+                }
+            }
+
+            if (!resolvedHospitalId) {
+                const linkRefNumber = payload.confirmation && payload.confirmation.linkRefNumber
+                    ? String(payload.confirmation.linkRefNumber).trim()
+                    : null;
+                const transactionId = payload.transactionId ? String(payload.transactionId).trim() : null;
+                const discoveryOr = [];
+                if (linkRefNumber) discoveryOr.push({ linkRefNumber });
+                if (transactionId) discoveryOr.push({ transactionId });
+
+                if (discoveryOr.length > 0 && HipDiscoverySession && typeof HipDiscoverySession.findOne === 'function') {
+                    const discQuery = discoveryOr.length === 1 ? discoveryOr[0] : { $or: discoveryOr };
+                    const discDoc = await HipDiscoverySession.findOne(discQuery).select('hospitalId hipId').lean();
+                    if (discDoc) {
+                        resolvedHospitalId = discDoc.hospitalId || null;
+                        resolvedHipId = resolvedHipId || discDoc.hipId || null;
+                    }
+                }
+            }
+
+            if (!resolvedHospitalId) {
+                const consentId = (payload.hiRequest && payload.hiRequest.consent && payload.hiRequest.consent.id)
+                    || (payload.notification && payload.notification.consentId)
+                    || (payload.notification && payload.notification.consentDetail && payload.notification.consentDetail.consentId)
+                    || null;
+                if (consentId && HipConsentArtefact && typeof HipConsentArtefact.findOne === 'function') {
+                    const consentDoc = await HipConsentArtefact.findOne({ consentId: String(consentId).trim() })
+                        .select('hospitalId hipId')
+                        .lean();
+                    if (consentDoc) {
+                        resolvedHospitalId = consentDoc.hospitalId || null;
+                        resolvedHipId = resolvedHipId || consentDoc.hipId || null;
+                    }
                 }
             }
 
@@ -125,7 +172,7 @@ async function processInbox(id) {
             },
         });
     } catch (err) {
-        await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'FAILED', error: String(err.message).slice(0, 500) } });
+        await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'FAILED', lockedAt: null, error: String(err.message).slice(0, 500) } });
         console.error(`[ABDM] ${doc.path} failed (attempt ${doc.attempts}):`, err.message);
     }
 }

@@ -27,15 +27,6 @@ router.post('/intake', verifyToken, async (req, res) => {
         });
 
         await visit.save();
-        void hipAutoHook.onOpdConsultationCompleted({
-            hospitalId: req.user.hospitalId || visit.hospitalId,
-            appointmentId: visit.appointmentId || visit._id,
-            patientId: visit.patientId,
-            patientModel: 'User',
-            recordDate: visit.doctorConsultation?.timestamp || visit.createdAt || new Date(),
-            hasConsultation: true,
-            hasPrescription: Boolean(prescription && prescription.length > 0),
-        }).catch(() => {});
 
         res.json({ success: true, data: visit });
     } catch (error) {
@@ -211,6 +202,7 @@ router.post('/diagnose/:visitId', verifyToken, async (req, res) => {
         void hipAutoHook.onOpdConsultationCompleted({
             hospitalId: req.user.hospitalId || visit.hospitalId,
             appointmentId: visit.appointmentId || visit._id,
+            sourceModel: visit.appointmentId ? 'Appointment' : 'ClinicalVisit',
             patientId: visit.patientId,
             patientModel: 'User',
             recordDate: visit.doctorConsultation?.timestamp || visit.createdAt || new Date(),

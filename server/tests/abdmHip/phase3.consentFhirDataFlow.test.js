@@ -677,6 +677,7 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
             consentService,
             fhirBuilder: hipFhirBuilder,
             cryptoService: hipCrypto,
+            config: { dataPushEnabled: true },
         });
 
         // 1. Grant consent via handleConsentNotify

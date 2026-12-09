@@ -44,8 +44,14 @@ const {
 const app = require('../../src/app');
 
 // Keep Stage 2 real-gateway async pipeline deterministic even if local server/.env enables mock flags
+const savedStage2Env = {
+    mockLinkToken: process.env.ABDM_MOCK_LINK_TOKEN,
+    mockCareContextLink: process.env.ABDM_MOCK_CARE_CONTEXT_LINK,
+    dataPushEnabled: process.env.ABDM_DATAPUSH_ENABLED,
+};
 process.env.ABDM_MOCK_LINK_TOKEN = 'false';
 process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'false';
+process.env.ABDM_DATAPUSH_ENABLED = 'true';
 
 const oid = () => new mongoose.Types.ObjectId();
 
@@ -540,6 +546,13 @@ describe('ABDM M2 HIP Stage 2 — Localhost Full Express HTTP Pipeline E2E', () 
         defaultGateway.config = savedGatewayConfig;
         defaultGateway.tokenProvider = savedTokenProvider;
         hipService.onPatientShare = savedOnPatientShare;
+
+        if (savedStage2Env.mockLinkToken === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+        else process.env.ABDM_MOCK_LINK_TOKEN = savedStage2Env.mockLinkToken;
+        if (savedStage2Env.mockCareContextLink === undefined) delete process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+        else process.env.ABDM_MOCK_CARE_CONTEXT_LINK = savedStage2Env.mockCareContextLink;
+        if (savedStage2Env.dataPushEnabled === undefined) delete process.env.ABDM_DATAPUSH_ENABLED;
+        else process.env.ABDM_DATAPUSH_ENABLED = savedStage2Env.dataPushEnabled;
 
         await Promise.all([
             appServer ? new Promise((r) => appServer.close(r)) : Promise.resolve(),

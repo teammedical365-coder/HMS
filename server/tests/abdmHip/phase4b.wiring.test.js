@@ -17,6 +17,8 @@ const {
     HipLinkToken,
     HipCareContext,
     HipSmsNotification,
+    HipDiscoverySession,
+    HipConsentArtefact,
 } = require('../../src/models/abdmHip');
 const realDispatcher = require('../../src/modules/abdmHip/hipCallback.dispatcher');
 
@@ -41,6 +43,8 @@ describe('ABDM M2 HIP Phase 4B — Coordinated Wiring Verification (Offline)', (
         linkTokenFindOne: HipLinkToken.findOne,
         careContextFindOne: HipCareContext.findOne,
         smsFindOne: HipSmsNotification.findOne,
+        discoveryFindOne: HipDiscoverySession.findOne,
+        consentFindOne: HipConsentArtefact.findOne,
         onPatientShare: hipService.onPatientShare,
         onAbhaDeactivate: hipService.onAbhaDeactivate,
     };
@@ -90,6 +94,8 @@ describe('ABDM M2 HIP Phase 4B — Coordinated Wiring Verification (Offline)', (
         HipLinkToken.findOne = () => wrapQueryResult(null);
         HipCareContext.findOne = () => wrapQueryResult(null);
         HipSmsNotification.findOne = () => wrapQueryResult(null);
+        HipDiscoverySession.findOne = () => wrapQueryResult(null);
+        HipConsentArtefact.findOne = () => wrapQueryResult(null);
         Hospital.findOne = () => wrapQueryResult(null);
         Hospital.findById = () => wrapQueryResult(null);
     });
@@ -102,6 +108,8 @@ describe('ABDM M2 HIP Phase 4B — Coordinated Wiring Verification (Offline)', (
         HipLinkToken.findOne = savedMethods.linkTokenFindOne;
         HipCareContext.findOne = savedMethods.careContextFindOne;
         HipSmsNotification.findOne = savedMethods.smsFindOne;
+        HipDiscoverySession.findOne = savedMethods.discoveryFindOne;
+        HipConsentArtefact.findOne = savedMethods.consentFindOne;
         hipService.onPatientShare = savedMethods.onPatientShare;
         hipService.onAbhaDeactivate = savedMethods.onAbhaDeactivate;
         require.cache[dispatcherPath] = originalDispatcherModule;
@@ -215,6 +223,7 @@ describe('ABDM M2 HIP Phase 4B — Coordinated Wiring Verification (Offline)', (
 
         assert.equal(inboxUpdates.length, 1);
         assert.equal(inboxUpdates[0].update.$set.status, 'FAILED');
+        assert.equal(inboxUpdates[0].update.$set.lockedAt, null);
         assert.match(inboxUpdates[0].update.$set.error, /HIU push timeout/);
     });
 
@@ -273,5 +282,117 @@ describe('ABDM M2 HIP Phase 4B — Coordinated Wiring Verification (Offline)', (
         assert.equal(hasHipMount, true, '/api/abdm/hip router mount not found on Express app');
         assert.equal(hasAbhaMount, true, 'existing /api/abdm/abha mount missing');
         assert.equal(hasScanShareMount, true, 'existing /api/abdm/scan-share mount missing');
+    });
+
+    it('6. abdm.inbox.processor resolves hospitalId + hipId via HipDiscoverySession on init/confirm when doc.hipId is null', async () => {
+        const hospDisc = oid();
+
+        HipDiscoverySession.findOne = (q) => {
+            if (q && (q.linkRefNumber === 'link-ref-fallback-9' || (Array.isArray(q.$or) && q.$or.some((c) => c.linkRefNumber === 'link-ref-fallback-9')))) {
+                return wrapQueryResult({ hospitalId: hospDisc, hipId: 'HIP-DISC-09' });
+            }
+            if (q && (q.transactionId === 'tx-init-fallback-8' || (Array.isArray(q.$or) && q.$or.some((c) => c.transactionId === 'tx-init-fallback-8')))) {
+                return wrapQueryResult({ hospitalId: hospDisc, hipId: null });
+            }
+            return wrapQueryResult(null);
+        };
+        Hospital.findById = (id) => {
+            if (String(id) === String(hospDisc)) {
+                return wrapQueryResult({ _id: hospDisc, abdm: { hipId: 'HIP-DISC-LOOKUP' } });
+            }
+            return wrapQueryResult(null);
+        };
+
+        const { processInbox } = loadProcessorWithDispatcherSpy();
+
+        // confirm webhook without X-HIP-ID resolved via confirmation.linkRefNumber
+        AbdmInbox.findOneAndUpdate = async () => ({
+            _id: oid(),
+            path: '/api/v3/hip/link/care-context/confirm',
+            hipId: null,
+            requestId: 'req-confirm-cb',
+            attempts: 1,
+            payload: { confirmation: { linkRefNumber: 'link-ref-fallback-9', token: '654321' } },
+        });
+        await processInbox(oid());
+        assert.equal(m2DispatchCalls.length, 1);
+        assert.equal(String(m2DispatchCalls[0].hospitalId), String(hospDisc));
+        assert.equal(m2DispatchCalls[0].hipId, 'HIP-DISC-09');
+        assert.equal(inboxUpdates[0].update.$set.status, 'PROCESSED');
+
+        // init webhook without X-HIP-ID resolved via transactionId + Hospital.findById hipId fill
+        inboxUpdates = [];
+        AbdmInbox.findOneAndUpdate = async () => ({
+            _id: oid(),
+            path: '/api/v3/hip/link/care-context/init',
+            hipId: null,
+            requestId: 'req-init-cb',
+            attempts: 1,
+            payload: { transactionId: 'tx-init-fallback-8', patient: { referenceNumber: 'MRN-8' } },
+        });
+        await processInbox(oid());
+        assert.equal(m2DispatchCalls.length, 2);
+        assert.equal(String(m2DispatchCalls[1].hospitalId), String(hospDisc));
+        assert.equal(m2DispatchCalls[1].hipId, 'HIP-DISC-LOOKUP');
+        assert.equal(inboxUpdates[0].update.$set.status, 'PROCESSED');
+    });
+
+    it('7. abdm.inbox.processor resolves hospitalId + hipId via HipConsentArtefact & nested consentDetail.hip.id when doc.hipId is null', async () => {
+        const hospCons = oid();
+
+        HipConsentArtefact.findOne = (q) => {
+            if (q && q.consentId === 'consent-fallback-55') {
+                return wrapQueryResult({ hospitalId: hospCons, hipId: 'HIP-CONS-55' });
+            }
+            return wrapQueryResult(null);
+        };
+        Hospital.findOne = (q) => {
+            if (q && q['abdm.hipId'] === 'HIP-NESTED-77') {
+                return wrapQueryResult({ _id: hospCons, abdm: { enabled: true, hipId: 'HIP-NESTED-77' } });
+            }
+            return wrapQueryResult(null);
+        };
+
+        const { processInbox } = loadProcessorWithDispatcherSpy();
+
+        // HI request without X-HIP-ID resolved via HipConsentArtefact
+        AbdmInbox.findOneAndUpdate = async () => ({
+            _id: oid(),
+            path: '/api/v3/hip/health-information/request',
+            hipId: null,
+            requestId: 'req-hi-cb',
+            attempts: 1,
+            payload: {
+                transactionId: 'tx-hi-55',
+                hiRequest: { consent: { id: 'consent-fallback-55' } },
+            },
+        });
+        await processInbox(oid());
+        assert.equal(m2DispatchCalls.length, 1);
+        assert.equal(String(m2DispatchCalls[0].hospitalId), String(hospCons));
+        assert.equal(m2DispatchCalls[0].hipId, 'HIP-CONS-55');
+        assert.equal(inboxUpdates[0].update.$set.status, 'PROCESSED');
+
+        // Consent notify without X-HIP-ID resolved via payload.notification.consentDetail.hip.id
+        inboxUpdates = [];
+        AbdmInbox.findOneAndUpdate = async () => ({
+            _id: oid(),
+            path: '/api/v3/consent/request/hip/notify',
+            hipId: null,
+            requestId: 'req-cn-cb',
+            attempts: 1,
+            payload: {
+                notification: {
+                    status: 'GRANTED',
+                    consentId: 'consent-nested-77',
+                    consentDetail: { hip: { id: 'HIP-NESTED-77' } },
+                },
+            },
+        });
+        await processInbox(oid());
+        assert.equal(m2DispatchCalls.length, 2);
+        assert.equal(String(m2DispatchCalls[1].hospitalId), String(hospCons));
+        assert.equal(m2DispatchCalls[1].hipId, 'HIP-NESTED-77');
+        assert.equal(inboxUpdates[0].update.$set.status, 'PROCESSED');
     });
 });

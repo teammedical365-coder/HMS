@@ -470,6 +470,18 @@ const HipCareContextPanel = ({
                     error: null,
                 }));
                 toast.success('Existing valid 6-month link token is ready');
+            } else if (res?.mocked) {
+                setTokenStatus((prev) => ({
+                    ...(prev || {}),
+                    status: 'READY',
+                    isUsable: true,
+                    abhaAddress: res?.abhaAddress || prev?.abhaAddress || null,
+                    requestId: res?.requestId || null,
+                    issuedAt: res?.issuedAt || new Date().toISOString(),
+                    expiresAt: res?.expiresAt || prev?.expiresAt || null,
+                    error: null,
+                }));
+                toast.success('6-month link token ready (Local Mock Mode)');
             } else {
                 setTokenStatus((prev) => ({
                     ...(prev || {}),
@@ -501,7 +513,10 @@ const HipCareContextPanel = ({
                 careContextRefs: selectedRefs,
             });
             setSelectedRefs([]);
-            if (res?.requested > 0) {
+            if (res?.mocked) {
+                const count = res?.linked || res?.requested || 0;
+                toast.success(`Linked ${count} care context(s) (Local Mock Mode)`);
+            } else if (res?.requested > 0) {
                 toast.success(`Link request queued for ${res.requested} care context(s) — awaiting ABDM callback`);
             } else {
                 toast.success('Selected care contexts processed');

@@ -1,7 +1,9 @@
 'use strict';
+const https = require('https');
 const axios = require('axios');
 const defaultConfig = require('../abdm/abdm.config');
 const defaultAbdmClient = require('../abdm/abdm.client');
+const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 const {
     HIP_V3_PATHS,
     HI_TYPE_SET,
@@ -15,19 +17,26 @@ const stripTrailingSlash = (s) => String(s || '').replace(/\/+$/, '');
 const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-client-secret|client-secret|x-auth-token|x-link-token)$/i;
 const SENSITIVE_HEADER_FRAGMENT_RE = /authorization|secret|password|token/i;
 
-function isMockLinkTokenEnabled() {
+function isMockLinkTokenEnabled(abdmConfig = defaultConfig) {
     const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
-    return process.env.ABDM_MOCK_LINK_TOKEN === 'true' && nodeEnv !== 'production';
+    const cfgEnv = String(process.env.ABDM_ENV || (abdmConfig && abdmConfig.env) || '').trim().toLowerCase();
+    if (nodeEnv === 'production' || cfgEnv === 'production' || (abdmConfig && abdmConfig.env === 'production')) {
+        return false;
+    }
+    return process.env.ABDM_MOCK_LINK_TOKEN === 'true';
 }
 
-function isMockCareContextLinkEnabled() {
+function isMockCareContextLinkEnabled(abdmConfig = defaultConfig) {
     const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
-    if (nodeEnv === 'production') return false;
+    const cfgEnv = String(process.env.ABDM_ENV || (abdmConfig && abdmConfig.env) || '').trim().toLowerCase();
+    if (nodeEnv === 'production' || cfgEnv === 'production' || (abdmConfig && abdmConfig.env === 'production')) {
+        return false;
+    }
     const rawFlag = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
     if (rawFlag !== undefined && String(rawFlag).trim() !== '') {
         return rawFlag === 'true';
     }
-    return isMockLinkTokenEnabled();
+    return isMockLinkTokenEnabled(abdmConfig);
 }
 
 function sanitizeHeaders(headers) {
@@ -199,8 +208,13 @@ class HipGatewayAdapter {
         throw new Error('No gateway tokenProvider or abdmClient.getGatewayToken() available');
     }
 
+    _agentFor(url) {
+        return String(url || '').startsWith('https://') ? ipv4HttpsAgent : undefined;
+    }
+
     async _dispatchPost(url, payload, headers) {
         const transport = this.httpClient || axios;
+        const httpsAgent = !this.httpClient ? this._agentFor(url) : undefined;
         if (typeof transport === 'function') {
             return await transport({
                 method: 'post',
@@ -209,6 +223,7 @@ class HipGatewayAdapter {
                 headers,
                 timeout: (this.config && this.config.timeoutMs) || 25000,
                 maxRedirects: 0,
+                ...(httpsAgent ? { httpsAgent } : {}),
             });
         }
         if (typeof transport.post === 'function') {
@@ -216,6 +231,7 @@ class HipGatewayAdapter {
                 headers,
                 timeout: (this.config && this.config.timeoutMs) || 25000,
                 maxRedirects: 0,
+                ...(httpsAgent ? { httpsAgent } : {}),
             });
         }
         if (typeof transport.request === 'function') {
@@ -226,6 +242,7 @@ class HipGatewayAdapter {
                 headers,
                 timeout: (this.config && this.config.timeoutMs) || 25000,
                 maxRedirects: 0,
+                ...(httpsAgent ? { httpsAgent } : {}),
             });
         }
         throw new Error('Invalid httpClient supplied to HipGatewayAdapter');
@@ -250,47 +267,63 @@ class HipGatewayAdapter {
 
         const isGenerateToken = path === HIP_V3_PATHS.GENERATE_LINK_TOKEN;
         let headers;
+        let retriedAuth = false;
 
-        try {
-            const accessToken = await this._resolveAccessToken();
-            headers = buildGatewayHeaders({
-                accessToken,
-                cmId: this.config && this.config.xCmId,
-                hipId,
-                requestId,
-                timestamp,
-                linkToken,
-                omitHipIdHeader,
-            });
+        while (true) {
+            try {
+                const accessToken = await this._resolveAccessToken();
+                headers = buildGatewayHeaders({
+                    accessToken,
+                    cmId: this.config && this.config.xCmId,
+                    hipId,
+                    requestId,
+                    timestamp,
+                    linkToken,
+                    omitHipIdHeader,
+                });
 
-            if (isGenerateToken) {
-                console.log('[ABDM-HIP Gateway] Outbound request:', {
+                if (isGenerateToken) {
+                    console.log('[ABDM-HIP Gateway] Outbound request:', {
+                        method: 'POST',
+                        url,
+                        headers: sanitizeHeaders(headers),
+                        data: body,
+                    });
+                }
+
+                const response = await this._dispatchPost(url, body, headers);
+                return {
+                    status: (response && response.status) || 202,
+                    requestId: headers['REQUEST-ID'],
+                    timestamp: headers.TIMESTAMP,
+                    url,
+                    headers,
+                    data: response ? response.data : null,
+                };
+            } catch (err) {
+                const status = (err && err.response && err.response.status) || (err && err.status);
+                if (status === 401 && !retriedAuth) {
+                    retriedAuth = true;
+                    if (this.abdmClient) {
+                        if (typeof this.abdmClient.clearTokenCache === 'function') {
+                            this.abdmClient.clearTokenCache();
+                        } else {
+                            this.abdmClient.token = null;
+                            this.abdmClient.tokenExpiry = 0;
+                        }
+                    }
+                    continue;
+                }
+                logUpstreamHttpError(err, {
                     method: 'POST',
                     url,
-                    headers: sanitizeHeaders(headers),
-                    data: body,
+                    requestUrl: url,
+                    requestHeaders: isGenerateToken ? headers : undefined,
+                    requestData: isGenerateToken ? body : undefined,
+                    includeOutboundRequest: isGenerateToken,
                 });
+                throw err;
             }
-
-            const response = await this._dispatchPost(url, body, headers);
-            return {
-                status: (response && response.status) || 202,
-                requestId: headers['REQUEST-ID'],
-                timestamp: headers.TIMESTAMP,
-                url,
-                headers,
-                data: response ? response.data : null,
-            };
-        } catch (err) {
-            logUpstreamHttpError(err, {
-                method: 'POST',
-                url,
-                requestUrl: url,
-                requestHeaders: isGenerateToken ? headers : undefined,
-                requestData: isGenerateToken ? body : undefined,
-                includeOutboundRequest: isGenerateToken,
-            });
-            throw err;
         }
     }
 
@@ -337,7 +370,7 @@ class HipGatewayAdapter {
     }
 
     async generateLinkToken({ hipId, body, requestId, timestamp }) {
-        if (isMockLinkTokenEnabled()) {
+        if (isMockLinkTokenEnabled(this.config)) {
             return this._mockGatewayPost({
                 path: HIP_V3_PATHS.GENERATE_LINK_TOKEN,
                 hipId,
@@ -368,7 +401,7 @@ class HipGatewayAdapter {
         if (!linkToken || typeof linkToken !== 'string' || !linkToken.trim()) {
             throw new Error("'linkToken' (X-LINK-TOKEN) is required for linkCareContext");
         }
-        if (isMockCareContextLinkEnabled()) {
+        if (isMockCareContextLinkEnabled(this.config)) {
             return this._mockGatewayPost({
                 path: HIP_V3_PATHS.LINK_CARE_CONTEXT,
                 hipId,

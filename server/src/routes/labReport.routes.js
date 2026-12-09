@@ -1080,13 +1080,18 @@ router.post('/:id/release', verifyApprovalPermission, async (req, res) => {
 
     await report.save();
 
-    if (report.userId) {
+    const releaseClinicPatientId = report.clinicPatientId
+      || (typeof report.get === 'function' ? report.get('clinicPatientId') : null);
+    const hookPatientId = releaseClinicPatientId || report.userId || null;
+    const hookPatientModel = releaseClinicPatientId ? 'ClinicPatient' : 'User';
+
+    if (hookPatientId) {
       void hipAutoHook.onLabReportReleased({
         hospitalId: report.hospitalId || req.hospitalId,
         labReportId: report._id,
         reportNumber: report.reportNumber,
-        patientId: report.userId,
-        patientModel: 'User',
+        patientId: hookPatientId,
+        patientModel: hookPatientModel,
         recordDate: report.releasedAt || new Date(),
       }).catch(() => {});
     }

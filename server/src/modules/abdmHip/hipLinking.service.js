@@ -231,7 +231,21 @@ function createHipLinkingService({
                 { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, status: 'READY' },
                 { issuedAt: -1, updatedAt: -1 }
             );
-            if (existingToken && typeof existingToken.isUsable === 'function' && existingToken.isUsable()) {
+            const existingNotExpired = Boolean(
+                existingToken && (!existingToken.expiresAt || new Date(existingToken.expiresAt).getTime() > Date.now())
+            );
+            const mockTokenReusable = Boolean(
+                isMockLinkTokenEnabled(config) &&
+                existingToken &&
+                existingToken.status === 'READY' &&
+                existingNotExpired &&
+                existingToken.tokenHash
+            );
+            const existingUsable = Boolean(
+                existingToken &&
+                ((typeof existingToken.isUsable === 'function' && existingToken.isUsable()) || mockTokenReusable)
+            );
+            if (existingUsable) {
                 return {
                     reused: true,
                     status: 'READY',
@@ -254,7 +268,7 @@ function createHipLinkingService({
 
         const requestId = idGenerator();
 
-        if (isMockLinkTokenEnabled()) {
+        if (isMockLinkTokenEnabled(config)) {
             const mockTtlDays = Number(HipLinkToken.DEFAULT_LINK_TOKEN_TTL_DAYS) || 180;
             const mockTtlMs = Number(HipLinkToken.DEFAULT_LINK_TOKEN_TTL_MS) || (mockTtlDays * 24 * 60 * 60 * 1000);
             const issuedAt = new Date();
@@ -464,7 +478,22 @@ function createHipLinkingService({
             { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, status: 'READY' },
             { issuedAt: -1, updatedAt: -1 }
         );
-        if (!tokenDoc || !tokenDoc.isUsable()) {
+        const mockCareContextLink = isMockCareContextLinkEnabled(config);
+        const tokenNotExpired = Boolean(
+            tokenDoc && (!tokenDoc.expiresAt || new Date(tokenDoc.expiresAt).getTime() > Date.now())
+        );
+        const mockUsable = Boolean(
+            mockCareContextLink &&
+            tokenDoc &&
+            tokenDoc.status === 'READY' &&
+            tokenNotExpired &&
+            tokenDoc.tokenHash
+        );
+        const standardUsable = Boolean(
+            tokenDoc && typeof tokenDoc.isUsable === 'function' && tokenDoc.isUsable()
+        );
+
+        if (!tokenDoc || (!standardUsable && !mockUsable)) {
             throw createServiceError(
                 'Valid ABDM link token is required before linking care contexts; invoke generateLinkToken first',
                 409,
@@ -472,7 +501,10 @@ function createHipLinkingService({
             );
         }
 
-        const decryptedLinkToken = tokenDoc.decryptLinkToken();
+        let decryptedLinkToken = standardUsable ? tokenDoc.decryptLinkToken() : null;
+        if (!decryptedLinkToken && mockUsable) {
+            decryptedLinkToken = `mock-abdm-link-token-${tokenDoc.requestId || 'local'}`;
+        }
         if (!decryptedLinkToken) {
             throw createServiceError('Unable to decrypt ABDM link token', 409, 'LINK_TOKEN_REQUIRED');
         }
@@ -508,7 +540,7 @@ function createHipLinkingService({
         const requestId = idGenerator();
         const sentRefs = contexts.map((c) => c.referenceNumber);
 
-        if (isMockCareContextLinkEnabled()) {
+        if (isMockCareContextLinkEnabled(config)) {
             const now = new Date();
             await HipCareContext.updateMany(
                 { hospitalId, referenceNumber: { $in: sentRefs } },

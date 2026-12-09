@@ -4,6 +4,7 @@ const defaultLinkingService = require('./hipLinking.service');
 const defaultDataFlowService = require('./hipDataFlow.service');
 const defaultFhirBuilder = require('./hipFhirBuilder.service');
 const defaultPatientResolver = require('./hipPatientResolver.service');
+const { isMockLinkTokenEnabled } = require('./hipGateway.adapter');
 
 const DENIED_ROLE_COMPACTS = new Set([
     'accountant', 'pharmacist', 'pharmacy', 'lab', 'labadmin', 'labmanager',
@@ -275,11 +276,18 @@ function createAbdmHipController({
                 });
             }
 
+            const mockUsable = Boolean(
+                isMockLinkTokenEnabled() &&
+                tokenDoc.status === 'READY' &&
+                tokenDoc.tokenHash &&
+                (!tokenDoc.expiresAt || new Date(tokenDoc.expiresAt).getTime() > Date.now())
+            );
+
             return res.json({
                 success: true,
                 data: {
                     status: tokenDoc.status || 'NOT_REQUESTED',
-                    isUsable: typeof tokenDoc.isUsable === 'function' ? tokenDoc.isUsable() : false,
+                    isUsable: (typeof tokenDoc.isUsable === 'function' ? tokenDoc.isUsable() : false) || mockUsable,
                     abhaAddress: tokenDoc.abhaAddress || null,
                     requestId: tokenDoc.requestId || null,
                     issuedAt: tokenDoc.issuedAt || null,
@@ -600,6 +608,16 @@ function createAbdmHipController({
                 hospitalId: req.effectiveHospitalId,
                 transactionId: job.transactionId,
             });
+
+            if (result && result.errorCode === 'ABDM_DATA_PUSH_DISABLED') {
+                return res.status(503).json({
+                    success: false,
+                    code: result.errorCode,
+                    message: result.message,
+                    transactionId: job.transactionId,
+                    data: result,
+                });
+            }
 
             return res.status(200).json({
                 success: true,
