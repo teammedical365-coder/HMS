@@ -327,7 +327,7 @@ class HipGatewayAdapter {
         }
     }
 
-    _mockGatewayPost({ path, hipId, linkToken = null, body, requestId, timestamp, validator, note, mockData }) {
+    _mockGatewayPost({ path, hipId, linkToken = null, body, requestId, timestamp, validator, omitHipIdHeader = false, note, mockData }) {
         const url = this._gatewayUrl(path);
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
             throw new Error('Gateway request body must be a non-null object');
@@ -343,6 +343,7 @@ class HipGatewayAdapter {
             requestId,
             timestamp,
             linkToken,
+            omitHipIdHeader,
         });
 
         console.log(
@@ -456,6 +457,40 @@ class HipGatewayAdapter {
     }
 
     async sendSmsNotify({ hipId, body, requestId, timestamp }) {
+        const validateSmsNotifyPayload = (payload) => {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                throw new Error('sendSmsNotify requires an object payload');
+            }
+            const n = payload.notification;
+            if (!n || typeof n !== 'object' || Array.isArray(n)) {
+                throw new Error("sendSmsNotify requires a 'notification' payload object");
+            }
+            if (!n.phoneNo || typeof n.phoneNo !== 'string' || !n.phoneNo.trim()) {
+                throw new Error('sendSmsNotify requires notification.phoneNo');
+            }
+            if (!n.hip || typeof n.hip.id !== 'string' || !n.hip.id.trim()) {
+                throw new Error('sendSmsNotify requires notification.hip.id');
+            }
+            if (Object.prototype.hasOwnProperty.call(n, 'careContextInfo') ||
+                Object.prototype.hasOwnProperty.call(n, 'receiverName')) {
+                throw new Error('HIE-CM v3 sms/notify2 must not include legacy receiverName or careContextInfo fields');
+            }
+        };
+
+        if (isMockLinkTokenEnabled(this.config)) {
+            return this._mockGatewayPost({
+                path: HIP_V3_PATHS.SMS_NOTIFY,
+                hipId,
+                body,
+                requestId,
+                timestamp,
+                omitHipIdHeader: true,
+                validator: validateSmsNotifyPayload,
+                note: 'Local development mock sms/notify2 response (ABDM_MOCK_LINK_TOKEN=true); outbound HTTP call skipped.',
+                mockData: { status: 'MOCK_ACKNOWLEDGED', mocked: true },
+            });
+        }
+
         return this._sendGatewayPost({
             path: HIP_V3_PATHS.SMS_NOTIFY,
             hipId,
@@ -463,25 +498,7 @@ class HipGatewayAdapter {
             requestId,
             timestamp,
             omitHipIdHeader: true,
-            validator: (payload) => {
-                if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-                    throw new Error('sendSmsNotify requires an object payload');
-                }
-                const n = payload.notification;
-                if (!n || typeof n !== 'object' || Array.isArray(n)) {
-                    throw new Error("sendSmsNotify requires a 'notification' payload object");
-                }
-                if (!n.phoneNo || typeof n.phoneNo !== 'string' || !n.phoneNo.trim()) {
-                    throw new Error('sendSmsNotify requires notification.phoneNo');
-                }
-                if (!n.hip || typeof n.hip.id !== 'string' || !n.hip.id.trim()) {
-                    throw new Error('sendSmsNotify requires notification.hip.id');
-                }
-                if (Object.prototype.hasOwnProperty.call(n, 'careContextInfo') ||
-                    Object.prototype.hasOwnProperty.call(n, 'receiverName')) {
-                    throw new Error('HIE-CM v3 sms/notify2 must not include legacy receiverName or careContextInfo fields');
-                }
-            },
+            validator: validateSmsNotifyPayload,
         });
     }
 

@@ -1,14 +1,26 @@
 import React, { useState, useEffect } from 'react';
 import toast from 'react-hot-toast';
-import { FiMessageSquare, FiSend, FiX, FiClock } from 'react-icons/fi';
+import { FiMessageSquare, FiSend, FiX, FiClock, FiCheckCircle } from 'react-icons/fi';
 import { sendPatientSmsDeepLink } from '../../../utils/abdmHipApi';
 import './AbdmHip.css';
 
-const maskPhoneDisplay = (raw) => {
-    const digits = String(raw || '').replace(/\D/g, '').slice(-10);
-    if (!digits) return null;
-    return `******${digits.slice(-4)}`;
+const extractPhone10 = (raw) => {
+    let digits = String(raw || '').replace(/\D/g, '');
+    if (digits.length === 12 && digits.startsWith('91')) {
+        digits = digits.slice(2);
+    } else if (digits.length === 11 && digits.startsWith('0')) {
+        digits = digits.slice(1);
+    }
+    return digits.slice(0, 10);
 };
+
+const maskPhoneDisplay = (raw) => {
+    const digits = extractPhone10(raw);
+    if (!digits) return null;
+    return `${'*'.repeat(Math.max(0, digits.length - 4))}${digits.slice(-4)}`;
+};
+
+const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
 
 const HipSmsDeepLinkModal = ({
     isOpen,
@@ -22,6 +34,9 @@ const HipSmsDeepLinkModal = ({
     const [careContextInfo, setCareContextInfo] = useState(
         defaultCareContextInfo || 'Medical Records Available'
     );
+    const [phoneNo, setPhoneNo] = useState(() =>
+        extractPhone10(patient?.phone || patient?.mobile || patient?.abdm?.abhaMobile || '')
+    );
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState('');
     const [queuedResult, setQueuedResult] = useState(null);
@@ -29,15 +44,21 @@ const HipSmsDeepLinkModal = ({
     useEffect(() => {
         if (isOpen) {
             setCareContextInfo(defaultCareContextInfo || 'Medical Records Available');
+            setPhoneNo(extractPhone10(patient?.phone || patient?.mobile || patient?.abdm?.abhaMobile || ''));
             setError('');
             setQueuedResult(null);
         }
-    }, [isOpen, defaultCareContextInfo]);
+    }, [isOpen, defaultCareContextInfo, patient]);
 
     if (!isOpen) return null;
 
     const patientName = patient?.name || patient?.fullName || 'Patient';
-    const maskedMobile = maskPhoneDisplay(patient?.phone || patient?.mobile);
+    const maskedMobile = maskPhoneDisplay(phoneNo || patient?.phone || patient?.mobile || patient?.abdm?.abhaMobile);
+    const isPhoneValid = INDIAN_MOBILE_RE.test(String(phoneNo || '').trim());
+
+    const handlePhoneChange = (e) => {
+        setPhoneNo(extractPhone10(e.target.value));
+    };
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -46,15 +67,25 @@ const HipSmsDeepLinkModal = ({
             setError('Care context description is required for SMS invitation.');
             return;
         }
+        const cleanPhone = String(phoneNo || '').replace(/\D/g, '');
+        if (!INDIAN_MOBILE_RE.test(cleanPhone)) {
+            setError('Please enter a valid 10-digit Indian mobile number starting with 6-9.');
+            return;
+        }
         setSubmitting(true);
         setError('');
         try {
             const res = await sendPatientSmsDeepLink(patientId, {
                 patientModel,
                 careContextInfo: trimmed,
+                phoneNo: cleanPhone,
             });
             setQueuedResult(res);
-            toast.success('SMS deep-link queued — awaiting ABDM delivery callback');
+            if (res?.mocked) {
+                toast.success(res.message || 'SMS deep-link queued (Local Mock Mode)');
+            } else {
+                toast.success('SMS deep-link queued — awaiting ABDM delivery callback');
+            }
             if (typeof onSent === 'function') {
                 onSent(res);
             }
@@ -105,8 +136,29 @@ const HipSmsDeepLinkModal = ({
                         </p>
 
                         <div className="abdm-hip-field">
+                            <label htmlFor="abdm-hip-sms-phone" className="abdm-hip-label">
+                                Patient Mobile Number (+91, 10 digits)
+                            </label>
+                            <input
+                                id="abdm-hip-sms-phone"
+                                type="tel"
+                                inputMode="numeric"
+                                className="abdm-hip-input abdm-hip-mono"
+                                value={phoneNo}
+                                onChange={handlePhoneChange}
+                                placeholder="e.g., 9876543210"
+                                disabled={submitting}
+                            />
+                            <span className="abdm-hip-muted">
+                                {isPhoneValid
+                                    ? `Will send +91${phoneNo} to ABDM Gateway`
+                                    : 'Enter a valid 10-digit Indian mobile number starting with 6-9'}
+                            </span>
+                        </div>
+
+                        <div className="abdm-hip-field">
                             <label htmlFor="abdm-hip-sms-info" className="abdm-hip-label">
-                                Care Context Summary (max 120 chars)
+                                Care Context Summary (local audit note, max 120 chars)
                             </label>
                             <input
                                 id="abdm-hip-sms-info"
@@ -119,20 +171,27 @@ const HipSmsDeepLinkModal = ({
                                 disabled={submitting}
                             />
                             <span className="abdm-hip-muted">
-                                {careContextInfo.length}/120 characters
+                                {careContextInfo.length}/120 characters (recorded in facility audit log)
                             </span>
                         </div>
 
                         {error && <div className="abdm-hip-error-box">{error}</div>}
 
                         {queuedResult && (
-                            <div className="abdm-hip-banner abdm-hip-banner--pending">
+                            <div className={`abdm-hip-banner ${queuedResult.mocked ? 'abdm-hip-banner--ready' : 'abdm-hip-banner--pending'}`}>
                                 <div className="abdm-hip-stack" style={{ gap: 6, width: '100%' }}>
                                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                                        <span className="abdm-hip-pill abdm-hip-pill--amber">
-                                            <FiClock size={12} />
-                                            Queued / Pending Callback
-                                        </span>
+                                        {queuedResult.mocked ? (
+                                            <span className="abdm-hip-pill abdm-hip-pill--green">
+                                                <FiCheckCircle size={12} />
+                                                Acknowledged (Local Mock Mode)
+                                            </span>
+                                        ) : (
+                                            <span className="abdm-hip-pill abdm-hip-pill--amber">
+                                                <FiClock size={12} />
+                                                Queued / Pending Callback
+                                            </span>
+                                        )}
                                         {queuedResult.phoneNoMasked && (
                                             <span className="abdm-hip-mono">
                                                 Target: {queuedResult.phoneNoMasked}
@@ -143,7 +202,9 @@ const HipSmsDeepLinkModal = ({
                                         Request ID: <span className="abdm-hip-mono">{queuedResult.requestId || '—'}</span>
                                     </div>
                                     <div className="abdm-hip-muted">
-                                        Gateway accepted (HTTP 202). Final delivery status arrives asynchronously on <span className="abdm-hip-mono">/patients/sms/on-notify</span>.
+                                        {queuedResult.mocked
+                                            ? (queuedResult.message || 'SMS deep-link queued (Local Mock Mode)')
+                                            : <>Gateway accepted (HTTP 202). Final delivery status arrives asynchronously on <span className="abdm-hip-mono">/patients/sms/on-notify</span>.</>}
                                     </div>
                                 </div>
                             </div>
@@ -161,7 +222,7 @@ const HipSmsDeepLinkModal = ({
                         <button
                             type="submit"
                             className="abdm-hip-btn abdm-hip-btn--primary"
-                            disabled={submitting || !careContextInfo.trim()}
+                            disabled={submitting || !careContextInfo.trim() || !isPhoneValid}
                         >
                             <FiSend size={14} />
                             {submitting ? 'Queuing SMS...' : 'Send Deep-Link SMS'}

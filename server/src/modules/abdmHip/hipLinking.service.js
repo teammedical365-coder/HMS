@@ -61,6 +61,31 @@ function maskMobileLast4(phone10) {
     return `${'*'.repeat(Math.max(0, clean.length - 4))}${clean.slice(-4)}`;
 }
 
+function normalizeIndianMobile10(rawPhone) {
+    let digits = String(rawPhone === undefined || rawPhone === null ? '' : rawPhone).replace(/\D/g, '');
+    if (digits.length === 12 && digits.startsWith('91')) {
+        digits = digits.slice(2);
+    } else if (digits.length === 11 && digits.startsWith('0')) {
+        digits = digits.slice(1);
+    }
+    return /^[6-9]\d{9}$/.test(digits) ? digits : null;
+}
+
+function extractGatewayErrorMessage(err) {
+    if (!err) return null;
+    const d = err.response && err.response.data;
+    if (d && typeof d === 'object') {
+        const msg = (d.error && (typeof d.error === 'string' ? d.error : d.error.message))
+            || d.message
+            || d.description
+            || (Array.isArray(d.details) && d.details[0] && (d.details[0].message || d.details[0].description));
+        if (msg) return String(msg);
+    } else if (typeof d === 'string' && d.trim()) {
+        return d.trim();
+    }
+    return err.message ? String(err.message) : null;
+}
+
 async function execOne(model, query, sortObj = null) {
     if (!model || typeof model.findOne !== 'function') return null;
     let q = model.findOne(query);
@@ -864,7 +889,7 @@ function createHipLinkingService({
     /**
      * Step 7A: Trigger ABDM SMS deep-link invitation (`POST /hip/v3/link/patient/links/sms/notify2`).
      */
-    async function sendSmsDeepLink({ hospitalId, patientId, patientModel = 'User', careContextInfo } = {}) {
+    async function sendSmsDeepLink({ hospitalId, patientId, patientModel = 'User', careContextInfo, phoneNo = null, mobile = null } = {}) {
         if (!hospitalId || !patientId) {
             throw createServiceError('hospitalId and patientId are required', 400, 'VALIDATION_ERROR');
         }
@@ -879,9 +904,19 @@ function createHipLinkingService({
             throw createServiceError('Patient not found within this facility', 404, 'PATIENT_NOT_FOUND');
         }
 
-        const phone10 = String(patient.phone || '').replace(/\D/g, '').slice(-10);
-        if (phone10.length !== 10) {
-            throw createServiceError('Valid 10-digit patient mobile number is required for SMS deep link', 400, 'PHONE_REQUIRED');
+        const overrideRaw = (phoneNo !== undefined && phoneNo !== null && String(phoneNo).trim() !== '')
+            ? phoneNo
+            : mobile;
+        const rawPhone = (overrideRaw !== undefined && overrideRaw !== null && String(overrideRaw).trim() !== '')
+            ? overrideRaw
+            : patient.phone;
+        const phone10 = normalizeIndianMobile10(rawPhone);
+        if (!phone10) {
+            throw createServiceError(
+                'Valid 10-digit Indian patient mobile number is required for SMS deep link',
+                400,
+                'PHONE_REQUIRED'
+            );
         }
 
         const phoneE164 = `+91${phone10}`;
@@ -890,6 +925,46 @@ function createHipLinkingService({
         const requestId = idGenerator();
 
         const { HipSmsNotification } = getModels();
+
+        if (isMockLinkTokenEnabled(config)) {
+            const now = new Date();
+            await HipSmsNotification.create({
+                hospitalId,
+                hipId: hospital.abdm.hipId,
+                patientId: patient.patientId,
+                patientModel: patient.patientModel,
+                requestId,
+                phoneNoMasked,
+                careContextInfo: safeCareContextInfo,
+                status: 'ACKNOWLEDGED',
+                error: { code: null, message: null },
+                notifiedAt: now,
+            });
+
+            console.log(
+                '[ABDM-HIP SmsDeepLink] [MOCK MODE] Skipping outbound ABDM Sandbox sms/notify2 call (ABDM_MOCK_LINK_TOKEN=true, NODE_ENV=%s)',
+                String(process.env.NODE_ENV || 'development'),
+                {
+                    hospitalId: String(hospitalId),
+                    hipId: hospital.abdm.hipId,
+                    patientId: String(patient.patientId),
+                    patientModel: patient.patientModel,
+                    requestId,
+                    phoneNoMasked,
+                    mocked: true,
+                }
+            );
+
+            return {
+                accepted: true,
+                mocked: true,
+                requestId,
+                status: 'ACKNOWLEDGED',
+                phoneNoMasked,
+                message: 'SMS deep-link queued (Local Mock Mode)',
+            };
+        }
+
         const smsDoc = await HipSmsNotification.create({
             hospitalId,
             hipId: hospital.abdm.hipId,
@@ -902,19 +977,55 @@ function createHipLinkingService({
             notifiedAt: new Date(),
         });
 
-        await gateway.sendSmsNotify({
-            hipId: hospital.abdm.hipId,
-            requestId,
-            body: {
-                notification: {
-                    phoneNo: phoneE164,
-                    hip: {
-                        id: hospital.abdm.hipId,
-                        name: hospital.name,
+        let gwRes = null;
+        try {
+            gwRes = await gateway.sendSmsNotify({
+                hipId: hospital.abdm.hipId,
+                requestId,
+                body: {
+                    notification: {
+                        phoneNo: phoneE164,
+                        hip: {
+                            id: hospital.abdm.hipId,
+                            name: hospital.name,
+                        },
                     },
                 },
-            },
-        });
+            });
+        } catch (gwErr) {
+            const d = gwErr && gwErr.response && gwErr.response.data;
+            const errCode = (d && typeof d === 'object' && ((d.error && d.error.code) || d.code))
+                || (gwErr && (gwErr.abdmCode || gwErr.code))
+                || 'ABDM_GATEWAY_ERROR';
+            const errMsg = extractGatewayErrorMessage(gwErr) || 'SMS deep-link gateway request failed';
+            smsDoc.status = 'FAILED';
+            smsDoc.error = {
+                code: String(errCode).slice(0, 64),
+                message: String(errMsg).slice(0, 300),
+            };
+            smsDoc.notifiedAt = new Date();
+            try {
+                await smsDoc.save();
+            } catch (_) {
+                // Preserve original gateway error if DB status update fails
+            }
+            throw gwErr;
+        }
+
+        if (gwRes && gwRes.mocked) {
+            smsDoc.status = 'ACKNOWLEDGED';
+            smsDoc.error = { code: null, message: null };
+            smsDoc.notifiedAt = new Date();
+            await smsDoc.save();
+            return {
+                accepted: true,
+                mocked: true,
+                requestId,
+                status: 'ACKNOWLEDGED',
+                phoneNoMasked,
+                message: 'SMS deep-link queued (Local Mock Mode)',
+            };
+        }
 
         return {
             accepted: true,

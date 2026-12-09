@@ -64,12 +64,16 @@ export const notifyCareContextUpdated = async (referenceNumber, payload = {}) =>
 
 export const sendPatientSmsDeepLink = async (
     patientId,
-    { patientModel = 'User', careContextInfo } = {}
+    { patientModel = 'User', careContextInfo, phoneNo } = {}
 ) => {
-    const res = await apiClient.post(`${BASE}/patients/${patientId}/sms-notify`, {
+    const body = {
         patientModel,
         careContextInfo,
-    });
+    };
+    if (phoneNo && String(phoneNo).trim()) {
+        body.phoneNo = String(phoneNo).trim();
+    }
+    const res = await apiClient.post(`${BASE}/patients/${patientId}/sms-notify`, body);
     return res.data;
 };
 

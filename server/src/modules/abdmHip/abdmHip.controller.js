@@ -302,6 +302,45 @@ function createAbdmHipController({
         }
     }
 
+    const sendHipUpstreamError = (res, err, contextLabel) => {
+        if (err && (err.response || err.abdmDiagnostics) && !err._abdmHipUpstreamLogged) {
+            const upstreamHeaders = err.response ? err.response.headers : undefined;
+            const upstreamData = err.response ? err.response.data : err.abdmDetails;
+            let dataJson = upstreamData;
+            if (upstreamData !== undefined && upstreamData !== null && typeof upstreamData !== 'string') {
+                try {
+                    dataJson = JSON.stringify(upstreamData);
+                } catch (_) {
+                    dataJson = String(upstreamData);
+                }
+            }
+            console.error(`[ABDM-HIP ${contextLabel}] Upstream ABDM HTTP error:`, {
+                method: (err.config && err.config.method ? String(err.config.method).toUpperCase() : null)
+                    || (err.abdmDiagnostics && err.abdmDiagnostics.method)
+                    || 'POST',
+                url: (err.config && err.config.url)
+                    || (err.abdmDiagnostics && err.abdmDiagnostics.url)
+                    || undefined,
+                message: err.message,
+                status: err.response ? err.response.status : err.status,
+                headers: upstreamHeaders,
+                data: upstreamData,
+                dataJson,
+            });
+        }
+
+        const errorBody = {
+            success: false,
+            code: err.code || 'HIP_ERROR',
+            message: err.message,
+        };
+        const abdmStatus = err?.response?.status ?? (err?.abdmDiagnostics ? err.status : undefined);
+        const abdmError = err?.response?.data ?? err?.abdmDetails;
+        if (abdmStatus !== undefined) errorBody.abdmStatus = abdmStatus;
+        if (abdmError !== undefined) errorBody.abdmError = abdmError;
+        return res.status(resolveHttpErrorStatus(err)).json(errorBody);
+    };
+
     async function generateLinkToken(req, res) {
         try {
             const { patientId } = req.params;
@@ -323,42 +362,7 @@ function createAbdmHipController({
                 ...result,
             });
         } catch (err) {
-            if (err && (err.response || err.abdmDiagnostics) && !err._abdmHipUpstreamLogged) {
-                const upstreamHeaders = err.response ? err.response.headers : undefined;
-                const upstreamData = err.response ? err.response.data : err.abdmDetails;
-                let dataJson = upstreamData;
-                if (upstreamData !== undefined && upstreamData !== null && typeof upstreamData !== 'string') {
-                    try {
-                        dataJson = JSON.stringify(upstreamData);
-                    } catch (_) {
-                        dataJson = String(upstreamData);
-                    }
-                }
-                console.error('[ABDM-HIP link-token/generate] Upstream ABDM HTTP error:', {
-                    method: (err.config && err.config.method ? String(err.config.method).toUpperCase() : null)
-                        || (err.abdmDiagnostics && err.abdmDiagnostics.method)
-                        || 'POST',
-                    url: (err.config && err.config.url)
-                        || (err.abdmDiagnostics && err.abdmDiagnostics.url)
-                        || undefined,
-                    message: err.message,
-                    status: err.response ? err.response.status : err.status,
-                    headers: upstreamHeaders,
-                    data: upstreamData,
-                    dataJson,
-                });
-            }
-
-            const errorBody = {
-                success: false,
-                code: err.code || 'HIP_ERROR',
-                message: err.message,
-            };
-            const abdmStatus = err?.response?.status ?? (err?.abdmDiagnostics ? err.status : undefined);
-            const abdmError = err?.response?.data ?? err?.abdmDetails;
-            if (abdmStatus !== undefined) errorBody.abdmStatus = abdmStatus;
-            if (abdmError !== undefined) errorBody.abdmError = abdmError;
-            return res.status(resolveHttpErrorStatus(err)).json(errorBody);
+            return sendHipUpstreamError(res, err, 'link-token/generate');
         }
     }
 
@@ -427,17 +431,19 @@ function createAbdmHipController({
             }
             const patientModel = resolvePatientModel((req.body && req.body.patientModel) || req.query.patientModel);
             const careContextInfo = (req.body && req.body.careContextInfo) || '';
+            const phoneNo = req.body && (req.body.phoneNo ?? req.body.mobile ?? req.body.phone);
 
             const result = await linkingService.sendSmsDeepLink({
                 hospitalId: req.effectiveHospitalId,
                 patientId,
                 patientModel,
                 careContextInfo,
+                phoneNo,
             });
 
-            return res.status(202).json({ success: true, ...result });
+            return res.status(result && result.mocked ? 200 : 202).json({ success: true, ...result });
         } catch (err) {
-            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+            return sendHipUpstreamError(res, err, 'sms-notify');
         }
     }
 

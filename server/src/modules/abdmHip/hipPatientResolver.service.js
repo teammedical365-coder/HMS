@@ -115,7 +115,7 @@ function normalizePatientRecord(doc, { hospitalId, patientModel }) {
         gender: normalizeGender(abdm.abhaGender || doc.gender),
         yearOfBirth: extractYearOfBirth(dobRaw, abdm.abhaYearOfBirth, doc.age),
         dob: dobRaw,
-        phone: last10(doc.phone || abdm.abhaMobile),
+        phone: last10(doc.phone || doc.mobile || abdm.abhaMobile),
         abhaNumber: abdm.abhaNumber || null,
         abhaAddress: abdm.abhaAddress ? String(abdm.abhaAddress).toLowerCase() : null,
         abhaVerified: Boolean(abdm.isVerified),

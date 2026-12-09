@@ -2255,4 +2255,236 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
         assert.match(panelSrc, /else if \(res\?\.mocked\)/);
         assert.match(panelSrc, /Local Mock Mode/);
     });
+
+    it('Fix 18: Send SMS Deep-Link supports doc.mobile fallback, phoneNo override, Indian mobile validation, FAILED status on gateway error, and abdmStatus/abdmError diagnostics', async () => {
+        const savedMock = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const savedAbdmEnv = process.env.ABDM_ENV;
+
+        try {
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            process.env.NODE_ENV = 'test';
+            process.env.ABDM_ENV = 'sandbox';
+
+            const hospId = oid();
+            const mobileOnlyUserId = oid();
+            const invalidPhoneUserId = oid();
+
+            const localModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+
+            const resolver = createPatientResolver({
+                models: {
+                    Hospital: createStaticModel([{ _id: hospId, name: 'Apollo Care Hospital', isActive: true, abdm: { enabled: true, hipId: 'HFR-SMS-01' } }]),
+                    User: createStaticModel([
+                        { _id: mobileOnlyUserId, hospitalId: hospId, name: 'Mobile Only Patient', mobile: '9876501234', gender: 'M', dob: '1991-05-12', isActive: true, abdm: {} },
+                        { _id: invalidPhoneUserId, hospitalId: hospId, name: 'Bad Phone Patient', phone: '1234567890', gender: 'F', dob: '1994-06-01', isActive: true, abdm: {} },
+                    ]),
+                    ClinicPatient: createStaticModel([]),
+                },
+            });
+
+            let failGateway = false;
+            const smsCalls = [];
+            const gw = new HipGatewayAdapter({
+                config: { env: 'sandbox', gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'mock-jwt',
+                httpClient: async (reqCfg) => {
+                    smsCalls.push(reqCfg);
+                    if (failGateway) {
+                        const err = new Error('Request failed with status code 400');
+                        err.status = 400;
+                        err.response = {
+                            status: 400,
+                            headers: { 'content-type': 'application/json' },
+                            data: { error: { code: 'ABDM-1101', message: 'Invalid SMS notification request' } },
+                        };
+                        throw err;
+                    }
+                    return { status: 202, data: { status: 'ACCEPTED' } };
+                },
+            });
+
+            const linking = createHipLinkingService({
+                models: localModels,
+                gateway: gw,
+                patientResolver: resolver,
+                config: { env: 'sandbox', xCmId: 'sbx' },
+            });
+            const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+            const ctrl = createAbdmHipController({ linkingService: linking, patientResolver: resolver, models: localModels });
+
+            // 1. doc.mobile fallback works when doc.phone is absent
+            const mobileRes = await linking.sendSmsDeepLink({
+                hospitalId: hospId,
+                patientId: mobileOnlyUserId,
+                careContextInfo: 'OPD Visit Summary',
+            });
+            assert.equal(mobileRes.accepted, true);
+            assert.equal(mobileRes.phoneNoMasked, '******1234');
+            assert.equal(smsCalls.length, 1);
+            assert.equal(smsCalls[0].data.notification.phoneNo, '+919876501234');
+
+            // 2. Controller passes body.phoneNo override (+91 formatted) cleanly
+            const overrideOut = { statusCode: 200, body: null };
+            await ctrl.sendSmsDeepLink({
+                effectiveHospitalId: String(hospId),
+                params: { patientId: String(invalidPhoneUserId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Lab Summary', phoneNo: '+91 98111-22334' },
+            }, {
+                status(c) { overrideOut.statusCode = c; return this; },
+                json(p) { overrideOut.body = p; return overrideOut; },
+            });
+            assert.equal(overrideOut.statusCode, 202);
+            assert.equal(overrideOut.body.success, true);
+            assert.equal(overrideOut.body.phoneNoMasked, '******2334');
+            assert.equal(smsCalls[1].data.notification.phoneNo, '+919811122334');
+
+            // 3. Invalid 10-digit Indian mobile starting with 1-5 or 0 throws 400 PHONE_REQUIRED before gateway
+            const invalidOut = { statusCode: 200, body: null };
+            await ctrl.sendSmsDeepLink({
+                effectiveHospitalId: String(hospId),
+                params: { patientId: String(invalidPhoneUserId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Summary' },
+            }, {
+                status(c) { invalidOut.statusCode = c; return this; },
+                json(p) { invalidOut.body = p; return invalidOut; },
+            });
+            assert.equal(invalidOut.statusCode, 400);
+            assert.equal(invalidOut.body.code, 'PHONE_REQUIRED');
+            assert.equal(smsCalls.length, 2);
+
+            // 4. Gateway HTTP 400 marks HipSmsNotification FAILED (not orphan REQUESTED) & surfaces abdmStatus/abdmError
+            failGateway = true;
+            const gwFailOut = { statusCode: 200, body: null };
+            await ctrl.sendSmsDeepLink({
+                effectiveHospitalId: String(hospId),
+                params: { patientId: String(mobileOnlyUserId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Failure Audit Test', phoneNo: '9876543210' },
+            }, {
+                status(c) { gwFailOut.statusCode = c; return this; },
+                json(p) { gwFailOut.body = p; return gwFailOut; },
+            });
+            assert.equal(gwFailOut.statusCode, 400);
+            assert.equal(gwFailOut.body.success, false);
+            assert.equal(gwFailOut.body.abdmStatus, 400);
+            assert.deepEqual(gwFailOut.body.abdmError, { error: { code: 'ABDM-1101', message: 'Invalid SMS notification request' } });
+
+            const failedDoc = await localModels.HipSmsNotification.findOne({ hospitalId: hospId, phoneNoMasked: '******3210' });
+            assert.ok(failedDoc);
+            assert.equal(failedDoc.status, 'FAILED');
+            assert.equal(failedDoc.error.code, 'ABDM-1101');
+            assert.equal(failedDoc.error.message, 'Invalid SMS notification request');
+        } finally {
+            if (savedMock === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMock;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+            if (savedAbdmEnv === undefined) delete process.env.ABDM_ENV;
+            else process.env.ABDM_ENV = savedAbdmEnv;
+        }
+    });
+
+    it('Fix 19: Send SMS Deep-Link supports non-production mock mode (ACKNOWLEDGED + mocked: true) & frontend modal sends phoneNo', async () => {
+        const path = require('path');
+        const fs = require('fs');
+        const savedMock = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const savedAbdmEnv = process.env.ABDM_ENV;
+
+        try {
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.NODE_ENV = 'development';
+            process.env.ABDM_ENV = 'sandbox';
+
+            const hospId = oid();
+            const userId = oid();
+            const localModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+            const resolver = createPatientResolver({
+                models: {
+                    Hospital: createStaticModel([{ _id: hospId, name: 'Apollo Dev Clinic', isActive: true, abdm: { enabled: true, hipId: 'HFR-MOCK-SMS' } }]),
+                    User: createStaticModel([{ _id: userId, hospitalId: hospId, name: 'Mock SMS Patient', phone: '9876543210', gender: 'F', dob: '1992-01-01', isActive: true, abdm: {} }]),
+                    ClinicPatient: createStaticModel([]),
+                },
+            });
+            const gw = new HipGatewayAdapter({
+                config: { env: 'sandbox', gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'mock-jwt',
+                httpClient: async () => { throw new Error('Should never hit network in SMS mock mode'); },
+            });
+
+            // Direct adapter mock check omits X-HIP-ID
+            const gwMockRes = await gw.sendSmsNotify({
+                hipId: 'HFR-MOCK-SMS',
+                body: { notification: { phoneNo: '+919876543210', hip: { id: 'HFR-MOCK-SMS', name: 'Apollo Dev Clinic' } } },
+            });
+            assert.equal(gwMockRes.mocked, true);
+            assert.equal('X-HIP-ID' in gwMockRes.headers, false);
+
+            const linking = createHipLinkingService({
+                models: localModels,
+                gateway: gw,
+                patientResolver: resolver,
+                config: { env: 'sandbox', xCmId: 'sbx' },
+            });
+            const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+            const ctrl = createAbdmHipController({ linkingService: linking, patientResolver: resolver, models: localModels });
+
+            const out = { statusCode: 200, body: null };
+            await ctrl.sendSmsDeepLink({
+                effectiveHospitalId: String(hospId),
+                params: { patientId: String(userId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Mock OPD Visit', phoneNo: '9876543210' },
+            }, {
+                status(c) { out.statusCode = c; return this; },
+                json(p) { out.body = p; return out; },
+            });
+
+            assert.equal(out.statusCode, 200);
+            assert.equal(out.body.success, true);
+            assert.equal(out.body.mocked, true);
+            assert.equal(out.body.status, 'ACKNOWLEDGED');
+            assert.equal(out.body.message, 'SMS deep-link queued (Local Mock Mode)');
+
+            const stored = await localModels.HipSmsNotification.findOne({ hospitalId: hospId, requestId: out.body.requestId });
+            assert.ok(stored);
+            assert.equal(stored.status, 'ACKNOWLEDGED');
+
+            // Production guard: never mocks when ABDM_ENV=production or NODE_ENV=production
+            process.env.ABDM_ENV = 'production';
+            await assert.rejects(
+                () => gw.sendSmsNotify({
+                    hipId: 'HFR-MOCK-SMS',
+                    body: { notification: { phoneNo: '+919876543210', hip: { id: 'HFR-MOCK-SMS', name: 'Apollo Dev Clinic' } } },
+                }),
+                /Should never hit network in SMS mock mode|No gateway tokenProvider/
+            );
+
+            // Frontend API & modal check
+            const apiSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/utils/abdmHipApi.js'), 'utf8');
+            const modalSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/components/abdm/hip/HipSmsDeepLinkModal.jsx'), 'utf8');
+            assert.match(apiSrc, /body\.phoneNo = String\(phoneNo\)\.trim\(\)/);
+            assert.match(modalSrc, /\^\[6-9\]\\d\{9\}\$/);
+            assert.match(modalSrc, /phoneNo: cleanPhone/);
+            assert.match(modalSrc, /if \(res\?\.mocked\)/);
+        } finally {
+            if (savedMock === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMock;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+            if (savedAbdmEnv === undefined) delete process.env.ABDM_ENV;
+            else process.env.ABDM_ENV = savedAbdmEnv;
+        }
+    });
 });
