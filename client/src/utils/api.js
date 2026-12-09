@@ -1624,15 +1624,31 @@ export const revenueAPI = {
 };
 
 // Patient Auth Client (Keeps Patient Auth Separate from Staff Auth)
-const patientApiClient = axios.create({
+export const patientApiClient = axios.create({
     baseURL: baseURL,
+    timeout: 25000,
     headers: { 'Content-Type': 'application/json' },
 });
 
 patientApiClient.interceptors.request.use(
     (config) => {
-        const token = localStorage.getItem('patientToken');
-        if (token) config.headers.Authorization = `Bearer ${token}`;
+        const patientToken = localStorage.getItem('patientToken');
+        if (patientToken) {
+            config.headers.Authorization = `Bearer ${patientToken}`;
+            return config;
+        }
+        // Only fall back to primary token if stored 'user' is strictly a patient account (never a staff user)
+        try {
+            const rawUser = localStorage.getItem('user');
+            const parsedUser = rawUser ? JSON.parse(rawUser) : null;
+            const roleStr = String((parsedUser?._roleData?.name || parsedUser?.role) || '').toLowerCase().trim();
+            if (roleStr === 'patient') {
+                const token = localStorage.getItem('token');
+                if (token) config.headers.Authorization = `Bearer ${token}`;
+            }
+        } catch {
+            // Ignore malformed storage and fail closed without Authorization
+        }
         return config;
     },
     (error) => Promise.reject(error)

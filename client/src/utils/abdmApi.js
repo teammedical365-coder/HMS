@@ -1,4 +1,4 @@
-import apiClient, { abdmAPI } from './api';
+import apiClient, { abdmAPI, patientApiClient } from './api';
 
 async function decodeBlobError(err) {
     try {
@@ -177,6 +177,51 @@ export const abdmPhase3API = {
         (await apiClient.put(`/api/abdm/bridge/hospitals/${hospitalId}/hip`, data)).data,
     getFacilityBridgeStatus: async () =>
         (await apiClient.get('/api/abdm/bridge/hospital')).data,
+};
+
+function getM3HttpClient(requestOpts = {}) {
+    if (requestOpts && requestOpts.authScope === 'patient' && patientApiClient) {
+        return patientApiClient;
+    }
+    return apiClient;
+}
+
+export const abdmM3API = {
+    getReadiness: async (params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get('/api/abdm/m3/readiness', { params })).data,
+    listConsents: async (params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get('/api/abdm/m3/consents', { params })).data,
+    createConsent: async (data = {}, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).post('/api/abdm/m3/consents', data, { params })).data,
+    getConsentDetail: async (consentRequestId, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get(`/api/abdm/m3/consents/${encodeURIComponent(consentRequestId)}`, { params })).data,
+    syncConsentStatus: async (consentRequestId, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).post(`/api/abdm/m3/consents/${encodeURIComponent(consentRequestId)}/sync`, {}, { params })).data,
+    fetchArtefact: async (consentId, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).post(`/api/abdm/m3/artefacts/${encodeURIComponent(consentId)}/fetch`, {}, { params })).data,
+    listHealthInfoRequests: async (params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get('/api/abdm/m3/health-info/requests', { params })).data,
+    requestHealthInfo: async (data = {}, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).post('/api/abdm/m3/health-info/request', data, { params })).data,
+    getHealthInfoRequestDetail: async (requestId, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get(`/api/abdm/m3/health-info/requests/${encodeURIComponent(requestId)}`, { params })).data,
+    prepareReceipt: async (transactionId, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).post(`/api/abdm/m3/health-info/requests/${encodeURIComponent(transactionId)}/receipt-prepare`, {}, { params })).data,
+    completeHealthInfoTransfer: async (transactionId, data = {}, params = {}, requestOpts = {}) => {
+        const body = {};
+        if (data && typeof data === 'object' && typeof data.correlationId === 'string' && data.correlationId.trim()) {
+            body.correlationId = data.correlationId.trim();
+        }
+        return (await getM3HttpClient(requestOpts).post(`/api/abdm/m3/health-info/requests/${encodeURIComponent(transactionId)}/complete`, body, { params })).data;
+    },
+    listRecords: async (params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get('/api/abdm/m3/records', { params })).data,
+    getRecordDetail: async (recordId, params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get(`/api/abdm/m3/records/${encodeURIComponent(recordId)}`, { params })).data,
+    purgeExpiredRecords: async (params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).post('/api/abdm/m3/records/purge-expired', {}, { params })).data,
+    listAuditEvents: async (params = {}, requestOpts = {}) =>
+        (await getM3HttpClient(requestOpts).get('/api/abdm/m3/audit-events', { params })).data,
 };
 
 export { abdmAPI };

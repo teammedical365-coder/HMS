@@ -1,11 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useBranding } from '../../context/BrandingContext';
 import { patientAuthAPI, uploadAPI } from '../../utils/api';
+import { canAccessM3HiuSummary, getCurrentAuthUser } from '../../utils/abdmAccess';
 import SlotPicker from '../../components/SlotPicker';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
 import './PatientDashboard.css';
+
+const AbdmHiuDashboard = lazy(() => import('../../components/abdm/m3/AbdmHiuDashboard'));
 
 const PatientDashboard = () => {
     const navigate = useNavigate();
@@ -1023,6 +1026,26 @@ const PatientDashboard = () => {
                         <p>No documents found matching your filter criteria.</p>
                     </div>
                 )}
+
+                {(() => {
+                    const effectiveSelfPatient = profileData?._id
+                        ? profileData
+                        : (patient?.linkedPatientProfileId ? { ...patient, _id: patient.linkedPatientProfileId } : null);
+                    const authSelfUser = getCurrentAuthUser({ context: 'patient', fallbackUser: patient });
+                    if (!effectiveSelfPatient?._id || !authSelfUser || !canAccessM3HiuSummary(authSelfUser)) return null;
+                    return (
+                        <div style={{ marginTop: 20 }}>
+                            <Suspense fallback={<div style={{ padding: 14, color: '#64748b' }}>Loading ABDM external health records...</div>}>
+                                <AbdmHiuDashboard
+                                    patient={effectiveSelfPatient}
+                                    compact={true}
+                                    portalContext="patient"
+                                    authUser={authSelfUser}
+                                />
+                            </Suspense>
+                        </div>
+                    );
+                })()}
             </div>
         );
     };

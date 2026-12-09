@@ -5,6 +5,7 @@ import { Routes, Route, Navigate } from 'react-router-dom';
 import Navbar from '../components/Navbar';
 import DashboardLayout from '../components/layouts/DashboardLayout';
 import ProtectedRoute from '../components/ProtectedRoute';
+import M3HiuRouteGuard from '../components/abdm/m3/M3HiuRouteGuard';
 import LabProtectedRoute from '../components/lab/LabProtectedRoute';
 import PatientProtectedRoute from '../components/PatientProtectedRoute';
 import RouteLoadingFallback from '../components/common/RouteLoadingFallback';
@@ -44,6 +45,7 @@ const RevisitSchedule = lazy(() => import('../pages/opd/RevisitSchedule'));
 
 // Doctor Pages
 const DoctorDashboard = lazy(() => import('../pages/doctors/DoctorDashboard'));
+const AbdmHiuPage = lazy(() => import('../pages/abdm/AbdmHiuPage'));
 const Patient = lazy(() => import('../pages/doctors/Patient'));
 const AdminLabTests = lazy(() => import('../pages/admin/AdminLabTests'));
 const DoctorPatientDetails = lazy(() => import('../pages/doctors/DoctorPatientDetails'));
@@ -586,6 +588,8 @@ const MainRoutes = () => {
                                 <Route path="doctor/surgery-plans" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'hospitaladmin', 'superadmin', 'centraladmin']}><DoctorSurgeries defaultTab="plans" /></ProtectedRoute>} />
                                 <Route path="doctor/ipd-patients" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'resident', 'resident doctor', 'residentdoctor', 'doctor assistant', 'doctorassistant', 'doctor_assistant', 'assistant', 'clinical assistant', 'hospitaladmin', 'superadmin', 'centraladmin']}><DoctorIPDPatients /></ProtectedRoute>} />
                                 <Route path="doctor/ipd/patient/:admissionId" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'resident', 'resident doctor', 'residentdoctor', 'doctor assistant', 'doctorassistant', 'doctor_assistant', 'assistant', 'clinical assistant', 'hospitaladmin', 'superadmin', 'centraladmin']}><DoctorIPDWorkspace /></ProtectedRoute>} />
+                                <Route path="doctor/abdm-hiu" element={<M3HiuRouteGuard><AbdmHiuPage /></M3HiuRouteGuard>} />
+                                <Route path="abdm/hiu" element={<M3HiuRouteGuard><AbdmHiuPage /></M3HiuRouteGuard>} />
 
                                 {/* ── Dedicated Single Doctor Free OPD Routes (Strictly 5 Modules) ── */}
                                 <Route path="opd/patients" element={<Navigate to="/opd/appointments" replace />} />

@@ -2185,12 +2185,60 @@ class AbhaService {
         };
     }
 
+    validateAbhaAddressFormat(rawAddress) {
+        const cleanAddr = String(rawAddress || '').trim().toLowerCase();
+        if (!cleanAddr) return { valid: false, value: '', error: 'ABHA address is required' };
+        const atParts = cleanAddr.split('@');
+        if (atParts.length > 2) {
+            return { valid: false, value: cleanAddr, error: 'ABHA address may contain only one @ domain suffix' };
+        }
+        const hasAt = atParts.length === 2;
+        const localPart = atParts[0];
+        const domainPart = hasAt ? atParts[1] : '';
+        if (hasAt && !['sbx', 'abdm'].includes(domainPart)) {
+            return { valid: false, value: cleanAddr, error: 'ABHA address domain suffix must be @sbx or @abdm' };
+        }
+        const lenValid = hasAt
+            ? (cleanAddr.length >= 8 && cleanAddr.length <= 18 && localPart.length >= 3)
+            : (localPart.length >= 8 && localPart.length <= 18);
+        if (!lenValid) {
+            return {
+                valid: false,
+                value: cleanAddr,
+                error: 'ABHA address must be 8 to 18 characters (including @sbx or @abdm when suffix is entered)',
+            };
+        }
+        if (!/^[a-z0-9._]+$/.test(localPart)) {
+            return {
+                valid: false,
+                value: cleanAddr,
+                error: 'ABHA address may only contain letters, numbers, at most 1 dot (.), and at most 1 underscore (_)',
+            };
+        }
+        if (/^[._]|[._]$/.test(localPart)) {
+            return {
+                valid: false,
+                value: cleanAddr,
+                error: 'Dot (.) and underscore (_) cannot appear at the beginning or end of the ABHA address',
+            };
+        }
+        if ((localPart.match(/\./g) || []).length > 1 || (localPart.match(/_/g) || []).length > 1) {
+            return {
+                valid: false,
+                value: cleanAddr,
+                error: 'ABHA address may contain at most 1 dot (.) and 1 underscore (_)',
+            };
+        }
+        return { valid: true, value: cleanAddr, error: '' };
+    }
+
     async createCustomAbhaAddress(hospitalId, patientId, userId, { txnId, abhaAddress, preferred = 1 }) {
         if (!client.isConfigured()) return notConfigured();
-        const cleanAddr = String(abhaAddress || '').trim().toLowerCase();
-        if (!cleanAddr || !/^[a-z0-9][a-z0-9._-]{2,60}(@[a-z0-9.]+)?$/i.test(cleanAddr)) {
-            throw httpError(400, 'Valid ABHA address handle is required (letters, numbers, dots, underscores)');
+        const addrCheck = this.validateAbhaAddressFormat(abhaAddress);
+        if (!addrCheck.valid) {
+            throw httpError(400, addrCheck.error);
         }
+        const cleanAddr = addrCheck.value;
         const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
         let targetTxnId = txnId ? String(txnId).trim() : '';
         if (!targetTxnId) {
@@ -2202,7 +2250,21 @@ class AbhaService {
             if (!owned) throw httpError(403, 'Enrolment transaction does not belong to this patient');
         }
 
-        const res = await client.createAbhaAddress({ txnId: targetTxnId, abhaAddress: cleanAddr, preferred });
+        let res;
+        try {
+            res = await client.createAbhaAddress({ txnId: targetTxnId, abhaAddress: cleanAddr, preferred });
+        } catch (err) {
+            const code = String((err && (err.abdmCode || err.code)) || '').toUpperCase();
+            const msg = String((err && err.message) || '');
+            if (code === 'ABDM-1040' || code === 'ABDM-1102' || /already\s*(exist|exists|taken|in\s*use|registered)|not\s*available/i.test(msg)) {
+                throw Object.assign(new Error('ABHA address already exists.'), {
+                    status: 409,
+                    code: 'ABHA_ADDRESS_ALREADY_EXISTS',
+                    abdmCode: err.abdmCode || code || 'ABHA_ADDRESS_ALREADY_EXISTS',
+                });
+            }
+            throw err;
+        }
         const finalAddr = String(res.preferredAbhaAddress || cleanAddr).toLowerCase();
         const dupQuery = { _id: { $ne: patient._id }, 'abdm.abhaAddress': finalAddr };
         const dup = patientModel === 'ClinicPatient'

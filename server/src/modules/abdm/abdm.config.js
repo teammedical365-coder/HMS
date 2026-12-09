@@ -7,6 +7,7 @@
  * between releases. Verify against the swagger/Postman collection on
  * https://sandbox.abdm.gov.in before go-live.
  */
+const net = require('net');
 const e = process.env;
 const t = (v, d = '') => String(v === undefined || v === null ? d : v).trim();
 const stripSlash = (s) => s.replace(/\/+$/, '');
@@ -67,6 +68,66 @@ function parseBoolFlag(raw) {
     if (['true', '1', 'yes', 'on'].includes(val)) return 'true';
     if (['false', '0', 'no', 'off'].includes(val)) return 'false';
     return val;
+}
+
+function inspectBridgeUrl(raw) {
+    const val = t(raw);
+    if (!val) {
+        return {
+            configured: false,
+            valid: false,
+            https: false,
+            publicDomain: false,
+            normalized: '',
+            reason: 'ABDM_BRIDGE_URL is not configured',
+        };
+    }
+    let u;
+    try {
+        u = new URL(val);
+    } catch (_) {
+        return {
+            configured: true,
+            valid: false,
+            https: false,
+            publicDomain: false,
+            normalized: '',
+            reason: 'ABDM_BRIDGE_URL is not a valid URL',
+        };
+    }
+    const https = u.protocol === 'https:';
+    const host = u.hostname.toLowerCase();
+    const forbiddenHosts = (t(e.ABDM_FORBIDDEN_BRIDGE_HOSTS, 'medical365.in,www.medical365.in'))
+        .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const isPrivateOrLocal = isLoopbackHost(host) || host.endsWith('.local') || host.endsWith('.internal') || net.isIP(host) !== 0;
+    const isForbidden = forbiddenHosts.includes(host);
+    const publicDomain = !isPrivateOrLocal && !isForbidden;
+    const normalized = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+
+    if (!https) {
+        return { configured: true, valid: false, https: false, publicDomain, normalized, reason: 'ABDM_BRIDGE_URL must use HTTPS' };
+    }
+    if (isPrivateOrLocal) {
+        return {
+            configured: true,
+            valid: false,
+            https: true,
+            publicDomain: false,
+            normalized,
+            reason: 'ABDM_BRIDGE_URL must be a public domain name (no localhost, private host, or raw IP)',
+        };
+    }
+    if (isForbidden) {
+        return {
+            configured: true,
+            valid: false,
+            https: true,
+            publicDomain: false,
+            normalized,
+            reason: `ABDM_BRIDGE_URL cannot point to marketing host '${host}'`,
+        };
+    }
+    return { configured: true, valid: true, https: true, publicDomain: true, normalized, reason: '' };
 }
 
 function isLoopbackHost(hostname) {
@@ -207,6 +268,7 @@ config.isStrictSecurityEnv = () => (
     ['production', 'staging'].includes(t(process.env.NODE_ENV, nodeEnv).toLowerCase())
 );
 config.parseJwksUrl = parseJwksUrl;
+config.inspectBridgeUrl = inspectBridgeUrl;
 config.isLoopbackHost = isLoopbackHost;
 config.isExternalAbdmUrl = isExternalAbdmUrl;
 config.getOutboundGuardStatus = resolveOutboundGuardStatus;
@@ -337,31 +399,106 @@ config.getReadinessReport = () => {
     let rateLimitStatus = { ok: false, hasSharedStore: false, isMultiInstance: false };
     try {
         rateLimitStatus = validateAbdmRateLimiterConfig();
+        if (!rateLimitStatus.ok) {
+            blockers.push('ABDM distributed rate limiter configuration is invalid (shared store required in multi-instance mode)');
+        }
     } catch (err) {
         blockers.push(err.message);
     }
 
-    if (!config.isConfigured()) pendingExternal.push('ABDM_CLIENT_ID / ABDM_CLIENT_SECRET');
-    if (!config.jwksUrl && !config.callbackPublicKey) {
+    const credentialsConfigured = config.isConfigured();
+    if (!credentialsConfigured) {
+        pendingExternal.push('ABDM_CLIENT_ID / ABDM_CLIENT_SECRET');
+    }
+
+    const jwksCheck = parseJwksUrl(config.jwksUrl);
+    if (jwksCheck.configured && !jwksCheck.valid) {
+        blockers.push(jwksCheck.reason);
+    }
+    const callbackSignatureVerified = Boolean((jwksCheck.configured && jwksCheck.valid) || config.callbackPublicKey);
+    if (!callbackSignatureVerified && !(jwksCheck.configured && !jwksCheck.valid)) {
         pendingExternal.push('ABDM_JWKS_URL (or ABDM_CALLBACK_PUBLIC_KEY) — callbacks remain fail-closed when unsigned bypass is disabled');
     }
-    if (!config.bridgeUrl) pendingExternal.push('ABDM_BRIDGE_URL');
-    if (!encStatus.configured) blockers.push('ABDM_TOKEN_ENCRYPTION_KEY (required for X-token/R-token encrypted storage)');
 
-    const callbackSignatureVerified = Boolean(config.jwksUrl || config.callbackPublicKey);
-    const httpsBridge = Boolean(config.bridgeUrl && /^https:\/\//i.test(config.bridgeUrl));
+    const bridgeCheck = inspectBridgeUrl(config.bridgeUrl);
+    if (!bridgeCheck.configured) {
+        pendingExternal.push('ABDM_BRIDGE_URL');
+    } else if (!bridgeCheck.valid) {
+        blockers.push(bridgeCheck.reason);
+    }
+
+    if (!encStatus.configured) {
+        blockers.push('ABDM_TOKEN_ENCRYPTION_KEY (required for X-token/R-token encrypted storage)');
+    }
+
+    const envErrors = [];
+    if (!['sandbox', 'production'].includes(config.env)) {
+        envErrors.push(`ABDM_ENV must be 'sandbox' or 'production' (got '${config.env}')`);
+    }
+    if (String(config.entityType || '').toUpperCase() !== 'PRIVATE') {
+        envErrors.push(`ABDM_ENTITY_TYPE must be 'PRIVATE' (got '${config.entityType}')`);
+    }
+    if (credentialsConfigured) {
+        if (config.env === 'production') {
+            if (/^sbx/i.test(config.clientId)) {
+                envErrors.push('Sandbox ABDM_CLIENT_ID cannot be used when ABDM_ENV=production');
+            }
+            if (String(config.xCmId || '').toLowerCase() !== 'abdm') {
+                envErrors.push(`ABDM_X_CM_ID must be 'abdm' when ABDM_ENV=production (got '${config.xCmId}')`);
+            }
+            if (/dev\.abdm\.gov\.in|abhasbx\.abdm\.gov\.in|phrsbx\.abdm\.gov\.in/i.test(`${config.gatewayBase} ${config.abhaBase} ${config.phrWebBase}`)) {
+                envErrors.push('Sandbox ABDM URLs cannot be used when ABDM_ENV=production');
+            }
+        } else if (config.env === 'sandbox') {
+            if (/apis\.abdm\.gov\.in|abha\.abdm\.gov\.in|phr\.abdm\.gov\.in/i.test(`${config.gatewayBase} ${config.abhaBase} ${config.phrWebBase}`)) {
+                envErrors.push('Production ABDM URLs cannot be used when ABDM_ENV=sandbox');
+            }
+        }
+    }
+    for (const msg of envErrors) blockers.push(msg);
+
+    const httpsBridge = Boolean(bridgeCheck.valid);
     const outboundGuard = resolveOutboundGuardStatus();
+    if (outboundGuard.blocked) {
+        blockers.push(`ABDM outbound traffic blocked (${outboundGuard.reason})`);
+    }
+
+    const envConfigValid = envErrors.length === 0;
+    const configReady = Boolean(
+        credentialsConfigured &&
+        encStatus.configured &&
+        rateLimitStatus.ok &&
+        envConfigValid &&
+        callbackSignatureVerified &&
+        httpsBridge
+    );
+    const sandboxReady = Boolean(
+        config.env === 'sandbox' &&
+        configReady &&
+        !outboundGuard.blocked
+    );
+    const readyForLiveTraffic = Boolean(
+        blockers.length === 0 &&
+        pendingExternal.length === 0 &&
+        configReady &&
+        callbackSignatureVerified &&
+        httpsBridge &&
+        !outboundGuard.blocked
+    );
 
     return {
         env: config.env,
         entityType: config.entityType,
-        configured: config.isConfigured(),
+        configured: credentialsConfigured,
         xCmId: config.xCmId,
         gatewayBase: config.gatewayBase,
         abhaBase: config.abhaBase,
         phrWebBase: config.phrWebBase,
-        bridgeUrlConfigured: Boolean(config.bridgeUrl),
+        bridgeUrlConfigured: bridgeCheck.configured,
+        bridgeUrlValid: bridgeCheck.valid,
         httpsBridge,
+        jwksConfigured: Boolean(jwksCheck.configured || config.callbackPublicKey),
+        jwksValid: Boolean((!jwksCheck.configured || jwksCheck.valid) && (jwksCheck.configured || config.callbackPublicKey)),
         callbackVerificationReady: callbackSignatureVerified,
         allowUnsignedCallbacks: Boolean(config.allowUnsignedCallbacks),
         outboundGuardBlocked: Boolean(outboundGuard.blocked),
@@ -373,7 +510,9 @@ config.getReadinessReport = () => {
         redisUrlConfigured: Boolean(String(process.env.ABDM_REDIS_URL || process.env.REDIS_URL || '').trim()),
         pendingExternal,
         blockers,
-        readyForLiveTraffic: blockers.length === 0 && pendingExternal.length === 0 && callbackSignatureVerified && httpsBridge,
+        configReady,
+        sandboxReady,
+        readyForLiveTraffic,
     };
 };
 

@@ -8,13 +8,23 @@ const mongoose = require('mongoose');
 const AbdmInbox = require('../../models/abdmInbox.model');
 const Hospital = require('../../models/hospital.model');
 const hip = require('./hip.service');
+const m3Config = require('./m3/m3.config');
+const m3Callbacks = require('./m3/m3.callback.service');
 
 const MAX_ATTEMPTS = 5;
+
+const HIU_ROUTES = [
+    [m3Config.callbackSuffixPatterns.onConsentInit, 'onConsentInit'],
+    [m3Config.callbackSuffixPatterns.onConsentStatus, 'onConsentStatus'],
+    [m3Config.callbackSuffixPatterns.onConsentHiuNotify, 'onConsentHiuNotify'],
+    [m3Config.callbackSuffixPatterns.onConsentFetch, 'onConsentFetch'],
+    [m3Config.callbackSuffixPatterns.onHealthInfoHiuRequest, 'onHealthInfoHiuRequest'],
+];
 
 const ROUTES = [
     [/\/hip\/v3\/links\/link\/token$/i, 'onLinkToken'],
     [/\/token\/on-generate-token$/i, 'onLinkToken'],
-    [/\/patient\/share$/i, 'onPatientShare'],
+    [/(?:\/patient\/share|\/patient-share\/v3\/share|\/patients\/profile\/share)$/i, 'onPatientShare'],
     [/\/patient\/care-context\/discover$/i, 'onDiscover'],
     [/\/link\/care-context\/init$/i, 'onLinkInit'],
     [/\/link\/care-context\/confirm$/i, 'onLinkConfirm'],
@@ -33,6 +43,26 @@ async function processInbox(id) {
     if (!doc) return; // already claimed / finished
 
     try {
+        const hiuRoute = HIU_ROUTES.find(([re]) => re.test(doc.path));
+        if (hiuRoute) {
+            const hiuHandler = hiuRoute[1];
+            const meta = await m3Callbacks[hiuHandler]({
+                hiuId: doc.hiuId || null,
+                requestId: doc.requestId,
+                body: doc.payload || {},
+            });
+            await AbdmInbox.updateOne({ _id: doc._id }, {
+                $set: {
+                    status: 'PROCESSED',
+                    processedAt: new Date(),
+                    error: null,
+                    hospitalId: (meta && meta.hospitalId) ? meta.hospitalId : null,
+                    meta: meta || {},
+                },
+            });
+            return;
+        }
+
         const route = ROUTES.find(([re]) => re.test(doc.path));
         if (!route) {
             await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'UNHANDLED', error: 'No handler for path' } });
@@ -67,6 +97,10 @@ async function processInbox(id) {
             },
         });
     } catch (err) {
+        if (err && err.unhandled) {
+            await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'UNHANDLED', error: String(err.message).slice(0, 500) } });
+            return;
+        }
         await AbdmInbox.updateOne({ _id: doc._id }, { $set: { status: 'FAILED', error: String(err.message).slice(0, 500) } });
         console.error(`[ABDM] ${doc.path} failed (attempt ${doc.attempts}):`, err.message);
     }
@@ -103,4 +137,4 @@ function startInboxWorker({ intervalMs = 30000 } = {}) {
     return timer;
 }
 
-module.exports = { processInbox, startInboxWorker, ROUTES };
+module.exports = { processInbox, startInboxWorker, ROUTES, HIU_ROUTES };

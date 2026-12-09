@@ -25,6 +25,7 @@ import { TopBar } from '../../components/layouts/DashboardLayout';
 import './ReceptionDashboard.css';
 import './PatientRegistration.css';
 import CustomSelect from '../../components/common/CustomSelect';
+import { getAbdmLockedFields } from '../../utils/abdmValidation';
 
 const timeSlots = [
     '09:00', '09:30', '10:00', '10:30', '11:00', '11:30',
@@ -157,6 +158,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const [isEditingProfileOnly, setIsEditingProfileOnly] = useState(false);
     const [abdmPreReg, setAbdmPreReg] = useState(null);
+    const abdmLockedFields = useMemo(() => getAbdmLockedFields(abdmPreReg), [abdmPreReg]);
 
     const timeOfDay = new Date().getHours() < 12 ? 'Morning' : new Date().getHours() < 17 ? 'Afternoon' : 'Evening';
 
@@ -1733,6 +1735,11 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
     const handleInputChange = (e) => {
         const { name, value } = e.target;
 
+        // Protect ABDM-verified demographic fields from accidental manual overwrite while pre-reg ABHA session is active
+        if (['firstName', 'lastName', 'age', 'dob', 'gender'].includes(name) && abdmLockedFields[name]) {
+            return;
+        }
+
         if (name === 'department') {
             if (!value) {
                 setIntakeForm(prev => ({
@@ -2749,31 +2756,52 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                 </div>
 
                                                 <div className="reg-field">
-                                                    <label>First Name <em>*</em></label>
+                                                    <label>
+                                                        First Name <em>*</em>
+                                                        {abdmLockedFields.firstName && (
+                                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                                        )}
+                                                    </label>
                                                     <input 
                                                         className="reg-input"
                                                         name="firstName" 
                                                         placeholder="First Name"
                                                         value={intakeForm.firstName} 
                                                         onChange={handleInputChange} 
+                                                        readOnly={abdmLockedFields.firstName}
+                                                        title={abdmLockedFields.firstName ? 'Locked from verified ABHA profile (click Clear ABHA to edit manually)' : undefined}
+                                                        style={abdmLockedFields.firstName ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : undefined}
                                                         required 
                                                         minLength={2} 
                                                     />
                                                 </div>
 
                                                 <div className="reg-field">
-                                                    <label>Last Name</label>
+                                                    <label>
+                                                        Last Name
+                                                        {abdmLockedFields.lastName && (
+                                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                                        )}
+                                                    </label>
                                                     <input 
                                                         className="reg-input"
                                                         name="lastName" 
                                                         placeholder="Last Name"
                                                         value={intakeForm.lastName} 
                                                         onChange={handleInputChange} 
+                                                        readOnly={abdmLockedFields.lastName}
+                                                        title={abdmLockedFields.lastName ? 'Locked from verified ABHA profile (click Clear ABHA to edit manually)' : undefined}
+                                                        style={abdmLockedFields.lastName ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : undefined}
                                                     />
                                                 </div>
 
                                                 <div className="reg-field">
-                                                    <label>Age <em>*</em></label>
+                                                    <label>
+                                                        Age <em>*</em>
+                                                        {abdmLockedFields.age && (
+                                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                                        )}
+                                                    </label>
                                                     <input 
                                                         className="reg-input"
                                                         type="number" 
@@ -2781,6 +2809,9 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                         placeholder="Age"
                                                         value={intakeForm.age} 
                                                         onChange={handleInputChange} 
+                                                        readOnly={abdmLockedFields.age}
+                                                        title={abdmLockedFields.age ? 'Locked from verified ABHA profile (click Clear ABHA to edit manually)' : undefined}
+                                                        style={abdmLockedFields.age ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : undefined}
                                                         required 
                                                         min="1" 
                                                     />
@@ -2814,12 +2845,18 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                 </div>
 
                                                 <div className="reg-field">
-                                                    <label>Gender <em>*</em></label>
+                                                    <label>
+                                                        Gender <em>*</em>
+                                                        {abdmLockedFields.gender && (
+                                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Verified · Locked)</span>
+                                                        )}
+                                                    </label>
                                                     <CustomSelect 
                                                         className="reg-select"
                                                         name="gender" 
                                                         value={intakeForm.gender} 
                                                         onChange={handleInputChange} 
+                                                        disabled={abdmLockedFields.gender}
                                                         maxVisibleItems={3}
                                                     >
                                                         <option value="">Select Gender</option>

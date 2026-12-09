@@ -1,0 +1,42 @@
+{
+  "document": {
+    "id": "FT-M1-APP-2026-16011-DRAFT",
+    "version": "0.1-draft",
+    "prepared_by": "Antigravity Agent",
+    "release_date": "2026-12-04"
+  },
+  "entity_type": "private",
+  "milestone": "M1",
+  "api_version": "V3",
+  "organisation": "CHONEXA TECHNOLOGIES",
+  "product": "Medical365 HMS",
+  "category": "HMS",
+  "role": "HIP",
+  "executed_by": "Antigravity Agent (Pacific Hospital Demo Reception UI; human OTP pending)",
+  "test_dates": {
+    "start": "2026-12-03",
+    "end": "2026-12-04"
+  },
+  "applications": [
+    {
+      "name": "Medical365 HMS (Pacific Hospital Demo Tenant)",
+      "url": "http://pacifichospital.localhost:5173"
+    }
+  ],
+  "execution_summary": [
+    { "item": "Application ID", "value": "APP-2026-16011" },
+    { "item": "Sandbox Bridge Client", "value": "SBXI...7160 (Live Gateway bridge URL currently webhook.site; services=[])" },
+    { "item": "Scope", "value": "31 mandatory + 1 conditional (CRT_ABHA_112) PRIVATE entity UI/FT suite (4 non-OTP UI cases executed; 2 Scan&Share blocked; 26 human-OTP cases pending)" }
+  ],
+  "environment": {
+    "browser": "Google Chrome (Playwright MCP visible session)",
+    "playwright": "@playwright/mcp",
+    "phr_app": "Pending human tester"
+  },
+  "limitations": [
+    "Interim draft generated mid-run after non-OTP mandatory UI screening and bridge readiness checks.",
+    "26 human-OTP mandatory/conditional cases await live human tester Aadhaar/ABHA/mobile/OTP entry.",
+    "Scan & Share (SHARE_PATIENT_PROFILE_701/702) is blocked until SBXID_087160 Gateway Bridge URL, Gateway HIP service registration, and test hospital HIP ID are configured."
+  ],
+  "agreed_not_run": {}
+}

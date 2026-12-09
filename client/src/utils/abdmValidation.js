@@ -5,6 +5,16 @@
 
 export const AADHAAR_INVALID_MESSAGE = 'Aadhaar Number is not valid';
 export const MOBILE_INVALID_MESSAGE = 'Please enter a valid mobile number.';
+export const ABHA_EMPTY_MOBILE_SEARCH_MESSAGE =
+    'ABHA details not found. We did not find any ABHA number linked to this mobile number. Please use an ABHA-linked mobile number.';
+export const ABHA_ADDRESS_EXISTS_MESSAGE = 'ABHA address already exists.';
+
+export const ABHA_ADDRESS_POLICY_RULES = [
+    { key: 'lengthOk', label: 'Length: 8 to 18 characters (including @sbx or @abdm when entered)' },
+    { key: 'allowedCharsOk', label: 'Alphanumeric characters only (letters/numbers; optional @sbx or @abdm)' },
+    { key: 'specialCountOk', label: 'Special characters allowed: at most 1 dot (.) and/or 1 underscore (_)' },
+    { key: 'noEdgeSpecialOk', label: 'Special characters (. or _) cannot be at the beginning or end' },
+];
 
 export const INITIAL_ABDM_DECLARATIONS = {
     aadhaarAuthVoluntary: false,
@@ -125,4 +135,124 @@ export function isAbdmConsentComplete({
         workerConfirmed === true &&
         beneficiaryConfirmed === true
     );
+}
+
+/**
+ * Validates an ABHA Address against NHA M1 CRT_ABHA_112 rules:
+ * - Minimum 8 characters, maximum 18 characters (including @sbx or @abdm when domain suffix is specified)
+ * - Alphanumeric (letters/numbers) plus at most 1 dot (.) and/or 1 underscore (_)
+ * - Special characters (. or _) cannot appear at the beginning or end
+ * Returns rule-by-rule flags so the UI can highlight criteria GREEN (met) or RED (unmet).
+ */
+export function validateAbhaAddressPolicy(rawValue) {
+    const clean = String(rawValue ?? '').trim().toLowerCase();
+    const empty = clean.length === 0;
+    const atParts = clean.split('@');
+    const hasAt = atParts.length >= 2;
+    const singleAt = atParts.length === 2;
+    const localPart = atParts[0] || '';
+    const domainPart = singleAt ? (atParts[1] || '') : '';
+    const domainOk = !hasAt || (singleAt && (domainPart === 'sbx' || domainPart === 'abdm'));
+
+    const lengthOk = !empty && (
+        hasAt
+            ? (singleAt && clean.length >= 8 && clean.length <= 18 && localPart.length >= 3)
+            : (localPart.length >= 8 && localPart.length <= 18)
+    );
+    const allowedCharsOk = !empty && domainOk && localPart.length > 0 && /^[a-z0-9._]+$/.test(localPart);
+    const dotCount = (localPart.match(/\./g) || []).length;
+    const underscoreCount = (localPart.match(/_/g) || []).length;
+    const specialCountOk = !empty && localPart.length > 0 && dotCount <= 1 && underscoreCount <= 1;
+    const noEdgeSpecialOk = !empty && localPart.length > 0 && !/^[._]|[._]$/.test(localPart);
+
+    const valid = Boolean(!empty && lengthOk && allowedCharsOk && specialCountOk && noEdgeSpecialOk && domainOk);
+
+    let error = '';
+    if (empty) {
+        error = 'Select a suggestion or enter a desired ABHA address';
+    } else if (!domainOk) {
+        error = 'ABHA address domain suffix must be @sbx or @abdm';
+    } else if (!lengthOk) {
+        error = 'ABHA address must be 8 to 18 characters (including @sbx or @abdm when suffix is entered)';
+    } else if (!allowedCharsOk) {
+        error = 'Only letters, numbers, at most 1 dot (.), and 1 underscore (_) are allowed';
+    } else if (!specialCountOk) {
+        error = 'Special characters allowed: at most 1 dot (.) and/or 1 underscore (_)';
+    } else if (!noEdgeSpecialOk) {
+        error = 'Special characters (. or _) cannot appear at the beginning or end';
+    }
+
+    return {
+        valid,
+        empty,
+        normalized: clean,
+        localPart,
+        domainPart,
+        hasDomain: hasAt,
+        rules: {
+            lengthOk,
+            allowedCharsOk,
+            specialCountOk,
+            noEdgeSpecialOk,
+        },
+        error,
+    };
+}
+
+export function isAbhaAddressAlreadyExistsError(err) {
+    const code = String(err?.response?.data?.code || err?.response?.data?.abdmCode || err?.code || '').toUpperCase();
+    const msg = String(err?.response?.data?.message || err?.message || '');
+    return (
+        code === 'ABHA_ADDRESS_ALREADY_EXISTS' ||
+        code === 'ABDM-1040' ||
+        code === 'ABDM-1102' ||
+        /abha\s*address\s*(is\s*)?(already\s*(exists|exist|taken|in\s*use|registered)|not\s*available)/i.test(msg)
+    );
+}
+
+/**
+ * Computes which patient intake demographic fields must be locked read-only after
+ * successful Pre-Registration ABHA verification (VRFY_ABHA_306), based strictly on
+ * fields present in the verified ABHA response. Contact/unrelated fields stay editable.
+ */
+export function getAbdmLockedFields(abdmPreReg) {
+    const unlocked = {
+        locked: false,
+        firstName: false,
+        lastName: false,
+        name: false,
+        age: false,
+        dob: false,
+        gender: false,
+        verifiedFields: [],
+    };
+    if (!abdmPreReg?.verified || !abdmPreReg?.verifiedAbha) return unlocked;
+    if (abdmPreReg.existingPatient) return unlocked;
+    if (abdmPreReg.identityCheck && abdmPreReg.identityCheck.allowAutoLink === false && !abdmPreReg._demographicsApplied) {
+        return unlocked;
+    }
+
+    const abha = abdmPreReg.verifiedAbha || {};
+    const fill = abha.suggestedFormFill || {};
+    const hasName = Boolean(String(fill.fullName || fill.firstName || abha.abhaName || '').trim());
+    const hasAge = Boolean(String(fill.age || abha.age || '').trim());
+    const hasDob = Boolean(String(fill.dob || abha.dob || '').trim());
+    const hasGender = Boolean(String(fill.gender || abha.gender || '').trim());
+
+    const verifiedFields = [];
+    if (hasName) verifiedFields.push('firstName', 'lastName', 'name');
+    if (hasAge) verifiedFields.push('age');
+    if (hasDob) verifiedFields.push('dob');
+    if (hasGender) verifiedFields.push('gender');
+
+    return {
+        locked: verifiedFields.length > 0,
+        firstName: hasName,
+        lastName: hasName,
+        name: hasName,
+        age: hasAge,
+        dob: hasDob,
+        gender: hasGender,
+        verifiedFields,
+    };
 }

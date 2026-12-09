@@ -1,0 +1,44 @@
+[
+  {
+    "id": "CRT_ABHA_104",
+    "outcome": "failed",
+    "iterations": 1,
+    "response": "Pre-Reg UI: No client-side Aadhaar validation before Send ABDM OTP (when consent checked, would dispatch POST /api/abdm/abha/consent + /pre-reg/start 400); maxLength=12 and replace(/\\D/g,'') silently truncate >12 digits & strip letters/specials. Profile modal (AbdmSection): client-side refusal with zero API calls on '12345', showing 'Please enter a valid 12-digit Aadhaar number' instead of NHA exact 'Aadhaar Number is not valid'; input not masked.",
+    "remarks": "FAIL in UI check across Pre-Reg (/reception/dashboard?view=intake) and Patient Profile (AbdmSection on PCF-M365-001): (1) Refusal message on Profile is 'Please enter a valid 12-digit Aadhaar number' instead of required 'Aadhaar Number is not valid'; (2) Input uses maxLength=12 + digit stripping instead of validating >12 digits, letters, and special chars cleanly; (3) Pre-Reg widget lacks pre-call Aadhaar check before Consent/Start call; (4) Aadhaar input is not masked. Screenshots: screenshots/CRT_ABHA_104/01-pre-reg-invalid-aadhaar.png, 02-profile-invalid-aadhaar.png."
+  },
+  {
+    "id": "CRT_ABHA_102",
+    "outcome": "failed",
+    "iterations": 1,
+    "response": "GET /api/abdm/abha/consent-template?language=en => HTTP 200 OK on Profile modal open. DB persistence schema AbdmConsentAgreement v1.4 (PRIVATE) verified; UI presentation incomplete.",
+    "remarks": "FAIL in UI check: (1) Published word-for-word ABDM v1.4 Terms & Conditions text is not displayed on screen before Aadhaar entry in either Pre-Reg or Profile modal (only summary checkboxes shown); (2) Profile modal filters out declaration #2 (alternateDocumentOptIn) at AbdmSection.jsx:1003, showing 4 checkboxes instead of 5; (3) Healthcare worker confirmation name and dynamic patient/beneficiary name confirmation are not displayed on screen; (4) Pre-Reg widget shows a single combined checkbox only. Screenshots: screenshots/CRT_ABHA_102/01-pre-reg-consent-en.png, 02-profile-consent-modal-en.png."
+  },
+  {
+    "id": "VRFY_ABHA_301",
+    "outcome": "failed",
+    "iterations": 1,
+    "response": "Zero /api/abdm/abha/* API calls sent on blank, <10 digit ('12345'), stripped letters ('abcdefghij'), or stripped special chars ('9876@432!0'). UI displayed 'Enter a 10-digit mobile number to search ABHA accounts.' (Pre-Reg) and 'Enter a valid 10-digit mobile number' (Profile).",
+    "remarks": "FAIL in UI wording & >10-digit handling: Blank and <10-digit mobile inputs are refused with zero ABDM search calls sent, but (1) UI text does not match NHA exact wording 'Please enter a valid mobile number.', and (2) maxLength=10 + digit stripping silently truncates >10 digits to 10 digits rather than refusing >10 digits on submit. Screenshots: screenshots/VRFY_ABHA_301/01-pre-reg-blank-mobile.png, 02-pre-reg-short-mobile.png, 03-profile-invalid-mobile.png."
+  },
+  {
+    "id": "VRFY_ABHA_401",
+    "outcome": "failed",
+    "iterations": 1,
+    "response": "Pre-Reg Aadhaar Check sent POST /api/abdm/abha/consent => HTTP 200 OK and POST /api/abdm/abha/pre-reg/start => HTTP 400 Bad Request for invalid Aadhaar '12345' (with consent checked). Profile Aadhaar Check refused '12345' client-side with zero calls showing 'Please enter a valid 12-digit Aadhaar number'.",
+    "remarks": "FAIL: Pre-Reg Aadhaar Check fired /api/abdm/abha/consent (200) and /api/abdm/abha/pre-reg/start (400) on invalid Aadhaar '12345' instead of refusing client-side with zero calls. Profile modal refused client-side cleanly with zero calls, but message differs from 'Invalid LoginId' / 'Aadhaar Number is not valid', >12 digits are truncated by maxLength=12, and input is not masked. Screenshots: screenshots/VRFY_ABHA_401/01-pre-reg-invalid-aadhaar-login.png, 02-profile-invalid-aadhaar-login.png."
+  },
+  {
+    "id": "SHARE_PATIENT_PROFILE_701",
+    "outcome": "needs-human",
+    "iterations": 0,
+    "response": "GET /api/abdm/scan-share/status?counterId=OPD-COUNTER-1 => HTTP 200 (hipRegistered: false, hipId: null). Live ABDM Sandbox Gateway (SBXID_087160): bridge.url=webhook.site/0dde97cc-39f1-4f78-aaf0-41c6ac88f7d6 (not https://api.medical365.in), services=[].",
+    "remarks": "Blocked externally (config/registration) & waiting for human PHR tester: (1) Sandbox Gateway SBXID_087160 bridge URL still points to webhook.site instead of Medical365 https://api.medical365.in; (2) No HIP ID registered in Gateway live services; (3) Pacific Hospital shows 'HIP Not Registered' on Scan & Share UI (/reception/dashboard?view=scan-share); (4) Requires human tester with ABDM Sandbox PHR App to scan Counter-1 QR. Screenshot: screenshots/SHARE_PATIENT_PROFILE_701/01-counter-qr-status.png."
+  },
+  {
+    "id": "SHARE_PATIENT_PROFILE_702",
+    "outcome": "needs-human",
+    "iterations": 0,
+    "response": "Blocked by SHARE_PATIENT_PROFILE_701 prerequisites (Gateway bridge.url points to webhook.site, services=[], Pacific Hospital HIP ID not registered).",
+    "remarks": "Blocked externally (config/registration) & waiting for human PHR tester: Requires resolved Gateway bridge URL, registered HIP facility ID, Counter-1 + Counter-2 QRs, and human tester with ABDM Sandbox PHR App and 2 ABHA addresses."
+  }
+]
