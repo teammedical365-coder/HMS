@@ -12,6 +12,7 @@ import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { getAbdmLockedFields } from '../../utils/abdmValidation';
+import { AbdmHipDashboard } from '../../components/abdm/hip';
 
 // ─── PDF HELPERS ──────────────────────────────────────────────────────────────
 const getClinicInfo = () => {
@@ -628,6 +629,7 @@ const ClinicDashboard = () => {
                         <AbdmReadinessPanel mode="clinic" />
                         <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />
                         <AbdmHiuDashboard compact={true} />
+                        <AbdmHipDashboard mode="clinic" />
                     </div>
                 )}
             </div>

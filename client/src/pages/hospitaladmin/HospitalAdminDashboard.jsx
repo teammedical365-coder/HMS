@@ -11,6 +11,7 @@ import OTDashboard from './OTDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
+import { AbdmHipDashboard } from '../../components/abdm/hip';
 import '../administration/SuperAdmin.css';
 import '../centraladmin/CentralAdminDashboard.css';
 import './HospitalAdminDashboard.css';
@@ -3420,6 +3421,7 @@ const HospitalAdminDashboard = () => {
                         <AbdmReadinessPanel mode="hospital" />
                         <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />
                         <AbdmHiuDashboard compact={true} />
+                        <AbdmHipDashboard mode="hospital" />
                     </div>
                 )}
 

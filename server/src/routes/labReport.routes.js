@@ -16,6 +16,7 @@ const LabCounter = require('../models/labCounter.model');
 const LabReport = require('../models/labReport.model');
 const LabReportTemplate = require('../models/labReportTemplate.model');
 const { generateReportPDF } = require('../utils/pdfReportGenerator');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 // =========================================================================
 // 1. ROLE & PERMISSION MIDDLEWARE
@@ -1078,6 +1079,22 @@ router.post('/:id/release', verifyApprovalPermission, async (req, res) => {
     });
 
     await report.save();
+
+    const releaseClinicPatientId = report.clinicPatientId
+      || (typeof report.get === 'function' ? report.get('clinicPatientId') : null);
+    const hookPatientId = releaseClinicPatientId || report.userId || null;
+    const hookPatientModel = releaseClinicPatientId ? 'ClinicPatient' : 'User';
+
+    if (hookPatientId) {
+      void hipAutoHook.onLabReportReleased({
+        hospitalId: report.hospitalId || req.hospitalId,
+        labReportId: report._id,
+        reportNumber: report.reportNumber,
+        patientId: hookPatientId,
+        patientModel: hookPatientModel,
+        recordDate: report.releasedAt || new Date(),
+      }).catch(() => {});
+    }
 
     // Update associated LabOrder & any linked legacy HMS LabReport status
     if (report.orderId) {

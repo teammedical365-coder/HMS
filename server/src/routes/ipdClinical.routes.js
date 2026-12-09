@@ -24,6 +24,7 @@ const MasterBed = require('../models/bed.model');
 const Hospital = require('../models/hospital.model');
 const MasterUser = require('../models/user.model');
 const AuditLog = require('../models/auditLog.model');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 // Audit logger helper
 const logClinicalAudit = async ({ hospitalId, user, action, targetModel, targetId, targetLabel, req }) => {
@@ -1754,6 +1755,16 @@ router.post('/admissions/:admissionId/discharge-summary', verifyToken, resolveTe
         }
 
         await admission.save();
+
+        if (admission.dischargeSummary?.status === 'FINALIZED' && admission.patientId) {
+            void hipAutoHook.onIpdDischargeFinalized({
+                hospitalId,
+                admissionId: admission._id,
+                ipdNumber: admission.ipdNumber,
+                patientId: admission.patientId,
+                recordDate: admission.dischargeSummary.doctorSignedAt || admission.dischargeDate || new Date(),
+            }).catch(() => {});
+        }
 
         await logClinicalAudit({
             hospitalId,

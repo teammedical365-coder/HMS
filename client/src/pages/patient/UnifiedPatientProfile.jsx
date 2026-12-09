@@ -47,6 +47,7 @@ import PatientVialsSection from '../../components/vials/PatientVialsSection';
 import DoctorIPDOrdersPanel from '../../components/ipd/DoctorIPDOrdersPanel';
 import AbdmSection from '../../components/abdm/AbdmSection';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
+import { HipCareContextPanel } from '../../components/abdm/hip';
 import { canAccessAbhaForUser, canAccessM3HiuSummary } from '../../utils/abdmAccess';
 
 const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
@@ -83,6 +84,8 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const [abhaError, setAbhaError] = useState('');
     const [abhaDeniedByServer, setAbhaDeniedByServer] = useState(false);
     const abhaVisible = canAccessAbha && !abhaDeniedByServer;
+    const isPatientPortalUser = userRole === 'patient' || dynRole === 'patient';
+    const canManageHipCareContexts = abhaVisible && !isPatientPortalUser && Boolean(currentUser?.hospitalId);
 
     // Consent & Document States
     const [consentList, setConsentList] = useState([]);
@@ -964,6 +967,14 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
 
             {m3HiuVisible && patientData?._id && (
                 <AbdmHiuDashboard patient={patientData} compact={true} />
+            )}
+            {canManageHipCareContexts && patientData?._id && (
+                <HipCareContextPanel
+                    patient={patientData}
+                    patientId={patientData._id}
+                    patientModel="User"
+                    timeline={timeline}
+                />
             )}
 
             {/* ====== TAB NAVIGATION ====== */}

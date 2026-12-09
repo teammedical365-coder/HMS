@@ -26,6 +26,7 @@ import AppointmentReports from '../../components/AppointmentReports';
 import PatientVialsSection from '../../components/vials/PatientVialsSection';
 import AbdmSection from '../../components/abdm/AbdmSection';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
+import { HipCareContextPanel } from '../../components/abdm/hip';
 import { canAccessAbhaForUser, canAccessM3HiuSummary } from '../../utils/abdmAccess';
 
 const ClinicPatientProfile = () => {
@@ -56,6 +57,8 @@ const ClinicPatientProfile = () => {
     const [abhaError, setAbhaError] = useState('');
     const [abhaDeniedByServer, setAbhaDeniedByServer] = useState(false);
     const abhaVisible = canAccessAbha && !abhaDeniedByServer;
+    const isPatientPortalUser = userRoleStr === 'patient' || dynRoleStr === 'patient';
+    const canManageHipCareContexts = abhaVisible && !isPatientPortalUser && Boolean(currentUser?.hospitalId);
 
     // Report upload states
     const [file, setFile] = useState(null);
@@ -564,6 +567,14 @@ const ClinicPatientProfile = () => {
 
             {m3HiuVisible && patientData?._id && (
                 <AbdmHiuDashboard patient={patientData} compact={true} />
+            )}
+            {canManageHipCareContexts && patientData?._id && (
+                <HipCareContextPanel
+                    patient={patientData}
+                    patientId={patientData._id}
+                    patientModel="ClinicPatient"
+                    timeline={timeline}
+                />
             )}
 
             {/* Sidebar and content grid */}

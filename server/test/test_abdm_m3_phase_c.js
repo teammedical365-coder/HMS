@@ -475,22 +475,26 @@ function httpGetJson(port, path, headers = {}) {
         assert.ok(abdmCallbacks.ABDM_CALLBACK_PATH.test('/api/hiecm/patient-share/v3/share'));
         assert.ok(abdmCallbacks.ABDM_CALLBACK_PATH.test('/consent/v3/request/hip/notify'));
 
+        const hipConsentService = require('../src/modules/abdmHip/hipConsent.service');
         const origInboxFindUpd = AbdmInbox.findOneAndUpdate;
         const origInboxUpd = AbdmInbox.updateOne;
         const origHospFindOne = Hospital.findOne;
         const origOnHiReq = m3Callbacks.onHealthInfoHiuRequest;
         const origHipConsent = hipService.onConsentNotify;
+        const origHipShare = hipService.onPatientShare;
+        const origM2ConsentNotify = hipConsentService.handleConsentNotify;
         const origHIFindOne = AbdmM3HealthInfoRequest.findOne;
         const origTxnUpdOne = AbdmM3DataPushTxn.updateOne;
         const origAudit = AbdmM3AuditEvent.recordEvent;
 
         const inboxUpdates = [];
-        const hipCalls = [];
+        const m2Calls = [];
+        const m1ShareCalls = [];
         const hiReqId = new mongoose.Types.ObjectId();
         const hA = new mongoose.Types.ObjectId();
 
         try {
-            // Test HIU route in inbox processor (/api/v3/hiu/health-information/on-request)
+            // 1. Test M3 HIU route in inbox processor (/api/v3/hiu/health-information/on-request)
             const hiReqDoc = new AbdmM3HealthInfoRequest({
                 _id: hiReqId,
                 hospitalId: hA,
@@ -523,9 +527,10 @@ function httpGetJson(port, path, headers = {}) {
             assert.strictEqual(hiReqDoc.transactionId, 'tx-live-99');
             assert.strictEqual(vaultBoundTxn, 'tx-live-99');
             assert.strictEqual(inboxUpdates[0].status, 'PROCESSED');
+            assert.strictEqual(inboxUpdates[0].lockedAt, null);
             assert.strictEqual(inboxUpdates[0].hospitalId, hA);
 
-            // Verify M2 HIP path still routes exclusively to hip.service.onConsentNotify
+            // 2. Verify M2 HIP path routes through hipCallback.dispatcher -> hipConsentService without M1 fallthrough
             inboxUpdates.length = 0;
             AbdmInbox.findOneAndUpdate = async () => ({
                 _id: new mongoose.Types.ObjectId(),
@@ -537,18 +542,42 @@ function httpGetJson(port, path, headers = {}) {
                 attempts: 1,
             });
             Hospital.findOne = () => ({ select: () => ({ lean: async () => ({ _id: hA, abdm: { hipId: 'HIP_M2' } }) }) });
-            hipService.onConsentNotify = async (arg) => { hipCalls.push(arg); return { result: 'CONSENT_STORED' }; };
+            hipConsentService.handleConsentNotify = async (arg) => { m2Calls.push(arg); return { result: 'CONSENT_STORED' }; };
 
             await abdmInboxProcessor.processInbox(new mongoose.Types.ObjectId());
-            assert.strictEqual(hipCalls.length, 1);
-            assert.strictEqual(hipCalls[0].hipId, 'HIP_M2');
+            assert.strictEqual(m2Calls.length, 1);
+            assert.strictEqual(m2Calls[0].hipId, 'HIP_M2');
             assert.strictEqual(inboxUpdates[0].status, 'PROCESSED');
+            assert.strictEqual(inboxUpdates[0].lockedAt, null);
+            assert.strictEqual(inboxUpdates[0].meta.route, 'consentNotify');
+
+            // 3. Verify M1 legacy Scan & Share path continues routing to hip.service.onPatientShare
+            inboxUpdates.length = 0;
+            AbdmInbox.findOneAndUpdate = async () => ({
+                _id: new mongoose.Types.ObjectId(),
+                path: '/api/hiecm/patient-share/v3/share',
+                hipId: 'HIP_M1',
+                hiuId: null,
+                requestId: 'gw-m1-share-1',
+                payload: { profile: { patient: { healthId: 'pat@sbx' } } },
+                attempts: 1,
+            });
+            Hospital.findOne = () => ({ select: () => ({ lean: async () => ({ _id: hA, abdm: { hipId: 'HIP_M1' } }) }) });
+            hipService.onPatientShare = async (arg) => { m1ShareCalls.push(arg); return { result: 'SHARED' }; };
+
+            await abdmInboxProcessor.processInbox(new mongoose.Types.ObjectId());
+            assert.strictEqual(m1ShareCalls.length, 1);
+            assert.strictEqual(m1ShareCalls[0].hipId, 'HIP_M1');
+            assert.strictEqual(inboxUpdates[0].status, 'PROCESSED');
+            assert.strictEqual(inboxUpdates[0].lockedAt, null);
         } finally {
             AbdmInbox.findOneAndUpdate = origInboxFindUpd;
             AbdmInbox.updateOne = origInboxUpd;
             Hospital.findOne = origHospFindOne;
             m3Callbacks.onHealthInfoHiuRequest = origOnHiReq;
             hipService.onConsentNotify = origHipConsent;
+            hipService.onPatientShare = origHipShare;
+            hipConsentService.handleConsentNotify = origM2ConsentNotify;
             AbdmM3HealthInfoRequest.findOne = origHIFindOne;
             AbdmM3DataPushTxn.updateOne = origTxnUpdOne;
             AbdmM3AuditEvent.recordEvent = origAudit;

@@ -43,6 +43,7 @@ export const DENIED_ABHA_ROLE_SUBSTRINGS = [
 
 export const ALLOWED_ABHA_STAFF_ROLE_COMPACTS = new Set([
     'hospitaladmin',
+    'clinicadmin',
     'doctor',
     'clinicdoctor',
     'resident',
@@ -57,6 +58,7 @@ export const ALLOWED_ABHA_STAFF_ROLE_COMPACTS = new Set([
 export const CUSTOM_ABHA_PERMISSIONS = [
     'abdm_manage',
     'abha_manage',
+    'clinical_manage',
     'visit_intake',
     'visit_diagnose',
     'appointment_manage',

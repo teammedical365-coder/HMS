@@ -158,6 +158,12 @@ const labReportSchema = new mongoose.Schema({
     default: null,
     index: true
   },
+  clinicPatientId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'ClinicPatient',
+    default: null,
+    index: true
+  },
   patientSnapshot: {
     name: { type: String, default: '', trim: true },
     uhid: { type: String, default: '', trim: true },

@@ -22,6 +22,7 @@ const TreatmentPlan = require('../models/treatmentPlan.model');
 const Notification = require('../models/notification.model');
 const User = require('../models/user.model');
 const quotaService = require('../services/appointmentQuota.service');
+const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
 // ─── Report upload configuration ─────────────────────────────────────────────
 const reportsDir = path.join(__dirname, '../../uploads/patient-reports');
@@ -612,7 +613,19 @@ router.post('/patients/:id/reports', verifyClinicStaff, uploadReport.single('rep
         const entry = { name: reportName, filename: req.file.filename, mimetype: req.file.mimetype };
         patient.reports.push(entry);
         await patient.save();
-        res.json({ success: true, report: patient.reports[patient.reports.length - 1], message: 'Report uploaded' });
+        const savedClinicReport = patient.reports[patient.reports.length - 1];
+        if (savedClinicReport) {
+            void hipAutoHook.onClinicalDocumentUploaded({
+                hospitalId: patient.clinicId || hid(req),
+                sourceModel: 'ClinicPatientReport',
+                sourceRecordId: savedClinicReport._id || savedClinicReport.filename,
+                patientId: patient._id,
+                patientModel: 'ClinicPatient',
+                recordDate: savedClinicReport.uploadedAt || new Date(),
+                hiType: 'HealthDocumentRecord',
+            }).catch(() => {});
+        }
+        res.json({ success: true, report: savedClinicReport, message: 'Report uploaded' });
     } catch (err) {
         if (req.file) { try { fs.unlinkSync(req.file.path); } catch (_) {} }
         console.error('[upload-report]', err.message);
@@ -987,6 +1000,16 @@ router.put('/appointments/:id/complete', verifyClinicStaff, async (req, res) => 
 
         await appt.save();
 
+        void hipAutoHook.onOpdConsultationCompleted({
+            hospitalId: appt.hospitalId || hid(req),
+            appointmentId: appt._id,
+            patientId: appt.clinicPatientId || appt.userId,
+            patientModel: appt.clinicPatientId ? 'ClinicPatient' : 'User',
+            recordDate: appt.appointmentDate || new Date(),
+            hasConsultation: true,
+            hasPrescription: Boolean(appt.pharmacy?.length || appt.prescriptions?.length),
+        }).catch(() => {});
+
         // Sync vitals to ClinicPatient document if clinicPatientId is set
         if (vitals && typeof vitals === 'object' && appt.clinicPatientId) {
             await ClinicPatient.updateOne(
@@ -1063,6 +1086,16 @@ router.put('/appointments/:id/update-consultation', verifyClinicStaff, async (re
         if (amount !== undefined) appt.amount = amount;
 
         await appt.save();
+
+        void hipAutoHook.onOpdConsultationCompleted({
+            hospitalId: appt.hospitalId || hid(req),
+            appointmentId: appt._id,
+            patientId: appt.clinicPatientId || appt.userId,
+            patientModel: appt.clinicPatientId ? 'ClinicPatient' : 'User',
+            recordDate: appt.appointmentDate || new Date(),
+            hasConsultation: Boolean(appt.diagnosis || appt.doctorNotes || appt.status === 'completed'),
+            hasPrescription: Boolean(appt.pharmacy?.length || appt.prescriptions?.length),
+        }).catch(() => {});
 
         if (Array.isArray(appt.labTests) && appt.labTests.length > 0) {
             try {
