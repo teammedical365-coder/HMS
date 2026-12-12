@@ -1,14 +1,16 @@
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useBranding } from '../../context/BrandingContext';
 import { patientAuthAPI, uploadAPI } from '../../utils/api';
-import { canAccessM3HiuSummary, getCurrentAuthUser } from '../../utils/abdmAccess';
+import { abdmPhase3API } from '../../utils/abdmApi';
+import { canAccessAbhaForUser, canAccessM3HiuSummary, getCurrentAuthUser } from '../../utils/abdmAccess';
 import SlotPicker from '../../components/SlotPicker';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
 import './PatientDashboard.css';
 
 const AbdmHiuDashboard = lazy(() => import('../../components/abdm/m3/AbdmHiuDashboard'));
+const AbdmSection = lazy(() => import('../../components/abdm/AbdmSection'));
 
 const PatientDashboard = () => {
     const navigate = useNavigate();
@@ -69,6 +71,20 @@ const PatientDashboard = () => {
     const [editForm, setEditForm] = useState(null);
     const [updatingProfile, setUpdatingProfile] = useState(false);
     const [uploadingAvatar, setUploadingAvatar] = useState(false);
+
+    const authSelfUser = useMemo(
+        () => getCurrentAuthUser({ context: 'patient', fallbackUser: patient }),
+        [patient]
+    );
+    const effectiveSelfPatient = useMemo(() => {
+        if (profileData?._id) return profileData;
+        if (patient?.linkedPatientProfileId) {
+            return { ...patient, _id: patient.linkedPatientProfileId };
+        }
+        return null;
+    }, [profileData, patient]);
+    const canSelfAccessAbha = Boolean(effectiveSelfPatient?._id && authSelfUser && canAccessAbhaForUser(authSelfUser));
+    const canSelfAccessM3Hiu = Boolean(effectiveSelfPatient?._id && authSelfUser && canAccessM3HiuSummary(authSelfUser));
 
     const handleEditClick = () => {
         if (!profileData) return;
@@ -679,6 +695,41 @@ const PatientDashboard = () => {
                             <p>Personal details & MRN</p>
                         </div>
                     </div>
+                    {canSelfAccessAbha && (
+                        <div style={{ marginTop: 20 }}>
+                            <Suspense fallback={<div style={{ padding: 14, color: '#64748b' }}>Loading ABDM ABHA self-service section...</div>}>
+                                <AbdmSection
+                                    patient={effectiveSelfPatient}
+                                    compact={true}
+                                    portalContext="patient"
+                                    authUser={authSelfUser}
+                                    onPatientUpdate={async (updatedAbha) => {
+                                        setProfileData((prev) => (prev ? {
+                                            ...prev,
+                                            abdm: {
+                                                ...(prev.abdm || {}),
+                                                ...(updatedAbha || {}),
+                                            },
+                                        } : prev));
+                                        try {
+                                            const statusRes = await abdmPhase3API.getStatus(effectiveSelfPatient._id, { authScope: 'patient' });
+                                            if (statusRes?.success && statusRes.abdm) {
+                                                setProfileData((prev) => (prev ? {
+                                                    ...prev,
+                                                    abdm: {
+                                                        ...(prev.abdm || {}),
+                                                        ...statusRes.abdm,
+                                                    },
+                                                } : prev));
+                                            }
+                                        } catch {
+                                            // Keep optimistic ABHA fields from verification response if status refresh fails
+                                        }
+                                    }}
+                                />
+                            </Suspense>
+                        </div>
+                    )}
                 </div>
             </div>
         );
@@ -1027,25 +1078,18 @@ const PatientDashboard = () => {
                     </div>
                 )}
 
-                {(() => {
-                    const effectiveSelfPatient = profileData?._id
-                        ? profileData
-                        : (patient?.linkedPatientProfileId ? { ...patient, _id: patient.linkedPatientProfileId } : null);
-                    const authSelfUser = getCurrentAuthUser({ context: 'patient', fallbackUser: patient });
-                    if (!effectiveSelfPatient?._id || !authSelfUser || !canAccessM3HiuSummary(authSelfUser)) return null;
-                    return (
-                        <div style={{ marginTop: 20 }}>
-                            <Suspense fallback={<div style={{ padding: 14, color: '#64748b' }}>Loading ABDM external health records...</div>}>
-                                <AbdmHiuDashboard
-                                    patient={effectiveSelfPatient}
-                                    compact={true}
-                                    portalContext="patient"
-                                    authUser={authSelfUser}
-                                />
-                            </Suspense>
-                        </div>
-                    );
-                })()}
+                {canSelfAccessM3Hiu && (
+                    <div style={{ marginTop: 20 }}>
+                        <Suspense fallback={<div style={{ padding: 14, color: '#64748b' }}>Loading ABDM external health records...</div>}>
+                            <AbdmHiuDashboard
+                                patient={effectiveSelfPatient}
+                                compact={true}
+                                portalContext="patient"
+                                authUser={authSelfUser}
+                            />
+                        </Suspense>
+                    </div>
+                )}
             </div>
         );
     };
@@ -1524,6 +1568,41 @@ const PatientDashboard = () => {
                             </div>
                         )}
                     </div>
+                    {canSelfAccessAbha && (
+                        <div style={{ marginTop: 20 }}>
+                            <Suspense fallback={<div style={{ padding: 14, color: '#64748b' }}>Loading ABDM ABHA self-service section...</div>}>
+                                <AbdmSection
+                                    patient={effectiveSelfPatient}
+                                    compact={true}
+                                    portalContext="patient"
+                                    authUser={authSelfUser}
+                                    onPatientUpdate={async (updatedAbha) => {
+                                        setProfileData((prev) => (prev ? {
+                                            ...prev,
+                                            abdm: {
+                                                ...(prev.abdm || {}),
+                                                ...(updatedAbha || {}),
+                                            },
+                                        } : prev));
+                                        try {
+                                            const statusRes = await abdmPhase3API.getStatus(effectiveSelfPatient._id, { authScope: 'patient' });
+                                            if (statusRes?.success && statusRes.abdm) {
+                                                setProfileData((prev) => (prev ? {
+                                                    ...prev,
+                                                    abdm: {
+                                                        ...(prev.abdm || {}),
+                                                        ...statusRes.abdm,
+                                                    },
+                                                } : prev));
+                                            }
+                                        } catch {
+                                            // Keep optimistic ABHA fields from verification response if status refresh fails
+                                        }
+                                    }}
+                                />
+                            </Suspense>
+                        </div>
+                    )}
                 </div>
             </div>
         );

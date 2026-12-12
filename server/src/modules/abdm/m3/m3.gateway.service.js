@@ -42,6 +42,9 @@ function resolveFacilityHiuId(hospital = null) {
  * Preserves outbound safety guard, Bearer session cache, X-CM-ID, REQUEST-ID, and TIMESTAMP headers.
  */
 async function callHiuGateway(path, { hiuId, body, correlationId = null, extraHeaders = {}, retryable = false } = {}) {
+    if (!m3Config.isM3Enabled()) {
+        throw createGatewayValidationError('ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)', 503, 'ABDM_M3_DISABLED');
+    }
     const cleanHiuId = assertValidHiuId(hiuId);
     const cleanPath = String(path || '').trim();
     if (!cleanPath.startsWith('/')) {

@@ -44,13 +44,13 @@ router.get('/create/suggestions/:patientId', abhaController.authorizeAbhaAccess,
 router.post('/create/abha-address', abhaController.authorizeAbhaAccess, abdmStatusLimiter, abhaController.createAbhaAddress);
 
 // 4. Link via ABHA Address (PHR Login)
-router.post('/address/search', abhaController.authorizeAbhaFacilityAccess, abdmStatusLimiter, abhaController.searchAddress);
+router.post('/address/search', abhaController.authorizeAbhaFacilityStaffOnly, abdmStatusLimiter, abhaController.searchAddress);
 router.post('/address/start', abhaController.authorizeAbhaAccess, abdmOtpGenerateUserLimiter, abdmOtpGenerateLimiter, abhaController.startAddress);
 router.post('/address/resend', abhaController.authorizeAbhaAccess, abdmOtpGenerateUserLimiter, abdmOtpResendFloodLimiter, abdmOtpResendLimiter, abhaController.resendAddress);
 router.post('/address/verify', abhaController.authorizeAbhaAccess, abdmOtpVerifyLimiter, abhaController.verifyAddress);
 
 // 5. Find / Recover ABHA by Mobile
-router.post('/find-mobile/search', abhaController.authorizeAbhaFacilityAccess, abdmStatusLimiter, abhaController.searchMobile);
+router.post('/find-mobile/search', abhaController.authorizeAbhaFacilityStaffOnly, abdmStatusLimiter, abhaController.searchMobile);
 router.post('/find-mobile/start', abhaController.authorizeAbhaAccess, abdmOtpGenerateUserLimiter, abdmOtpGenerateLimiter, abhaController.startFindMobile);
 router.post('/find-mobile/resend', abhaController.authorizeAbhaAccess, abdmOtpGenerateUserLimiter, abdmOtpResendFloodLimiter, abdmOtpResendLimiter, abhaController.resendFindMobile);
 router.post('/find-mobile/verify', abhaController.authorizeAbhaAccess, abdmOtpVerifyLimiter, abhaController.verifyFindMobile);
@@ -65,7 +65,7 @@ router.get('/card/:patientId', abhaController.authorizeAbhaAccess, abdmStatusLim
 router.get('/qr/:patientId', abhaController.authorizeAbhaAccess, abdmStatusLimiter, abhaController.getAbhaQr);
 router.post('/profile/update-mobile/start', abhaController.authorizeAbhaAccess, abdmOtpGenerateUserLimiter, abdmOtpGenerateLimiter, abhaController.startUpdateMobile);
 router.post('/profile/update-mobile/verify', abhaController.authorizeAbhaAccess, abdmOtpVerifyLimiter, abhaController.verifyUpdateMobile);
-router.post('/lookup', abhaController.authorizeAbhaFacilityAccess, abdmStatusLimiter, abhaController.lookupPatient);
+router.post('/lookup', abhaController.authorizeAbhaFacilityStaffOnly, abdmStatusLimiter, abhaController.lookupPatient);
 router.post('/unlink', abhaController.authorizeAbhaAccess, abdmStatusLimiter, abhaController.unlinkAbha);
 
 // 8. Phase 4: Pre-Registration ABHA Flows (Hospital & Clinic Intake before Patient ID saved)
@@ -74,8 +74,22 @@ router.post('/pre-reg/resend', abhaController.authorizeAbhaPreRegAccess, abdmOtp
 router.post('/pre-reg/verify', abhaController.authorizeAbhaPreRegAccess, abdmOtpVerifyLimiter, abhaController.verifyPreReg);
 
 // 9. Phase 4: Identity Verification Manual Reviews & Read-Only Mapping Audit
-router.get('/audit-mappings', abhaController.authorizeAbhaFacilityAccess, abdmStatusLimiter, abhaController.auditMappings);
-router.get('/reviews', abhaController.authorizeAbhaFacilityAccess, abdmStatusLimiter, abhaController.listReviews);
-router.post('/reviews/:reviewId/resolve', abhaController.authorizeAbhaFacilityAccess, abdmStatusLimiter, abhaController.resolveReview);
+router.get('/audit-mappings', abhaController.authorizeAbhaFacilityStaffOnly, abdmStatusLimiter, abhaController.auditMappings);
+router.get('/reviews', abhaController.authorizeAbhaFacilityStaffOnly, abdmStatusLimiter, abhaController.listReviews);
+router.post('/reviews/:reviewId/resolve', abhaController.authorizeAbhaFacilityStaffOnly, abdmStatusLimiter, abhaController.resolveReview);
+
+router.get('/profile/:patientId', verifyToken, abhaController.authorizeAbhaAccess, abdmStatusLimiter, abhaController.getProfile);
+router.post('/create/mobile/resend', verifyToken, abhaController.authorizeAbhaAccess, abdmOtpResendLimiter, abhaController.resendCreateMobile);
+router.post('/create/email/resend', verifyToken, abhaController.authorizeAbhaAccess, abdmOtpResendLimiter, abhaController.resendCreateEmail);
+router.post('/profile/update-mobile/resend', verifyToken, abhaController.authorizeAbhaAccess, abdmOtpResendLimiter, abhaController.resendUpdateMobile);
+
+router.get('/pre-reg/suggestions', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmStatusLimiter, abhaController.getPreRegSuggestions);
+router.post('/pre-reg/abha-address', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmOtpVerifyLimiter, abhaController.createPreRegAbhaAddress);
+router.post('/pre-reg/mobile/start', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmOtpGenerateLimiter, abhaController.startPreRegMobile);
+router.post('/pre-reg/mobile/verify', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmOtpVerifyLimiter, abhaController.verifyPreRegMobile);
+router.post('/pre-reg/email/start', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmOtpGenerateLimiter, abhaController.startPreRegEmail);
+router.post('/pre-reg/email/verify', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmOtpVerifyLimiter, abhaController.verifyPreRegEmail);
+router.get('/pre-reg/card/:sessionId', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmStatusLimiter, abhaController.getPreRegCard);
+router.get('/pre-reg/qr/:sessionId', verifyToken, abhaController.authorizeAbhaPreRegAccess, abdmStatusLimiter, abhaController.getPreRegQr);
 
 module.exports = router;

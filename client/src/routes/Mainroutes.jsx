@@ -6,6 +6,7 @@ import Navbar from '../components/Navbar';
 import DashboardLayout from '../components/layouts/DashboardLayout';
 import ProtectedRoute from '../components/ProtectedRoute';
 import M3HiuRouteGuard from '../components/abdm/m3/M3HiuRouteGuard';
+import { safeReadStorageJson } from '../utils/abdmAccess';
 import LabProtectedRoute from '../components/lab/LabProtectedRoute';
 import PatientProtectedRoute from '../components/PatientProtectedRoute';
 import RouteLoadingFallback from '../components/common/RouteLoadingFallback';
@@ -193,7 +194,7 @@ const RESERVED_SUBDOMAINS = ['admin', 'www', 'api', 'signup'];
 
 const SmartDashboardRedirector = () => {
     const subdomain = getSubdomain();
-    const u = JSON.parse(localStorage.getItem('user') || '{}');
+    const u = safeReadStorageJson('user', {});
     const roleStr = (u.role || '').toLowerCase();
     
     // Dedicated Single Doctor OPD Plan → Patient Monitoring Hub
@@ -536,7 +537,7 @@ const MainRoutes = () => {
                                 <Route path="patient/:id" element={<ProtectedRoute requiredPermissions={[]}><UnifiedPatientProfile /></ProtectedRoute>} />
                                 <Route path="my-dashboard" element={<ProtectedRoute requiredPermissions={[]}>
                                     {(() => {
-                                        const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                        const u = safeReadStorageJson('user', {});
                                         if (u.subscriptionPlan === 'free_doctor_opd') {
         return <Navigate to="/opd/tray" replace />;
     }
@@ -555,7 +556,7 @@ const MainRoutes = () => {
                                 {/* Transitions between roles/admin */}
                                 <Route path="doctor/dashboard" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'resident', 'resident doctor', 'residentdoctor']}>
                                     {(() => {
-                                        const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                        const u = safeReadStorageJson('user', {});
                                         if (u.subscriptionPlan === 'free_doctor_opd') return <Navigate to="/opd/tray" replace />;
                                         return <DoctorDashboard />;
                                     })()}
@@ -563,7 +564,7 @@ const MainRoutes = () => {
                                 <Route path="doctor/cases" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'resident', 'resident doctor', 'residentdoctor']}><DoctorDashboard /></ProtectedRoute>} />
                                 <Route path="doctor/patients" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'resident', 'resident doctor', 'residentdoctor']}>
                                     {(() => {
-                                        const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                        const u = safeReadStorageJson('user', {});
                                         if (u.subscriptionPlan === 'free_doctor_opd') return <Navigate to="/opd/tray" replace />;
                                         return <Patient />;
                                     })()}
@@ -572,14 +573,14 @@ const MainRoutes = () => {
                                 <Route path="doctor/patient/:id" element={<ProtectedRoute requiredPermissions={['visit_diagnose']} allowedRoles={['doctor', 'clinic doctor']}><DoctorPatientDetails /></ProtectedRoute>} />
                                 <Route path="doctor/ai-assistant" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'hospitaladmin', 'superadmin', 'centraladmin']}>
                                     {(() => {
-                                        const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                        const u = safeReadStorageJson('user', {});
                                         if (u.subscriptionPlan === 'free_doctor_opd') return <Navigate to="/opd/tray" replace />;
                                         return <AIAssistant />;
                                     })()}
                                 </ProtectedRoute>} />
                                 <Route path="doctor/surgeries" element={<ProtectedRoute allowedRoles={['doctor', 'clinic doctor', 'clinicdoctor', 'hospitaladmin', 'superadmin', 'centraladmin']}>
                                     {(() => {
-                                        const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                        const u = safeReadStorageJson('user', {});
                                         if (u.subscriptionPlan === 'free_doctor_opd') return <Navigate to="/opd/tray" replace />;
                                         return <DoctorSurgeries />;
                                     })()}
@@ -616,7 +617,7 @@ const MainRoutes = () => {
                                 <Route path="hospitaladmin" element={
                                     <ProtectedRoute allowedRoles={['hospitaladmin', 'hospital admin', 'admin', 'centraladmin', 'superadmin', 'doctor', 'clinic doctor', 'reception', 'receptionist']}>
                                           {(() => {
-                                              const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                              const u = safeReadStorageJson('user', {});
                                               const useClinicHub = u.clinicType === 'clinic' || u.subscriptionPlan === 'starter';
                                               if (useClinicHub) return <ClinicDashboard />;
                                               const r = String(u.roleName || u._roleData?.name || u.role || '').toLowerCase().trim();

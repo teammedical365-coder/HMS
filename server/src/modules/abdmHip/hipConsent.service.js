@@ -4,8 +4,8 @@ const defaultPatientResolver = require('./hipPatientResolver.service');
 const defaultCryptoService = require('./hipCrypto.service');
 
 function getDefaultModels() {
-    const { HipConsentArtefact } = require('../../models/abdmHip');
-    return { HipConsentArtefact };
+    const { HipConsentArtefact, HipDataTransferJob } = require('../../models/abdmHip');
+    return { HipConsentArtefact, HipDataTransferJob };
 }
 
 function toValidDateOrNull(raw) {
@@ -69,7 +69,7 @@ function createHipConsentService({
         }
 
         const now = new Date();
-        const { HipConsentArtefact } = getModels();
+        const { HipConsentArtefact, HipDataTransferJob } = getModels();
         const existing = await execOne(HipConsentArtefact, { hospitalId, consentId });
 
         let artefactDoc = existing;
@@ -80,59 +80,64 @@ function createHipConsentService({
         ).toLowerCase().trim();
 
         if (status === 'GRANTED') {
-            const permission = cd.permission || {};
-            const dateRange = permission.dateRange || {};
-            const hiTypes = Array.isArray(cd.hiTypes) ? cd.hiTypes.map(String) : [];
-            const careContexts = Array.isArray(cd.careContexts)
-                ? cd.careContexts.map((cc) => ({
-                    patientReference: String(cc.patientReference || ''),
-                    careContextReference: String(cc.careContextReference || ''),
-                }))
-                : [];
+            if (existing && (existing.status === 'REVOKED' || existing.revokedAt)) {
+                // Monotonic guard: an out-of-order GRANTED notification must never resurrect a REVOKED consent
+                artefactDoc = existing;
+            } else {
+                const permission = cd.permission || {};
+                const dateRange = permission.dateRange || {};
+                const hiTypes = Array.isArray(cd.hiTypes) ? cd.hiTypes.map(String) : [];
+                const careContexts = Array.isArray(cd.careContexts)
+                    ? cd.careContexts.map((cc) => ({
+                        patientReference: String(cc.patientReference || ''),
+                        careContextReference: String(cc.careContextReference || ''),
+                    }))
+                    : [];
 
-            const fields = {
-                hospitalId,
-                hipId: effectiveHipId,
-                consentId,
-                status: 'GRANTED',
-                patientAbhaAddress,
-                hiTypes,
-                careContexts,
-                permission: {
-                    accessMode: permission.accessMode ? String(permission.accessMode) : null,
-                    dateRange: {
-                        from: toValidDateOrNull(dateRange.from),
-                        to: toValidDateOrNull(dateRange.to),
+                const fields = {
+                    hospitalId,
+                    hipId: effectiveHipId,
+                    consentId,
+                    status: 'GRANTED',
+                    patientAbhaAddress,
+                    hiTypes,
+                    careContexts,
+                    permission: {
+                        accessMode: permission.accessMode ? String(permission.accessMode) : null,
+                        dateRange: {
+                            from: toValidDateOrNull(dateRange.from),
+                            to: toValidDateOrNull(dateRange.to),
+                        },
+                        dataEraseAt: toValidDateOrNull(permission.dataEraseAt),
+                        frequency: permission.frequency || {},
                     },
-                    dataEraseAt: toValidDateOrNull(permission.dataEraseAt),
-                    frequency: permission.frequency || {},
-                },
-                purpose: {
-                    text: cd.purpose && cd.purpose.text ? String(cd.purpose.text) : null,
-                    code: cd.purpose && cd.purpose.code ? String(cd.purpose.code) : null,
-                    refUri: cd.purpose && cd.purpose.refUri ? String(cd.purpose.refUri) : null,
-                },
-                hiu: {
-                    id: cd.hiu && cd.hiu.id ? String(cd.hiu.id) : null,
-                    name: cd.hiu && cd.hiu.name ? String(cd.hiu.name) : null,
-                },
-                hip: {
-                    id: cd.hip && cd.hip.id ? String(cd.hip.id) : effectiveHipId,
-                    name: cd.hip && cd.hip.name ? String(cd.hip.name) : null,
-                },
-                consentManager: {
-                    id: cd.consentManager && cd.consentManager.id ? String(cd.consentManager.id) : null,
-                },
-                notifyRequestId: requestId || null,
-                grantedAt: toValidDateOrNull(cd.createdAt) || now,
-                rawArtefact: cd,
-            };
+                    purpose: {
+                        text: cd.purpose && cd.purpose.text ? String(cd.purpose.text) : null,
+                        code: cd.purpose && cd.purpose.code ? String(cd.purpose.code) : null,
+                        refUri: cd.purpose && cd.purpose.refUri ? String(cd.purpose.refUri) : null,
+                    },
+                    hiu: {
+                        id: cd.hiu && cd.hiu.id ? String(cd.hiu.id) : null,
+                        name: cd.hiu && cd.hiu.name ? String(cd.hiu.name) : null,
+                    },
+                    hip: {
+                        id: cd.hip && cd.hip.id ? String(cd.hip.id) : effectiveHipId,
+                        name: cd.hip && cd.hip.name ? String(cd.hip.name) : null,
+                    },
+                    consentManager: {
+                        id: cd.consentManager && cd.consentManager.id ? String(cd.consentManager.id) : null,
+                    },
+                    notifyRequestId: requestId || null,
+                    grantedAt: (existing && existing.grantedAt) || toValidDateOrNull(cd.createdAt) || now,
+                    rawArtefact: cd,
+                };
 
-            artefactDoc = await HipConsentArtefact.findOneAndUpdate(
-                { hospitalId, consentId },
-                { $set: fields },
-                { upsert: true, new: true }
-            );
+                artefactDoc = await HipConsentArtefact.findOneAndUpdate(
+                    { hospitalId, consentId },
+                    { $set: fields },
+                    { upsert: true, new: true }
+                );
+            }
         } else if (status === 'REVOKED') {
             const update = {
                 hospitalId,
@@ -148,21 +153,37 @@ function createHipConsentService({
                 { $set: update },
                 { upsert: true, new: true }
             );
+            if (HipDataTransferJob && typeof HipDataTransferJob.updateMany === 'function') {
+                await HipDataTransferJob.updateMany(
+                    { hospitalId, consentId, status: { $in: ['QUEUED', 'FETCHING', 'ENCRYPTING', 'PUSHING'] } },
+                    { $set: { status: 'REJECTED', error: { code: 'ABDM-1062', message: 'Consent revoked during transfer' } } }
+                ).catch(() => {});
+            }
         } else {
-            const update = {
-                hospitalId,
-                hipId: effectiveHipId,
-                consentId,
-                status: 'EXPIRED',
-                patientAbhaAddress,
-                notifyRequestId: requestId || null,
-                expiredAt: now,
-            };
-            artefactDoc = await HipConsentArtefact.findOneAndUpdate(
-                { hospitalId, consentId },
-                { $set: update },
-                { upsert: true, new: true }
-            );
+            if (existing && (existing.status === 'REVOKED' || existing.revokedAt)) {
+                artefactDoc = existing;
+            } else {
+                const update = {
+                    hospitalId,
+                    hipId: effectiveHipId,
+                    consentId,
+                    status: 'EXPIRED',
+                    patientAbhaAddress,
+                    notifyRequestId: requestId || null,
+                    expiredAt: now,
+                };
+                artefactDoc = await HipConsentArtefact.findOneAndUpdate(
+                    { hospitalId, consentId },
+                    { $set: update },
+                    { upsert: true, new: true }
+                );
+            }
+            if (HipDataTransferJob && typeof HipDataTransferJob.updateMany === 'function') {
+                await HipDataTransferJob.updateMany(
+                    { hospitalId, consentId, status: { $in: ['QUEUED', 'FETCHING', 'ENCRYPTING', 'PUSHING'] } },
+                    { $set: { status: 'REJECTED', error: { code: 'ABDM-1063', message: 'Consent expired during transfer' } } }
+                ).catch(() => {});
+            }
         }
 
         await gateway.sendOnConsentNotify({

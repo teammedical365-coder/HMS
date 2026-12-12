@@ -12,13 +12,20 @@ import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { getAbdmLockedFields } from '../../utils/abdmValidation';
+import {
+    canAccessAbhaForUser,
+    canAccessHipForUser,
+    canAccessM3HiuSummary,
+    canInspectM3Readiness,
+    safeReadStorageJson,
+} from '../../utils/abdmAccess';
 import { AbdmHipDashboard } from '../../components/abdm/hip';
 
 // ─── PDF HELPERS ──────────────────────────────────────────────────────────────
 const getClinicInfo = () => {
     try {
-        const h = JSON.parse(localStorage.getItem('hospitalContext') || 'null');
-        const u = JSON.parse(localStorage.getItem('user') || '{}');
+        const h = safeReadStorageJson('hospitalContext', null);
+        const u = safeReadStorageJson('user', {});
         return { hName: h?.name || u?.hospitalName || 'Clinic', hAddr: [h?.address, h?.city, h?.state].filter(Boolean).join(', '), hPhone: h?.phone || '', issuedBy: u?.name || 'Staff' };
     } catch { return { hName: 'Clinic', hAddr: '', hPhone: '', issuedBy: 'Staff' }; }
 };
@@ -526,7 +533,7 @@ const MODES = [
 // ─────────────────────────────────────────────
 const ClinicDashboard = () => {
     const navigate = useNavigate();
-    const currentUser = JSON.parse(localStorage.getItem('user') || '{}');
+    const currentUser = safeReadStorageJson('user', {});
     const getInitialMode = () => {
         const role = (currentUser?.role || '').toLowerCase();
         if (role === 'doctor' || role === 'clinic doctor') return 'doctor';
@@ -557,6 +564,11 @@ const ClinicDashboard = () => {
     };
  
     const isClinicDoctorUser = (currentUser?.role || '').toLowerCase().includes('doctor');
+    const canAbha = canAccessAbhaForUser(currentUser);
+    const canHip = canAccessHipForUser(currentUser);
+    const canHiu = canAccessM3HiuSummary(currentUser);
+    const canReadiness = canInspectM3Readiness(currentUser);
+    const canShowAbdmTab = canAbha || canHip || canHiu || canReadiness;
 
     return (
         <div className="clinic-dashboard">
@@ -566,6 +578,7 @@ const ClinicDashboard = () => {
                     <div className="switcher-label">Mode:</div>
                     <div className="switcher-buttons">
                         {MODES.filter(m => {
+                            if (m.id === 'abdm' && !canShowAbdmTab) return false;
                             const role = (currentUser?.role || '').toLowerCase();
                             if (role === 'doctor' || role === 'clinic doctor') return ['doctor', 'patients', 'overview', 'abdm'].includes(m.id);
                             if (role === 'reception' || role === 'receptionist') return ['reception', 'patients', 'overview', 'billing', 'plans', 'abdm'].includes(m.id);
@@ -618,19 +631,25 @@ const ClinicDashboard = () => {
 
             <div className="clinic-mode-content">
                 {mode === 'overview' && <OverviewMode />}
-                {mode === 'patients' && <PatientsMode onBookToken={goToReception} setPendingDownload={setPendingDownload} />}
+                {mode === 'patients' && <PatientsMode onBookToken={goToReception} setPendingDownload={setPendingDownload} currentUser={currentUser} />}
                 {mode === 'doctor' && <DoctorMode setPendingDownload={setPendingDownload} />}
                 {mode === 'reception' && <ReceptionMode preselectedPatient={preselectedPatient} clearPreselected={() => setPreselectedPatient(null)} setPendingDownload={setPendingDownload} />}
                 {mode === 'pharmacy' && <PharmacyMode />}
                 {mode === 'billing' && <BillingMode />}
                 {mode === 'plans' && <TreatmentPlanMode />}
                 {mode === 'abdm' && (
-                    <div style={{ display: 'grid', gap: '16px' }}>
-                        <AbdmReadinessPanel mode="clinic" />
-                        <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />
-                        <AbdmHiuDashboard compact={true} />
-                        <AbdmHipDashboard mode="clinic" />
-                    </div>
+                    canShowAbdmTab ? (
+                        <div style={{ display: 'grid', gap: '16px' }}>
+                            {canReadiness && <AbdmReadinessPanel mode="clinic" />}
+                            {canAbha && <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />}
+                            {canHiu && <AbdmHiuDashboard compact={true} />}
+                            {canHip && <AbdmHipDashboard mode="clinic" />}
+                        </div>
+                    ) : (
+                        <div className="clinic-card" style={{ padding: '24px', textAlign: 'center', color: '#b91c1c' }}>
+                            You are not authorized to access ABDM clinic modules.
+                        </div>
+                    )
                 )}
             </div>
         </div>
@@ -1188,7 +1207,7 @@ const PatientReportPanel = ({ patientId, patientName }) => {
 // ═══════════════════════════════════════════════════
 // PATIENTS MODE
 // ═══════════════════════════════════════════════════
-const PatientsMode = ({ onBookToken, setPendingDownload }) => {
+const PatientsMode = ({ onBookToken, setPendingDownload, currentUser = null }) => {
     const navigate = useNavigate();
     const [tab, setTab] = useState('list');
     const [patients, setPatients] = useState([]);
@@ -1641,27 +1660,31 @@ const PatientsMode = ({ onBookToken, setPendingDownload }) => {
                     ) : (
                         <>
                             <h3 style={{ marginBottom: '16px' }}>👤 Register New Patient</h3>
-                            <AbdmRegistrationWidget
-                                formDemographics={{
-                                    name: form.name,
-                                    gender: form.gender,
-                                    dob: form.dob,
-                                    age: form.age,
-                                    mobile: form.phone,
-                                }}
-                                onVerifiedChange={setAbdmPreReg}
-                                onApplyDemographics={(fill) => {
-                                    setForm((prev) => ({
-                                        ...prev,
-                                        name: fill.fullName || [fill.firstName, fill.lastName].filter(Boolean).join(' ') || prev.name,
-                                        gender: fill.gender || prev.gender,
-                                        dob: fill.dob || prev.dob,
-                                        age: fill.age || prev.age,
-                                        phone: fill.mobile || prev.phone,
-                                    }));
-                                }}
-                                onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`, { state: { isClinicPatient: true } })}
-                            />
+                            {canAccessAbhaForUser(currentUser || safeReadStorageJson('user', {})) && (
+                                <AbdmRegistrationWidget
+                                    formDemographics={{
+                                        name: form.name,
+                                        gender: form.gender,
+                                        dob: form.dob,
+                                        age: form.age,
+                                        mobile: form.phone,
+                                    }}
+                                    onVerifiedChange={setAbdmPreReg}
+                                    onApplyDemographics={(fill) => {
+                                        setForm((prev) => ({
+                                            ...prev,
+                                            name: fill.fullName || [fill.firstName, fill.lastName].filter(Boolean).join(' ') || prev.name,
+                                            gender: fill.gender || prev.gender,
+                                            dob: fill.dob || prev.dob,
+                                            age: fill.age || prev.age,
+                                            phone: fill.mobile || prev.phone,
+                                            email: fill.email || prev.email,
+                                            address: fill.address || prev.address,
+                                        }));
+                                    }}
+                                    onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`, { state: { isClinicPatient: true } })}
+                                />
+                            )}
                             {/* Added paddingBottom so native DatePicker popup isn't clipped by the bottom of screen/emulator */}
                             <form onSubmit={handleRegister} className="clinic-form-grid" style={{ paddingBottom: '120px' }}>
                                 <div className="clinic-form-group">
@@ -2992,7 +3015,7 @@ const DoctorMode = ({ setPendingDownload }) => {
             {/* Tab switcher */}
             <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
                 {[{ id: 'staff', label: '👥 Doctor & Staff List' }, { id: 'queue', label: '🩺 Today\'s Queue' }]
-                    .filter(t => !(t.id === 'queue' && (JSON.parse(localStorage.getItem('user') || '{}')?.role || '').toLowerCase() === 'hospitaladmin'))
+                    .filter(t => !(t.id === 'queue' && (safeReadStorageJson('user', {})?.role || '').toLowerCase() === 'hospitaladmin'))
                     .map(t => (
                     <button key={t.id} className={tab === t.id ? 'clinic-btn-primary' : 'clinic-btn-secondary'}
                         style={{ padding: '8px 18px', fontSize: '13px' }} onClick={() => setTab(t.id)}>

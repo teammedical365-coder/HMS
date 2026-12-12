@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import toast from 'react-hot-toast';
-import { FiMessageSquare, FiSend, FiX, FiClock, FiCheckCircle } from 'react-icons/fi';
-import { sendPatientSmsDeepLink } from '../../../utils/abdmHipApi';
+import { FiMessageSquare, FiSend, FiX, FiClock, FiAlertTriangle } from 'react-icons/fi';
+import { sendPatientSmsDeepLink, formatHipApiError } from '../../../utils/abdmHipApi';
 import './AbdmHip.css';
 
 const extractPhone10 = (raw) => {
@@ -38,6 +38,7 @@ const HipSmsDeepLinkModal = ({
         extractPhone10(patient?.phone || patient?.mobile || patient?.abdm?.abhaMobile || '')
     );
     const [submitting, setSubmitting] = useState(false);
+    const submittingRef = useRef(false);
     const [error, setError] = useState('');
     const [queuedResult, setQueuedResult] = useState(null);
 
@@ -62,6 +63,7 @@ const HipSmsDeepLinkModal = ({
 
     const handleSubmit = async (e) => {
         e.preventDefault();
+        if (submitting || submittingRef.current) return;
         const trimmed = String(careContextInfo || '').trim();
         if (!trimmed) {
             setError('Care context description is required for SMS invitation.');
@@ -72,6 +74,7 @@ const HipSmsDeepLinkModal = ({
             setError('Please enter a valid 10-digit Indian mobile number starting with 6-9.');
             return;
         }
+        submittingRef.current = true;
         setSubmitting(true);
         setError('');
         try {
@@ -80,20 +83,26 @@ const HipSmsDeepLinkModal = ({
                 careContextInfo: trimmed,
                 phoneNo: cleanPhone,
             });
+            const isMockResult = Boolean(
+                res?.mocked ||
+                res?.deliveryMode === 'LOCAL_MOCK' ||
+                res?.responseStatus === 'MOCK_QUEUED'
+            );
             setQueuedResult(res);
-            if (res?.mocked) {
-                toast.success(res.message || 'SMS deep-link queued (Local Mock Mode)');
+            if (isMockResult) {
+                toast(res?.message || 'Local Mock Mode active — SMS deep-link simulated locally (no SMS sent)', { icon: '⚠️' });
             } else {
-                toast.success('SMS deep-link queued — awaiting ABDM delivery callback');
+                toast.success(res?.message || 'SMS deep-link queued with ABDM Gateway — awaiting delivery callback');
             }
             if (typeof onSent === 'function') {
                 onSent(res);
             }
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Failed to queue SMS deep-link';
-            setError(msg);
-            toast.error(msg);
+            const fullMsg = formatHipApiError(err, 'Failed to queue SMS deep-link');
+            setError(fullMsg);
+            toast.error(fullMsg);
         } finally {
+            submittingRef.current = false;
             setSubmitting(false);
         }
     };
@@ -177,38 +186,50 @@ const HipSmsDeepLinkModal = ({
 
                         {error && <div className="abdm-hip-error-box">{error}</div>}
 
-                        {queuedResult && (
-                            <div className={`abdm-hip-banner ${queuedResult.mocked ? 'abdm-hip-banner--ready' : 'abdm-hip-banner--pending'}`}>
-                                <div className="abdm-hip-stack" style={{ gap: 6, width: '100%' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                                        {queuedResult.mocked ? (
-                                            <span className="abdm-hip-pill abdm-hip-pill--green">
-                                                <FiCheckCircle size={12} />
-                                                Acknowledged (Local Mock Mode)
-                                            </span>
-                                        ) : (
-                                            <span className="abdm-hip-pill abdm-hip-pill--amber">
-                                                <FiClock size={12} />
-                                                Queued / Pending Callback
-                                            </span>
-                                        )}
-                                        {queuedResult.phoneNoMasked && (
-                                            <span className="abdm-hip-mono">
-                                                Target: {queuedResult.phoneNoMasked}
-                                            </span>
-                                        )}
-                                    </div>
-                                    <div className="abdm-hip-muted">
-                                        Request ID: <span className="abdm-hip-mono">{queuedResult.requestId || '—'}</span>
-                                    </div>
-                                    <div className="abdm-hip-muted">
-                                        {queuedResult.mocked
-                                            ? (queuedResult.message || 'SMS deep-link queued (Local Mock Mode)')
-                                            : <>Gateway accepted (HTTP 202). Final delivery status arrives asynchronously on <span className="abdm-hip-mono">/patients/sms/on-notify</span>.</>}
+                        {queuedResult && (() => {
+                            const isMockResult = Boolean(
+                                queuedResult.mocked ||
+                                queuedResult.deliveryMode === 'LOCAL_MOCK' ||
+                                queuedResult.responseStatus === 'MOCK_QUEUED'
+                            );
+                            return (
+                                <div className="abdm-hip-banner abdm-hip-banner--pending">
+                                    <div className="abdm-hip-stack" style={{ gap: 6, width: '100%' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                                            {isMockResult ? (
+                                                <span className="abdm-hip-pill abdm-hip-pill--slate">
+                                                    <FiAlertTriangle size={12} />
+                                                    Mock Simulation Only (No SMS Sent)
+                                                </span>
+                                            ) : (
+                                                <span className="abdm-hip-pill abdm-hip-pill--amber">
+                                                    <FiClock size={12} />
+                                                    Queued at ABDM Gateway (Awaiting Callback)
+                                                </span>
+                                            )}
+                                            {queuedResult.phoneNoMasked && (
+                                                <span className="abdm-hip-mono">
+                                                    Target: {queuedResult.phoneNoMasked}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <div className="abdm-hip-muted">
+                                            Request ID: <span className="abdm-hip-mono">{queuedResult.requestId || '—'}</span>
+                                            {queuedResult.responseStatus && (
+                                                <>
+                                                    {' · '}Status: <span className="abdm-hip-mono">{queuedResult.responseStatus}</span>
+                                                </>
+                                            )}
+                                        </div>
+                                        <div className="abdm-hip-muted">
+                                            {isMockResult
+                                                ? (queuedResult.message || 'Local Mock Mode is enabled. NO request was sent to ABDM Gateway or patient mobile.')
+                                                : <>Gateway accepted (HTTP 202). Final delivery confirmation arrives asynchronously on <span className="abdm-hip-mono">/patients/sms/on-notify</span>.</>}
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
-                        )}
+                            );
+                        })()}
                     </div>
 
                     <div className="abdm-hip-modal-footer">

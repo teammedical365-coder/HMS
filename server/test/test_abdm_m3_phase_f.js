@@ -1639,6 +1639,47 @@ async function main() {
             assert.strictEqual(purgedList.body.data.records[0].summary, undefined);
             assert.strictEqual(purgedList.body.data.records[0].expired, true);
         });
+
+        // 25. P1 Tasks 7 & 8: Recovery worker wiring + M3 runtime feature gating across routes, services, callbacks & gateway
+        await runTest('M3F-25', 'P1 Tasks 7 & 8: M3 recovery worker skips disabled/disconnected & recovers when enabled; ABDM_M3_ENABLED=false fails closed 503', async () => {
+            resetRuntime();
+            const savedM3Enabled = process.env.ABDM_M3_ENABLED;
+            try {
+                // 1. Disconnected DB guard skips safely
+                const sweepDisconnected = await m3DataFlow.runM3RecoverySweep();
+                assert.strictEqual(sweepDisconnected.skipped, true);
+                assert.strictEqual(sweepDisconnected.reason, 'db_not_connected');
+
+                // 2. Runtime gating blocks routes, callbacks, gateway & services when ABDM_M3_ENABLED=false
+                process.env.ABDM_M3_ENABLED = 'false';
+                const disabledList = await httpJson(port, 'GET', '/api/abdm/m3/consents', null, { Authorization: `Bearer ${signAuthUser(docA)}` });
+                assert.strictEqual(disabledList.status, 503);
+                assert.strictEqual(disabledList.body.code, 'ABDM_M3_DISABLED');
+
+                await assert.rejects(
+                    () => m3DataFlow.completeHealthInfoTransfer({ hospitalId: docA.hospitalId, transactionId: 'txn-disabled' }),
+                    (e) => e.status === 503 && e.code === 'ABDM_M3_DISABLED'
+                );
+                await assert.rejects(
+                    () => m3Callbacks.handleDataPush({ headers: {}, body: {} }),
+                    (e) => e.status === 503 && e.code === 'ABDM_M3_DISABLED'
+                );
+                const disabledRec = await m3DataFlow.recoverPendingCompletions({ hospitalId: docA.hospitalId });
+                assert.strictEqual(disabledRec.disabled, true);
+                assert.strictEqual(disabledRec.scanned, 0);
+
+                // 3. Re-enable M3 -> verify server.js wires startM3RecoveryWorker & worker start/stop safe
+                process.env.ABDM_M3_ENABLED = 'true';
+                const serverSrc = require('fs').readFileSync(require('path').join(__dirname, '../server.js'), 'utf8');
+                assert.match(serverSrc, /startM3RecoveryWorker\(/);
+                const timer = m3DataFlow.startM3RecoveryWorker({ intervalMs: 60000 });
+                assert.ok(timer);
+                m3DataFlow.stopM3RecoveryWorker();
+            } finally {
+                if (savedM3Enabled === undefined) delete process.env.ABDM_M3_ENABLED;
+                else process.env.ABDM_M3_ENABLED = savedM3Enabled;
+            }
+        });
     } finally {
         await new Promise((resolve) => server.close(resolve));
         await new Promise((resolve) => jwksServer.close(resolve));

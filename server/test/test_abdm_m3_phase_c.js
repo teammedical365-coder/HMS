@@ -173,7 +173,7 @@ function httpPostJson(port, path, body, headers = {}) {
             res.on('end', () => {
                 let parsed = chunks;
                 try { parsed = JSON.parse(chunks); } catch (_) {}
-                resolve({ status: res.statusCode, body: parsed });
+                resolve({ status: res.statusCode, headers: res.headers, body: parsed });
             });
         });
         req.on('error', reject);
@@ -196,7 +196,7 @@ function httpGetJson(port, path, headers = {}) {
             res.on('end', () => {
                 let parsed = chunks;
                 try { parsed = JSON.parse(chunks); } catch (_) {}
-                resolve({ status: res.statusCode, body: parsed });
+                resolve({ status: res.statusCode, headers: res.headers, body: parsed });
             });
         });
         req.on('error', reject);
@@ -1238,6 +1238,80 @@ function httpGetJson(port, path, headers = {}) {
             const appPushCheck = await httpPostJson(port, '/api/abdm/m3/data-push', { transactionId: 't1' });
             assert.strictEqual(appPushCheck.status, 401);
             assert.ok(appPushCheck.body && appPushCheck.body.error && appPushCheck.body.error.message.includes('peer data push'));
+
+            // P0-5a: Route-scoped >2MB JSON body allowed on POST /api/abdm/m3/data-push while generic /api/abdm/m3/consents enforces 2mb cap
+            const bigPayload = { transactionId: 't-big', blob: 'x'.repeat(2_600_000) };
+            const bigPushRes = await httpPostJson(port, '/api/abdm/m3/data-push', bigPayload);
+            assert.strictEqual(bigPushRes.status, 401, `Expected 401 auth check (not 413 PayloadTooLarge) on data-push >2MB, got ${bigPushRes.status}`);
+            const bigConsentsRes = await httpPostJson(port, '/api/abdm/m3/consents', bigPayload, {
+                Authorization: `Bearer ${signAuthUser({ _id: docId, role: 'doctor', hospitalId: hA })}`,
+            });
+            assert.strictEqual(bigConsentsRes.status, 413, `Expected 413 PayloadTooLarge on standard /consents >2MB, got ${bigConsentsRes.status}`);
+
+            // P0-5b: Runtime ABDM_M3_ENABLED=false fail-closed gate (readiness stays inspectable; operational routes & data-push return 503)
+            const prevM3Flag = process.env.ABDM_M3_ENABLED;
+            process.env.ABDM_M3_ENABLED = 'false';
+            try {
+                assert.strictEqual(m3Config.isM3Enabled(), false);
+                const readyWhenDisabled = await httpGetJson(port, '/api/abdm/m3/readiness', {
+                    Authorization: `Bearer ${signAuthUser({ _id: adminId, role: 'hospitaladmin', hospitalId: hA })}`,
+                });
+                assert.strictEqual(readyWhenDisabled.status, 200);
+                assert.strictEqual(readyWhenDisabled.body.data.enabled, false);
+                assert.strictEqual(readyWhenDisabled.body.data.runtimeActive, false);
+
+                const disabledConsents = await httpGetJson(port, '/api/abdm/m3/consents', {
+                    Authorization: `Bearer ${signAuthUser({ _id: docId, role: 'doctor', hospitalId: hA })}`,
+                });
+                assert.strictEqual(disabledConsents.status, 503);
+                assert.strictEqual(disabledConsents.body.code, 'ABDM_M3_DISABLED');
+
+                const disabledPush = await httpPostJson(port, '/api/abdm/m3/data-push', { transactionId: 't-dis' });
+                assert.strictEqual(disabledPush.status, 503);
+                assert.strictEqual(disabledPush.body.error.errorCode, 'ABDM_M3_DISABLED');
+            } finally {
+                if (prevM3Flag === undefined) delete process.env.ABDM_M3_ENABLED;
+                else process.env.ABDM_M3_ENABLED = prevM3Flag;
+            }
+
+            // P0-5c: CORS_ORIGIN env var honored alongside CORS_ALLOWED_ORIGINS; rogue origins blocked
+            const appModPath = require.resolve('../src/app');
+            const prevAppCached = require.cache[appModPath];
+            const prevCorsOrigin = process.env.CORS_ORIGIN;
+            process.env.CORS_ORIGIN = 'https://pacific.hms.example.org/';
+            delete require.cache[appModPath];
+            let corsSrv = null;
+            try {
+                const corsApp = require('../src/app');
+                corsSrv = await new Promise((resolve) => {
+                    const s = corsApp.listen(0, '127.0.0.1', () => resolve(s));
+                });
+                const cPort = corsSrv.address().port;
+                const sendOptions = (originHeader) => new Promise((resolve, reject) => {
+                    const r = origHttpRequest({
+                        hostname: '127.0.0.1',
+                        port: cPort,
+                        path: '/healthz',
+                        method: 'OPTIONS',
+                        headers: { Origin: originHeader, 'Access-Control-Request-Method': 'GET' },
+                    }, (res) => {
+                        res.resume();
+                        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+                    });
+                    r.on('error', reject);
+                    r.end();
+                });
+                const okCors = await sendOptions('https://pacific.hms.example.org');
+                assert.strictEqual(okCors.headers['access-control-allow-origin'], 'https://pacific.hms.example.org');
+                const badCors = await sendOptions('https://evil.attacker.example');
+                assert.strictEqual(badCors.headers['access-control-allow-origin'], undefined);
+            } finally {
+                if (corsSrv) await new Promise((resolve) => corsSrv.close(resolve));
+                if (prevCorsOrigin === undefined) delete process.env.CORS_ORIGIN;
+                else process.env.CORS_ORIGIN = prevCorsOrigin;
+                delete require.cache[appModPath];
+                if (prevAppCached) require.cache[appModPath] = prevAppCached;
+            }
         } finally {
             server.close();
             User.findById = origUserFind;

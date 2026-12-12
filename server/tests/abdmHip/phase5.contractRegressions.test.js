@@ -2373,6 +2373,9 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             });
             assert.equal(gwFailOut.statusCode, 400);
             assert.equal(gwFailOut.body.success, false);
+            assert.equal(gwFailOut.body.message, 'Invalid SMS notification request');
+            assert.equal(gwFailOut.body.abdmCode, 'ABDM-1101');
+            assert.equal(gwFailOut.body.hipId, 'HFR-SMS-01');
             assert.equal(gwFailOut.body.abdmStatus, 400);
             assert.deepEqual(gwFailOut.body.abdmError, { error: { code: 'ABDM-1101', message: 'Invalid SMS notification request' } });
 
@@ -2453,13 +2456,17 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
 
             assert.equal(out.statusCode, 200);
             assert.equal(out.body.success, true);
+            assert.equal(out.body.accepted, false);
             assert.equal(out.body.mocked, true);
-            assert.equal(out.body.status, 'ACKNOWLEDGED');
-            assert.equal(out.body.message, 'SMS deep-link queued (Local Mock Mode)');
+            assert.equal(out.body.deliveryMode, 'LOCAL_MOCK');
+            assert.equal(out.body.responseStatus, 'MOCK_QUEUED');
+            assert.equal(out.body.status, 'MOCKED');
+            assert.notEqual(out.body.status, 'ACKNOWLEDGED');
+            assert.match(out.body.message, /NO SMS sent/i);
 
             const stored = await localModels.HipSmsNotification.findOne({ hospitalId: hospId, requestId: out.body.requestId });
             assert.ok(stored);
-            assert.equal(stored.status, 'ACKNOWLEDGED');
+            assert.equal(stored.status, 'MOCKED');
 
             // Production guard: never mocks when ABDM_ENV=production or NODE_ENV=production
             process.env.ABDM_ENV = 'production';
@@ -2471,16 +2478,641 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
                 /Should never hit network in SMS mock mode|No gateway tokenProvider/
             );
 
-            // Frontend API & modal check
+            // Frontend API & modal check: never render green 'Acknowledged (Local Mock Mode)' or toast.success on mock
             const apiSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/utils/abdmHipApi.js'), 'utf8');
             const modalSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/components/abdm/hip/HipSmsDeepLinkModal.jsx'), 'utf8');
             assert.match(apiSrc, /body\.phoneNo = String\(phoneNo\)\.trim\(\)/);
             assert.match(modalSrc, /\^\[6-9\]\\d\{9\}\$/);
             assert.match(modalSrc, /phoneNo: cleanPhone/);
-            assert.match(modalSrc, /if \(res\?\.mocked\)/);
+            assert.match(modalSrc, /isMockResult/);
+            assert.equal(modalSrc.includes('Acknowledged (Local Mock Mode)'), false);
+            assert.match(modalSrc, /Mock Simulation Only \(No SMS Sent\)/);
         } finally {
             if (savedMock === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
             else process.env.ABDM_MOCK_LINK_TOKEN = savedMock;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+            if (savedAbdmEnv === undefined) delete process.env.ABDM_ENV;
+            else process.env.ABDM_ENV = savedAbdmEnv;
+        }
+    });
+
+    it('P1-SMS/RBAC: SMS notify2 hip.name sanitization, duplicate submit 409 lock, ABDM-9999 -> 502 + header redaction & visit_intake RBAC', async () => {
+        const path = require('path');
+        const fs = require('fs');
+        const { ABDM_TEXT_REGEX, ABDM_PHONE_E164_REGEX } = hipConstants;
+        const { createAbdmHipController, authorizeHipAccess } = require('../../src/modules/abdmHip/abdmHip.controller');
+
+        const savedMock = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedNodeEnv = process.env.NODE_ENV;
+        try {
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            process.env.NODE_ENV = 'test';
+
+            // 1. Constants regexes reject unsafe characters & bad phone numbers
+            assert.equal(ABDM_TEXT_REGEX.test('Apollo & Sunrise Clinic (Main)!'), false);
+            assert.equal(ABDM_TEXT_REGEX.test('Apollo Sunrise Clinic - OPD'), true);
+            assert.equal(ABDM_PHONE_E164_REGEX.test('+919876543210'), true);
+            assert.equal(ABDM_PHONE_E164_REGEX.test('9876543210'), false);
+
+            const hospId = oid();
+            const userId = oid();
+            const localModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+            const resolver = createPatientResolver({
+                models: {
+                    Hospital: createStaticModel([{ _id: hospId, name: 'Apollo & <Sunrise> Clinic!', isActive: true, abdm: { enabled: true, hipId: 'HFR-P1-SMS' } }]),
+                    User: createStaticModel([{ _id: userId, hospitalId: hospId, name: 'SMS Patient', phone: '9876543210', gender: 'F', dob: '1991-02-02', isActive: true, abdm: {} }]),
+                    ClinicPatient: createStaticModel([]),
+                },
+            });
+
+            let gwMode = 'slow_ok';
+            let sentPayloads = [];
+            let resolveSlowGw;
+            const gw = new HipGatewayAdapter({
+                config: { env: 'sandbox', gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'mock-jwt',
+                httpClient: async (cfg) => {
+                    sentPayloads.push(cfg.data);
+                    if (gwMode === 'slow_ok') {
+                        await new Promise((r) => { resolveSlowGw = r; setTimeout(r, 40); });
+                        return { status: 202, data: {} };
+                    }
+                    if (gwMode === 'abdm_9999' || gwMode === 'abdm_1024') {
+                        const err = new Error('Dependent service unavailable');
+                        err.status = 400;
+                        err.abdmCode = gwMode === 'abdm_9999' ? 'ABDM-9999' : 'ABDM-1024';
+                        err.response = {
+                            status: 400,
+                            headers: {
+                                authorization: 'Bearer top-secret-jwt',
+                                'x-api-key': 'secret-key',
+                                'x-trace-id': 'trace-123',
+                            },
+                            data: { error: { code: err.abdmCode, message: 'Dependent service unavailable' } },
+                        };
+                        throw err;
+                    }
+                    return { status: 202, data: {} };
+                },
+            });
+
+            const linking = createHipLinkingService({
+                models: localModels,
+                gateway: gw,
+                patientResolver: resolver,
+                config: { env: 'sandbox', xCmId: 'sbx' },
+            });
+            const ctrl = createAbdmHipController({ linkingService: linking, patientResolver: resolver, models: localModels });
+
+            // 2. Concurrent duplicate submission triggers in-flight lock (409 SMS_NOTIFY_DUPLICATE)
+            //    while first call sanitizes hip.name safely against ABDM_TEXT_REGEX
+            const res1 = { statusCode: 200, body: null };
+            const res2 = { statusCode: 200, body: null };
+            const reqPayload = {
+                effectiveHospitalId: String(hospId),
+                params: { patientId: String(userId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Visit', phoneNo: '9876543210' },
+            };
+            await Promise.all([
+                ctrl.sendSmsDeepLink(reqPayload, { status(c) { res1.statusCode = c; return this; }, json(p) { res1.body = p; return res1; } }),
+                ctrl.sendSmsDeepLink(reqPayload, { status(c) { res2.statusCode = c; return this; }, json(p) { res2.body = p; return res2; } }),
+            ]);
+            assert.equal(res1.statusCode, 202);
+            assert.equal(res1.body.responseStatus, 'GATEWAY_ACCEPTED');
+            assert.equal(res1.body.deliveryMode, 'LIVE_GATEWAY');
+            assert.equal(res2.statusCode, 409);
+            assert.equal(res2.body.code, 'SMS_NOTIFY_DUPLICATE');
+            assert.equal(res2.body.responseStatus, 'CONFLICT');
+            assert.equal(res2.body.conflictReason, 'SMS_NOTIFY_IN_FLIGHT');
+            assert.equal(sentPayloads.length, 1);
+            assert.ok(ABDM_TEXT_REGEX.test(sentPayloads[0].notification.hip.name), 'Sanitized hip.name must satisfy ABDM_TEXT_REGEX');
+            assert.ok(!sentPayloads[0].notification.hip.name.includes('<'));
+
+            // 3. Immediate sequential repeat hits 30s recent REQUESTED dedup (409)
+            const res3 = { statusCode: 200, body: null };
+            await ctrl.sendSmsDeepLink(reqPayload, { status(c) { res3.statusCode = c; return this; }, json(p) { res3.body = p; return res3; } });
+            assert.equal(res3.statusCode, 409);
+            assert.equal(res3.body.code, 'SMS_NOTIFY_DUPLICATE');
+            assert.equal(res3.body.responseStatus, 'CONFLICT');
+            assert.equal(res3.body.conflictReason, 'SMS_NOTIFY_COOLDOWN');
+            assert.ok(Number.isInteger(res3.body.retryAfterSeconds) && res3.body.retryAfterSeconds >= 1);
+
+            // 4. Upstream ABDM-9999 & ABDM-1024 map to HTTP 502 & redact upstream secret headers in logs
+            gwMode = 'abdm_9999';
+            const capturedErrLogs = [];
+            const origConsoleErr = console.error;
+            console.error = (...args) => {
+                capturedErrLogs.push(args);
+                return origConsoleErr.apply(console, args);
+            };
+            const res9999 = { statusCode: 200, body: null };
+            try {
+                await ctrl.sendSmsDeepLink({
+                    ...reqPayload,
+                    body: { patientModel: 'User', careContextInfo: 'OPD', phoneNo: '9876543211' },
+                }, { status(c) { res9999.statusCode = c; return this; }, json(p) { res9999.body = p; return res9999; } });
+            } finally {
+                console.error = origConsoleErr;
+            }
+            assert.equal(res9999.statusCode, 502);
+            assert.equal(res9999.body.responseStatus, 'GATEWAY_FAILED');
+            assert.equal(res9999.body.deliveryMode, 'LIVE_GATEWAY');
+            assert.equal(res9999.body.abdmStatus, 400);
+            const flatLogs = JSON.stringify(capturedErrLogs);
+            assert.ok(!flatLogs.includes('top-secret-jwt'), 'Secret auth header must be redacted from logs');
+            assert.ok(!flatLogs.includes('secret-key'), 'Secret API key header must be redacted from logs');
+
+            gwMode = 'abdm_1024';
+            const res1024 = { statusCode: 200, body: null };
+            await ctrl.sendSmsDeepLink({
+                ...reqPayload,
+                body: { patientModel: 'User', careContextInfo: 'OPD', phoneNo: '9876543212' },
+            }, { status(c) { res1024.statusCode = c; return this; }, json(p) { res1024.body = p; return res1024; } });
+            assert.equal(res1024.statusCode, 502);
+            assert.equal(res1024.body.responseStatus, 'GATEWAY_FAILED');
+
+            // 5. authorizeHipAccess permits visit_intake custom permission & modal has synchronous submittingRef
+            let nextCalled = false;
+            authorizeHipAccess({
+                user: { _id: oid(), hospitalId: String(hospId), role: 'Custom Intake', _roleData: { name: 'Custom Intake', permissions: ['visit_intake'] } },
+                headers: {},
+                query: {},
+                body: {},
+            }, { status() { return { json() {} }; } }, () => { nextCalled = true; });
+            assert.equal(nextCalled, true, 'visit_intake must be authorized for M2 HIP routes');
+
+            const modalSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/components/abdm/hip/HipSmsDeepLinkModal.jsx'), 'utf8');
+            assert.match(modalSrc, /submittingRef\.current/);
+        } finally {
+            if (savedMock === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMock;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+        }
+    });
+
+    it('Fix 20: SMS Deep-Link Sandbox cred mock-bypass guard, 4 explicit response statuses, 409 diagnostics, RBAC/tenant isolation & SW FetchEvent safety', async () => {
+        const path = require('path');
+        const fs = require('fs');
+        const { isMockSmsNotifyEnabled } = require('../../src/modules/abdmHip/hipGateway.adapter');
+        const { createAbdmHipController, authorizeHipAccess } = require('../../src/modules/abdmHip/abdmHip.controller');
+
+        const savedMockToken = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedMockSms = process.env.ABDM_MOCK_SMS_NOTIFY;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const savedAbdmEnv = process.env.ABDM_ENV;
+
+        try {
+            process.env.NODE_ENV = 'development';
+            process.env.ABDM_ENV = 'sandbox';
+            delete process.env.ABDM_MOCK_SMS_NOTIFY;
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+
+            // 1. Live Sandbox credentials prevent ABDM_MOCK_LINK_TOKEN=true from silently mocking sms/notify2
+            const configuredSandboxCfg = {
+                env: 'sandbox',
+                gatewayBase: 'https://dev.abdm.gov.in/api/hiecm',
+                xCmId: 'sbx',
+                timeoutMs: 5000,
+                clientId: 'sbx-client-id',
+                clientSecret: 'sbx-client-secret',
+                isConfigured: () => true,
+            };
+            assert.equal(isMockSmsNotifyEnabled(configuredSandboxCfg), false);
+
+            // Explicit ABDM_MOCK_SMS_NOTIFY='false' overrides even without credentials
+            process.env.ABDM_MOCK_SMS_NOTIFY = 'false';
+            assert.equal(isMockSmsNotifyEnabled({ env: 'sandbox', isConfigured: () => false }), false);
+
+            // Explicit ABDM_MOCK_SMS_NOTIFY='true' enables outside production, but NEVER in production
+            process.env.ABDM_MOCK_SMS_NOTIFY = 'true';
+            assert.equal(isMockSmsNotifyEnabled(configuredSandboxCfg), true);
+            process.env.ABDM_ENV = 'production';
+            assert.equal(isMockSmsNotifyEnabled(configuredSandboxCfg), false);
+
+            // Reset to live Sandbox mode with ABDM_MOCK_LINK_TOKEN=true left on in env (user scenario)
+            process.env.ABDM_ENV = 'sandbox';
+            delete process.env.ABDM_MOCK_SMS_NOTIFY;
+
+            const hospPacific = oid();
+            const hospDisabled = oid();
+            const hospOther = oid();
+            const patPacific = oid();
+            const patOther = oid();
+            const localModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+            const resolver = createPatientResolver({
+                models: {
+                    Hospital: createStaticModel([
+                        { _id: hospPacific, name: 'Pacific Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN0810041464' } },
+                        { _id: hospDisabled, name: 'Disabled Clinic', isActive: true, abdm: { enabled: false, hipId: null } },
+                        { _id: hospOther, name: 'Other Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN0810099999' } },
+                    ]),
+                    User: createStaticModel([
+                        { _id: patPacific, hospitalId: hospPacific, name: 'Pacific Patient', phone: '9876543210', gender: 'M', dob: '1990-01-01', isActive: true, abdm: {} },
+                        { _id: patOther, hospitalId: hospOther, name: 'Other Patient', phone: '9876500001', gender: 'F', dob: '1991-01-01', isActive: true, abdm: {} },
+                    ]),
+                    ClinicPatient: createStaticModel([]),
+                },
+            });
+
+            const liveGatewayRequests = [];
+            let nextGwBehavior = 'accept';
+            const gw = new HipGatewayAdapter({
+                config: configuredSandboxCfg,
+                tokenProvider: async () => 'sbx-gw-token',
+                httpClient: async (reqCfg) => {
+                    liveGatewayRequests.push(reqCfg);
+                    if (nextGwBehavior === 'fail') {
+                        const err = new Error('Gateway timeout/unavailable');
+                        err.status = 500;
+                        err.response = {
+                            status: 500,
+                            data: { error: { code: 'ABDM-9999', message: 'Dependent service unavailable' } },
+                        };
+                        throw err;
+                    }
+                    return { status: 202, data: { status: 'ACCEPTED' } };
+                },
+            });
+
+            const linking = createHipLinkingService({
+                models: localModels,
+                gateway: gw,
+                patientResolver: resolver,
+                config: configuredSandboxCfg,
+            });
+            const ctrl = createAbdmHipController({ linkingService: linking, patientResolver: resolver, models: localModels });
+            const invokeCtrl = async (req) => {
+                const res = { statusCode: 200, body: null };
+                await ctrl.sendSmsDeepLink(req, {
+                    status(c) { res.statusCode = c; return this; },
+                    json(p) { res.body = p; return res; },
+                });
+                return res;
+            };
+
+            // Status A: Explicit mock fallback (when explicitly enabled) NEVER spoofs 'ACKNOWLEDGED'
+            process.env.ABDM_MOCK_SMS_NOTIFY = 'true';
+            const mockOut = await invokeCtrl({
+                effectiveHospitalId: String(hospPacific),
+                params: { patientId: String(patPacific) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Visit', phoneNo: '9876543210' },
+            });
+            assert.equal(mockOut.statusCode, 200);
+            assert.equal(mockOut.body.responseStatus, 'MOCK_QUEUED');
+            assert.equal(mockOut.body.deliveryMode, 'LOCAL_MOCK');
+            assert.equal(mockOut.body.accepted, false);
+            assert.equal(mockOut.body.mocked, true);
+            assert.equal(mockOut.body.status, 'MOCKED');
+            assert.equal(liveGatewayRequests.length, 0);
+
+            // Switching to live Sandbox credentials (ABDM_MOCK_SMS_NOTIFY unset, ABDM_MOCK_LINK_TOKEN=true)
+            // MUST NOT be blocked by the prior 'MOCKED' DB record and MUST call live Sandbox Gateway!
+            delete process.env.ABDM_MOCK_SMS_NOTIFY;
+            const liveOut = await invokeCtrl({
+                effectiveHospitalId: String(hospPacific),
+                params: { patientId: String(patPacific) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Visit', phoneNo: '9876543210' },
+            });
+            assert.equal(liveOut.statusCode, 202);
+            assert.equal(liveOut.body.responseStatus, 'GATEWAY_ACCEPTED');
+            assert.equal(liveOut.body.deliveryMode, 'LIVE_GATEWAY');
+            assert.equal(liveOut.body.accepted, true);
+            assert.equal(liveOut.body.mocked, false);
+            assert.equal(liveOut.body.status, 'REQUESTED');
+            assert.equal(liveGatewayRequests.length, 1);
+            assert.equal(liveGatewayRequests[0].data.notification.hip.id, 'IN0810041464');
+            assert.equal('X-HIP-ID' in liveGatewayRequests[0].headers, false);
+
+            // Callback /patients/sms/on-notify transitions REQUESTED -> ACKNOWLEDGED
+            const cbRes = await linking.handleOnSmsNotify({
+                hospitalId: hospPacific,
+                payload: { response: { requestId: liveOut.body.requestId }, acknowledgement: { status: 'OK' } },
+            });
+            assert.equal(cbRes.result, 'ACKNOWLEDGED');
+
+            // Status B: Conflict 409 - Active REQUESTED cooldown
+            const firstLive = await invokeCtrl({
+                effectiveHospitalId: String(hospPacific),
+                params: { patientId: String(patPacific) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Follow-up', phoneNo: '9876543210' },
+            });
+            assert.equal(firstLive.statusCode, 202);
+            const cooldownConflict = await invokeCtrl({
+                effectiveHospitalId: String(hospPacific),
+                params: { patientId: String(patPacific) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Retry too soon', phoneNo: '9876543210' },
+            });
+            assert.equal(cooldownConflict.statusCode, 409);
+            assert.equal(cooldownConflict.body.success, false);
+            assert.equal(cooldownConflict.body.responseStatus, 'CONFLICT');
+            assert.equal(cooldownConflict.body.conflictReason, 'SMS_NOTIFY_COOLDOWN');
+            assert.equal(cooldownConflict.body.existingRequestId, firstLive.body.requestId);
+            assert.ok(cooldownConflict.body.retryAfterSeconds >= 1);
+
+            // Status B2: Conflict 409 - Missing/disabled facility ABDM configuration
+            const disabledConflict = await invokeCtrl({
+                effectiveHospitalId: String(hospDisabled),
+                params: { patientId: String(patPacific) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Visit', phoneNo: '9876543210' },
+            });
+            assert.equal(disabledConflict.statusCode, 409);
+            assert.equal(disabledConflict.body.responseStatus, 'CONFLICT');
+            assert.equal(disabledConflict.body.conflictReason, 'ABDM_NOT_ENABLED');
+
+            // Status C: Gateway Failure (502) clears REQUESTED -> FAILED
+            nextGwBehavior = 'fail';
+            const gwFailOut = await invokeCtrl({
+                effectiveHospitalId: String(hospPacific),
+                params: { patientId: String(patPacific) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Visit', phoneNo: '9876543299' },
+            });
+            assert.equal(gwFailOut.statusCode, 502);
+            assert.equal(gwFailOut.body.success, false);
+            assert.equal(gwFailOut.body.responseStatus, 'GATEWAY_FAILED');
+            assert.equal(gwFailOut.body.deliveryMode, 'LIVE_GATEWAY');
+
+            // Tenant isolation & RBAC preserved
+            const crossTenantOut = await invokeCtrl({
+                effectiveHospitalId: String(hospPacific),
+                params: { patientId: String(patOther) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Cross-Tenant', phoneNo: '9876500001' },
+            });
+            assert.equal(crossTenantOut.statusCode, 404);
+
+            for (const role of ['labtechnician', 'patient']) {
+                const deniedRes = { statusCode: 200, body: null };
+                authorizeHipAccess({
+                    user: { _id: oid(), hospitalId: String(hospPacific), role },
+                    headers: {},
+                    query: {},
+                    body: {},
+                }, { status(c) { deniedRes.statusCode = c; return this; }, json(p) { deniedRes.body = p; return deniedRes; } }, () => {
+                    throw new Error(`Denied role ${role} must not pass authorizeHipAccess`);
+                });
+                assert.equal(deniedRes.statusCode, 403);
+            }
+
+            // Service Worker FetchEvent safety checks
+            const swSrc = fs.readFileSync(path.join(__dirname, '../../../client/public/sw.js'), 'utf8');
+            assert.match(swSrc, /url\.pathname\.startsWith\('\/api\/'\)\s*\|\|\s*url\.pathname\.startsWith\('\/socket\.io\/'\)/);
+            assert.match(swSrc, /url\.origin\s*!==\s*self\.location\.origin/);
+            assert.equal(/\.catch\(\(\)\s*=>\s*cached\s*\)/.test(swSrc), false, 'SW must not resolve undefined on uncached CDN fetch error');
+        } finally {
+            if (savedMockToken === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMockToken;
+            if (savedMockSms === undefined) delete process.env.ABDM_MOCK_SMS_NOTIFY;
+            else process.env.ABDM_MOCK_SMS_NOTIFY = savedMockSms;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+            if (savedAbdmEnv === undefined) delete process.env.ABDM_ENV;
+            else process.env.ABDM_ENV = savedAbdmEnv;
+        }
+    });
+
+    it('Fix 20: Frontend canAccessHipForUser restores Patient Profile M2 visibility across Pacific Hospital sessions & admin wildcard roles while preserving RBAC/M3 isolation', async () => {
+        const path = require('path');
+        const fs = require('fs');
+        const { pathToFileURL } = require('url');
+        const abdmAccessMod = await import(pathToFileURL(path.join(__dirname, '../../../client/src/utils/abdmAccess.js')).href);
+        const hospId = String(oid());
+
+        // Allowed facility roles (regular & Pacific Hospital interactive sessions)
+        for (const role of ['hospitaladmin', 'clinicadmin', 'doctor', 'clinicdoctor', 'resident', 'receptionist', 'nurse']) {
+            assert.equal(abdmAccessMod.canAccessHipForUser({ role, hospitalId: hospId }), true, `Expected HIP access for ${role}`);
+            assert.equal(abdmAccessMod.canAccessHipForUser({ role, hospitalId: hospId, isPacificDemo: true }), true, `Expected HIP access for Pacific session ${role}`);
+        }
+        assert.equal(abdmAccessMod.canAccessHipForUser({ role: 'admin', permissions: ['*'], hospitalId: hospId }), true);
+        assert.equal(abdmAccessMod.canAccessHipForUser({ role: 'hospitaladmin', hospitalId: hospId, isPacificDemo: true, isDemoAccount: true }), true);
+
+        // Unauthorized / patient / escalated demo roles must remain denied
+        for (const role of ['patient', 'accountant', 'pharmacist', 'labtechnician', 'pathologist', 'phlebotomist', 'billing', 'cashier', 'otmanager', 'doctorassistant']) {
+            assert.equal(abdmAccessMod.canAccessHipForUser({ role, hospitalId: hospId }), false, `Expected HIP denial for ${role}`);
+            assert.equal(abdmAccessMod.canAccessHipForUser({ role, hospitalId: hospId, isPacificDemo: true }), false, `Expected HIP denial for Pacific ${role}`);
+        }
+        assert.equal(abdmAccessMod.canAccessHipForUser({ role: 'superadmin', isPacificDemo: true }), false);
+        assert.equal(abdmAccessMod.canAccessHipForUser({ role: 'centraladmin', hospitalId: hospId }), false);
+        assert.equal(abdmAccessMod.canAccessHipForUser({ role: 'doctor', hospitalId: null }), false);
+
+        // M3 HIU demo isolation must remain untouched
+        assert.equal(abdmAccessMod.canAccessM3HiuSummary({ role: 'doctor', hospitalId: hospId, isPacificDemo: true }), false);
+
+        // Verify Patient Profile mounts HipCareContextPanel cleanly alongside M1 and M3
+        for (const relPath of ['../../../client/src/pages/patient/UnifiedPatientProfile.jsx', '../../../client/src/pages/patient/ClinicPatientProfile.jsx']) {
+            const src = fs.readFileSync(path.join(__dirname, relPath), 'utf8');
+            assert.match(src, /const canManageHipCareContexts\s*=\s*canAccessHip\s*&&\s*!isPatientPortalUser\s*&&\s*Boolean\(currentUser\?\.hospitalId\)/);
+            assert.match(src, /<HipCareContextPanel/);
+        }
+    });
+
+    it('Fix 21: Gateway HTTP 400 errors on sms-notify / linking / context-notify extract ABDM details, flag placeholder IN1234567890, and format cleanly in frontend helper', async () => {
+        const path = require('path');
+        const fs = require('fs');
+        const { pathToFileURL } = require('url');
+        const savedMock = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedMockCc = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const savedAbdmEnv = process.env.ABDM_ENV;
+
+        try {
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'false';
+            process.env.NODE_ENV = 'test';
+            process.env.ABDM_ENV = 'sandbox';
+
+            const hospPlaceholderId = oid();
+            const patId = oid();
+            const localModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+            const resolver = createPatientResolver({
+                models: {
+                    Hospital: createStaticModel([
+                        { _id: hospPlaceholderId, name: 'Pacific Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN1234567890' } },
+                    ]),
+                    User: createStaticModel([
+                        {
+                            _id: patId,
+                            hospitalId: hospPlaceholderId,
+                            name: 'TUSHAR',
+                            phone: '6396770125',
+                            gender: 'M',
+                            dob: '1995-04-10',
+                            isActive: true,
+                            abdm: { isVerified: true, abhaNumber: '91-1234-5678-9012', abhaAddress: 'tushar@sbx' },
+                        },
+                    ]),
+                    ClinicPatient: createStaticModel([]),
+                },
+            });
+
+            let gwErrorFactory = null;
+            const gw = new HipGatewayAdapter({
+                config: { env: 'sandbox', gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+                tokenProvider: async () => 'mock-jwt',
+                httpClient: async () => {
+                    throw gwErrorFactory();
+                },
+            });
+            const linking = createHipLinkingService({
+                models: localModels,
+                gateway: gw,
+                patientResolver: resolver,
+                config: { env: 'sandbox', xCmId: 'sbx' },
+            });
+            const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+            const ctrl = createAbdmHipController({ linkingService: linking, patientResolver: resolver, models: localModels });
+            const invoke = async (fn, req) => {
+                const out = { statusCode: 200, body: null };
+                await fn(req, {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                });
+                return out;
+            };
+
+            // 1. Array error shape from ABDM Gateway + placeholder HIP ID IN1234567890
+            gwErrorFactory = () => {
+                const err = new Error('Request failed with status code 400');
+                err.status = 400;
+                err.response = {
+                    status: 400,
+                    data: [{ error: { code: 'ABDM-1006', message: 'Invalid HIP ID IN1234567890 or phoneNo format' } }],
+                };
+                return err;
+            };
+            const smsArrOut = await invoke(ctrl.sendSmsDeepLink, {
+                effectiveHospitalId: String(hospPlaceholderId),
+                params: { patientId: String(patId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'OPD Visit', phoneNo: '6396770125' },
+            });
+            assert.equal(smsArrOut.statusCode, 400);
+            assert.equal(smsArrOut.body.success, false);
+            assert.equal(smsArrOut.body.abdmCode, 'ABDM-1006');
+            assert.equal(smsArrOut.body.hipId, 'IN1234567890');
+            assert.equal(smsArrOut.body.message, 'Invalid HIP ID IN1234567890 or phoneNo format');
+            assert.equal(/Request failed with status code/i.test(smsArrOut.body.message), false);
+            assert.match(smsArrOut.body.hint, /IN1234567890/);
+            assert.equal(smsArrOut.body.responseStatus, 'GATEWAY_FAILED');
+
+            // 2. Empty upstream 400 body NEVER leaks raw Axios 'Request failed with status code 400'
+            gwErrorFactory = () => {
+                const err = new Error('Request failed with status code 400');
+                err.status = 400;
+                err.response = { status: 400, data: '' };
+                return err;
+            };
+            const smsEmptyOut = await invoke(ctrl.sendSmsDeepLink, {
+                effectiveHospitalId: String(hospPlaceholderId),
+                params: { patientId: String(patId) },
+                query: {},
+                body: { patientModel: 'User', careContextInfo: 'Retry empty error', phoneNo: '6396770126' },
+            });
+            assert.equal(smsEmptyOut.statusCode, 400);
+            assert.equal(/Request failed with status code/i.test(smsEmptyOut.body.message), false);
+            assert.match(smsEmptyOut.body.message, /HTTP 400.*IN1234567890/);
+
+            // 3. Same real-error extraction on linkPatientCareContexts and notifyContextUpdate
+            await localModels.HipLinkToken.create({
+                hospitalId: hospPlaceholderId,
+                hipId: 'IN1234567890',
+                patientId: patId,
+                patientModel: 'User',
+                abhaAddress: 'tushar@sbx',
+                requestId: 'tok-req-1',
+                tokenHash: 'hash',
+                tokenEncrypted: 'enc',
+                status: 'READY',
+                expiresAt: new Date(Date.now() + 3600 * 1000),
+                isUsable() { return true; },
+                decryptLinkToken() { return 'mock-plaintext-link-token'; },
+            });
+            // Seed a READY token that supports instance methods cleanly
+            const seededToken = await localModels.HipLinkToken.findOne({ requestId: 'tok-req-1' });
+            seededToken.isUsable = () => true;
+            seededToken.decryptLinkToken = () => 'plain-link-tok';
+
+            await localModels.HipCareContext.create({
+                hospitalId: hospPlaceholderId,
+                hipId: 'IN1234567890',
+                patientId: patId,
+                patientModel: 'User',
+                patientReference: 'MRN-TUSHAR',
+                referenceNumber: 'CC-OPD-T1',
+                display: 'OPD Visit',
+                hiType: 'OPConsultation',
+                sourceDb: 'master',
+                sourceModel: 'Appointment',
+                sourceRecordId: String(oid()),
+                recordDate: new Date(),
+                linkStatus: 'CREATED',
+                abhaAddress: 'tushar@sbx',
+            });
+
+            gwErrorFactory = () => {
+                const err = new Error('Request failed with status code 400');
+                err.status = 400;
+                err.response = { status: 400, data: { details: [{ field: 'patient.id', message: 'Invalid ABHA address' }] } };
+                return err;
+            };
+            const linkFailOut = await invoke(ctrl.linkPatientCareContexts, {
+                effectiveHospitalId: String(hospPlaceholderId),
+                params: { patientId: String(patId) },
+                query: {},
+                body: { patientModel: 'User', careContextRefs: ['CC-OPD-T1'] },
+            });
+            assert.equal(linkFailOut.statusCode, 400);
+            assert.equal(linkFailOut.body.message, 'patient.id: Invalid ABHA address');
+            assert.equal(/Request failed with status code/i.test(linkFailOut.body.message), false);
+
+            // 4. Frontend formatHipApiError handles both enriched & raw Axios responses safely
+            const abdmHipApiSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/utils/abdmHipApi.js'), 'utf8');
+            assert.match(abdmHipApiSrc, /export \{ formatHipApiError \}/);
+            const { formatHipApiError } = await import(pathToFileURL(path.join(__dirname, '../../../client/src/utils/abdmAccess.js')).href);
+            const rawAxiosFallbackMsg = formatHipApiError({
+                message: 'Request failed with status code 400',
+                response: {
+                    data: {
+                        message: 'Request failed with status code 400',
+                        abdmError: [{ error: { code: 'ABDM-1006', message: 'HIP ID IN1234567890 is invalid' } }],
+                        hipId: 'IN1234567890',
+                        hint: 'Update HIP ID',
+                    },
+                },
+            });
+            assert.equal(/Request failed with status code/i.test(rawAxiosFallbackMsg), false);
+            assert.match(rawAxiosFallbackMsg, /\[ABDM-1006\] HIP ID IN1234567890 is invalid/);
+            assert.match(rawAxiosFallbackMsg, /Update HIP ID/);
+
+            const smsModalSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/components/abdm/hip/HipSmsDeepLinkModal.jsx'), 'utf8');
+            const panelSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/components/abdm/hip/HipCareContextPanel.jsx'), 'utf8');
+            assert.match(smsModalSrc, /formatHipApiError\(/);
+            assert.match(panelSrc, /formatHipApiError\(/);
+        } finally {
+            if (savedMock === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMock;
+            if (savedMockCc === undefined) delete process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+            else process.env.ABDM_MOCK_CARE_CONTEXT_LINK = savedMockCc;
             if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
             else process.env.NODE_ENV = savedNodeEnv;
             if (savedAbdmEnv === undefined) delete process.env.ABDM_ENV;

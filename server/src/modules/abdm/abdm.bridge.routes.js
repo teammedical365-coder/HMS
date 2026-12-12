@@ -53,9 +53,13 @@ const requireHospitalAdmin = (req, res, next) => {
 
 router.get('/config', verifyToken, requirePlatformAdmin, c.getConfig);
 router.get('/readiness', verifyToken, requirePlatformAdmin, c.getReadiness);
+router.get('/facilities', verifyToken, requirePlatformAdmin, c.listFacilities);
+router.get('/hospitals/:hospitalId/status', verifyToken, requirePlatformAdmin, c.getHospitalStatusForPlatform);
+router.post('/hospitals/:hospitalId/verify', verifyToken, requirePlatformAdmin, c.verifyHospital);
 router.patch('/url', verifyToken, requirePlatformAdmin, c.registerUrl);   // kept path for the existing UI; body ignored
 router.get('/probe', verifyToken, requirePlatformAdmin, c.probe);
 router.get('/verify', verifyToken, requirePlatformAdmin, c.verify);
+router.put('/hospitals/:hospitalId/mapping', verifyToken, requirePlatformAdmin, c.saveHospitalMapping);
 router.put('/hospitals/:hospitalId/hip', verifyToken, requirePlatformAdmin, c.registerHospital);
 router.get('/hospital', verifyToken, requireHospitalAdmin, c.ownHospitalStatus);
 

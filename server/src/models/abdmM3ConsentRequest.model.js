@@ -53,6 +53,10 @@ const schema = new mongoose.Schema({
             message: 'At least one hiType is required on ConsentRequest',
         },
     },
+    requestedHiTypes: {
+        type: [{ type: String, enum: ALL_HI_TYPES }],
+        default: undefined,
+    },
     permission: {
         accessMode: { type: String, enum: ACCESS_MODES, default: 'VIEW' },
         dateRange: {
@@ -66,9 +70,26 @@ const schema = new mongoose.Schema({
             repeats: { type: Number, default: 0, min: 0 },
         },
     },
+    requestedPermission: { type: mongoose.Schema.Types.Mixed, default: null },
     artefactIds:           [{ type: String, trim: true }],
+    grantedAt:             { type: Date, default: null },
+    deniedAt:              { type: Date, default: null },
+    revokedAt:             { type: Date, default: null },
+    expiredAt:             { type: Date, default: null },
+    lastGatewayTimestamp:  { type: Date, default: null },
     lastGatewayCallbackAt: { type: Date, default: null },
     lastStatusSyncedAt:    { type: Date, default: null },
+    version:               { type: Number, default: 1, min: 1 },
+    previousVersions: [{
+        _id:         false,
+        version:     { type: Number },
+        modifiedAt:  { type: Date },
+        status:      { type: String },
+        hiTypes:     [{ type: String }],
+        permission:  { type: mongoose.Schema.Types.Mixed },
+        artefactIds: [{ type: String }],
+        reason:      { type: String, trim: true },
+    }],
     errorCode:             { type: String, default: null, trim: true },
     errorMessage:          { type: String, default: null, trim: true },
 }, {
@@ -94,5 +115,6 @@ schema.index(
 );
 schema.index({ hospitalId: 1, patientId: 1, createdAt: -1 });
 schema.index({ hospitalId: 1, patientAbhaAddress: 1, status: 1 });
+schema.index({ hospitalId: 1, status: 1, 'permission.dataEraseAt': 1 });
 
 module.exports = mongoose.models.AbdmM3ConsentRequest || mongoose.model('AbdmM3ConsentRequest', schema);

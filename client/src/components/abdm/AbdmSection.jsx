@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { abdmPhase3API } from '../../utils/abdmApi';
+import { getCurrentAuthUser, resolveNormalizedAbhaRole } from '../../utils/abdmAccess';
 import toast from 'react-hot-toast';
 import {
     FiShield,
@@ -42,10 +43,29 @@ const MODE_TABS = [
     { key: 'create', label: 'Create ABHA' },
 ];
 
-const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus = false, statusError = '' }) => {
+const AbdmSection = ({
+    patient,
+    onPatientUpdate,
+    compact = false,
+    loadingStatus = false,
+    statusError = '',
+    portalContext = 'auto',
+    authUser = null,
+}) => {
     const abdm = patient?.abdm || {};
     const isVerified = Boolean(abdm.isVerified);
     const patientId = patient?._id || patient?.id;
+    const isPatientPortal = useMemo(() => {
+        if (portalContext === 'patient') return true;
+        if (portalContext === 'staff') return false;
+        const resolvedUser = authUser || getCurrentAuthUser({ context: 'auto' });
+        const roleCompact = resolveNormalizedAbhaRole(resolvedUser).replace(/[\s_&-]+/g, '');
+        return roleCompact === 'patient';
+    }, [portalContext, authUser]);
+    const apiRequestOpts = useMemo(
+        () => (isPatientPortal ? { authScope: 'patient' } : {}),
+        [isPatientPortal]
+    );
 
     // Modal & flow state
     // modalMode: 'link' | 'create' | 'address' | 'aadhaar_login' | 'find_mobile' | 'update_mobile' | 'custom_address' | 'unlink' | null
@@ -98,7 +118,14 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
     const beneficiaryName = patient?.name || '';
 
     // Media preview & unlink state
-    const [mediaModal, setMediaModal] = useState(null); // { kind: 'card'|'qr', url, title }
+    const [mediaModal, setMediaModal] = useState(null); // { kind: 'card'|'qr', url, title, filename, contentType, isPdf }
+    const [liveProfile, setLiveProfile] = useState(null);
+    const [loadingLiveProfile, setLoadingLiveProfile] = useState(false);
+    const [otpHintMessage, setOtpHintMessage] = useState('');
+    const [lookupResult, setLookupResult] = useState(null);
+    const [secondaryMobileCooldown, setSecondaryMobileCooldown] = useState(0);
+    const [secondaryEmailCooldown, setSecondaryEmailCooldown] = useState(0);
+    const [customAddressSavedMsg, setCustomAddressSavedMsg] = useState('');
     const [unlinkReason, setUnlinkReason] = useState('');
     const [requiresMobilePrompt, setRequiresMobilePrompt] = useState(false);
     const [reauthNeededMessage, setReauthNeededMessage] = useState('');
@@ -116,6 +143,18 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         const timer = setTimeout(() => setResendCooldown((prev) => Math.max(0, prev - 1)), 1000);
         return () => clearTimeout(timer);
     }, [resendCooldown]);
+
+    useEffect(() => {
+        if (secondaryMobileCooldown <= 0) return undefined;
+        const timer = setTimeout(() => setSecondaryMobileCooldown((prev) => Math.max(0, prev - 1)), 1000);
+        return () => clearTimeout(timer);
+    }, [secondaryMobileCooldown]);
+
+    useEffect(() => {
+        if (secondaryEmailCooldown <= 0) return undefined;
+        const timer = setTimeout(() => setSecondaryEmailCooldown((prev) => Math.max(0, prev - 1)), 1000);
+        return () => clearTimeout(timer);
+    }, [secondaryEmailCooldown]);
 
     // Revoke Blob object URL when media modal closes/unmounts
     useEffect(() => {
@@ -147,6 +186,11 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setPostCreateMobileOtp('');
         setPostCreateEmailOtpTxn('');
         setPostCreateEmailOtp('');
+        setOtpHintMessage('');
+        setLookupResult(null);
+        setSecondaryMobileCooldown(0);
+        setSecondaryEmailCooldown(0);
+        setCustomAddressSavedMsg('');
         setConsentAccepted(false);
         setDeclarations(INITIAL_ABDM_DECLARATIONS);
         setWorkerConfirmed(false);
@@ -158,9 +202,47 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setReviewReason('');
     };
 
+    const patientContactsRef = useRef({
+        mobile: patient?.phone || patient?.mobile || '',
+        email: patient?.email || '',
+    });
+
+    useEffect(() => {
+        patientContactsRef.current = {
+            mobile: patient?.phone || patient?.mobile || '',
+            email: patient?.email || '',
+        };
+    }, [patient?.phone, patient?.mobile, patient?.email]);
+
+    // Reset transient modal/wizard state when switching between patients while mounted
+    useEffect(() => {
+        let cancelled = false;
+        const resetTimer = setTimeout(() => {
+            if (cancelled) return;
+            setModalMode(null);
+            setStep(1);
+            setLoading(false);
+            setLoadingHistory(false);
+            setMediaModal(null);
+            setSkipped(false);
+            setShowConsentHistory(false);
+            setConsentHistory([]);
+            setWithdrawReason('');
+            setRequiresMobilePrompt(false);
+            setReauthNeededMessage('');
+            setMobileInput(patientContactsRef.current.mobile);
+            setEmailInput(patientContactsRef.current.email);
+            resetTransientInputs();
+        }, 0);
+        return () => {
+            cancelled = true;
+            clearTimeout(resetTimer);
+        };
+    }, [patientId]);
+
     const loadConsentTemplate = async (lang = 'en') => {
         try {
-            const res = await abdmPhase3API.getConsentTemplate(lang);
+            const res = await abdmPhase3API.getConsentTemplate(lang, apiRequestOpts);
             if (res?.success) setConsentTemplate(res);
         } catch {
             // Fall back cleanly to built-in v1.4 template copy
@@ -180,11 +262,15 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
     };
 
     const switchModeTab = (nextMode) => {
+        setLoading(false);
         setErrorMessage('');
         setInfoBanner('');
         setReviewConflict(null);
         setReviewReason('');
         setStep(1);
+        setAbhaIdentifier('');
+        setAbhaAddressInput('');
+        setAadhaarInput('');
         setOtp('');
         setTxnId('');
         setResendCooldown(0);
@@ -192,11 +278,32 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setAddressInfo(null);
         setMobileSearchResults([]);
         setMobileSearchEmpty(false);
+        setAddressSuggestions([]);
+        setCustomAbhaAddress('');
         setCustomAddressConflict(false);
         setSelectedAccountIndex('');
+        setPostCreateMobileOtpTxn('');
+        setPostCreateMobileOtp('');
+        setPostCreateEmailOtpTxn('');
+        setPostCreateEmailOtp('');
+        setRecordedConsent(null);
         setMobileFieldTouched(false);
         setModalMode(nextMode);
         setAuthMethod(nextMode === 'address' ? 'MOBILE_OTP' : 'AADHAAR_OTP');
+    };
+
+    const handleBackToInputStep = () => {
+        setStep(1);
+        setLoading(false);
+        setOtp('');
+        setTxnId('');
+        setResendCooldown(0);
+        setResendCount(0);
+        setErrorMessage('');
+        setInfoBanner('');
+        setReviewConflict(null);
+        setReviewReason('');
+        setRecordedConsent(null);
     };
 
     const closeModal = () => {
@@ -239,7 +346,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
             workerConfirmed,
             beneficiaryName,
             beneficiaryConfirmed,
-        });
+        }, apiRequestOpts);
         if (saved?.success) setRecordedConsent(saved);
         return saved;
     };
@@ -253,7 +360,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         if (!patientId) return;
         setLoadingHistory(true);
         try {
-            const res = await abdmPhase3API.getConsentHistory(patientId);
+            const res = await abdmPhase3API.getConsentHistory(patientId, '', apiRequestOpts);
             if (res?.success) setConsentHistory(res.history || []);
         } catch (err) {
             toast.error(extractErrMsg(err, 'Could not load ABDM consent history'));
@@ -276,7 +383,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         }
         setLoadingHistory(true);
         try {
-            const res = await abdmPhase3API.withdrawConsent({ patientId, consentId, reason });
+            const res = await abdmPhase3API.withdrawConsent({ patientId, consentId, reason }, apiRequestOpts);
             if (res?.success) {
                 toast.success('Consent withdrawn and logged to immutable audit trail');
                 setWithdrawReason('');
@@ -348,7 +455,53 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setResendCooldown(60);
         setResendCount(0);
         setOtp('');
-        toast.success(toastText);
+        setOtpHintMessage(res.message || toastText || 'OTP sent by ABDM');
+        toast.success(res.message || toastText);
+    };
+
+    const handleSyncLiveProfile = async () => {
+        if (!patientId) return;
+        setLoadingLiveProfile(true);
+        setReauthNeededMessage('');
+        try {
+            const res = await abdmPhase3API.getProfile(patientId, apiRequestOpts);
+            if (res?.success && res.profile) {
+                setLiveProfile(res.profile);
+                if (onPatientUpdate) {
+                    onPatientUpdate({
+                        ...abdm,
+                        abhaName: res.profile.name || abdm.abhaName,
+                        abhaGender: res.profile.gender || abdm.abhaGender,
+                        fullDob: res.profile.dob || abdm.fullDob,
+                        abhaYearOfBirth: res.profile.yearOfBirth || abdm.abhaYearOfBirth,
+                        dayOfBirth: res.profile.dayOfBirth || abdm.dayOfBirth,
+                        monthOfBirth: res.profile.monthOfBirth || abdm.monthOfBirth,
+                        maskedAbhaNumber: res.profile.maskedAbhaNumber || abdm.maskedAbhaNumber,
+                        maskedAbhaAddress: res.profile.maskedAbhaAddress || abdm.maskedAbhaAddress,
+                        preferredAbhaAddress: res.profile.preferredAbhaAddress || abdm.preferredAbhaAddress,
+                        abhaAddressList: res.profile.abhaAddressList || abdm.abhaAddressList,
+                        maskedAbhaMobile: res.profile.maskedMobile || abdm.maskedAbhaMobile,
+                        abhaEmail: res.profile.email || abdm.abhaEmail,
+                        abhaAddressText: res.profile.address || abdm.abhaAddressText,
+                        stateName: res.profile.stateName || abdm.stateName,
+                        districtName: res.profile.districtName || abdm.districtName,
+                        pincode: res.profile.pincode || abdm.pincode,
+                        kycVerified: res.profile.kycVerified,
+                        lastSyncedAt: res.syncedAt,
+                    });
+                }
+                toast.success('Synced live ABHA profile from ABDM');
+            }
+        } catch (err) {
+            const code = err?.response?.data?.code;
+            const msg = extractErrMsg(err, 'Could not sync live ABHA profile');
+            if (code === 'ABHA_REAUTH_REQUIRED' || err?.response?.status === 409) {
+                setReauthNeededMessage(msg);
+            }
+            toast.error(msg);
+        } finally {
+            setLoadingLiveProfile(false);
+        }
     };
 
     // ── B2: Link Existing by ABHA Number ─────────────────────────────────────
@@ -369,7 +522,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 authMethod,
                 consentRecordId: consentRes?.consentId,
                 reverify: isVerified,
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 handleStartOtpSuccess(res, 'ABDM OTP sent successfully');
             } else {
@@ -395,7 +548,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 patientId,
                 txnId,
                 otp: otp.trim(),
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 toast.success('ABHA successfully linked & verified!');
                 setReauthNeededMessage('');
@@ -439,7 +592,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 patientId,
                 aadhaarNumber: aadhaarCheck.value,
                 consentRecordId: consentRes?.consentId,
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 handleStartOtpSuccess(res, 'Aadhaar OTP generated by ABDM');
             } else {
@@ -473,16 +626,19 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 txnId,
                 otp: otp.trim(),
                 mobile: cleanMobile,
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 toast.success('ABHA created and linked to patient!');
                 setAadhaarInput(''); // Drop Aadhaar immediately after verification
+                setOtp('');
+                setResendCooldown(0);
+                setResendCount(0);
                 setTxnId(res.txnId || txnId);
                 setRequiresMobilePrompt(Boolean(res.requiresMobileOtp));
                 if (onPatientUpdate) onPatientUpdate(res.abha);
                 setStep(3);
                 try {
-                    const sugRes = await abdmPhase3API.getCreateSuggestions(patientId, res.txnId || txnId);
+                    const sugRes = await abdmPhase3API.getCreateSuggestions(patientId, res.txnId || txnId, apiRequestOpts);
                     if (sugRes?.success) setAddressSuggestions(sugRes.abhaAddressList || []);
                 } catch {
                     // Suggestions are optional post-enrolment convenience
@@ -511,13 +667,37 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 patientId,
                 txnId,
                 mobile: cleanMobile,
-            });
+            }, apiRequestOpts);
             if (res?.success) {
                 setPostCreateMobileOtpTxn(res.txnId);
-                toast.success('Secondary mobile verification OTP sent');
+                setSecondaryMobileCooldown(60);
+                toast.success(res.message || 'Secondary mobile verification OTP sent');
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'Failed to send secondary mobile OTP'));
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleResendEnrolMobileOtp = async () => {
+        if (secondaryMobileCooldown > 0 || !postCreateMobileOtpTxn) return;
+        const cleanMobile = String(mobileInput || '').replace(/\D/g, '').slice(-10);
+        if (cleanMobile.length !== 10) return;
+        setLoading(true);
+        setErrorMessage('');
+        try {
+            const res = await abdmPhase3API.resendCreateMobile({
+                patientId,
+                txnId: postCreateMobileOtpTxn,
+                mobile: cleanMobile,
+            }, apiRequestOpts);
+            if (res?.success) {
+                setSecondaryMobileCooldown(60);
+                toast.success(res.message || 'Secondary mobile OTP resent');
+            }
+        } catch (err) {
+            setErrorMessage(extractErrMsg(err, 'Failed to resend secondary mobile OTP'));
         } finally {
             setLoading(false);
         }
@@ -531,16 +711,21 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setLoading(true);
         setErrorMessage('');
         try {
+            const cleanMobile = String(mobileInput || '').replace(/\D/g, '').slice(-10);
             const res = await abdmPhase3API.verifyCreateMobile({
                 patientId,
                 txnId: postCreateMobileOtpTxn,
                 otp: postCreateMobileOtp.trim(),
-            });
+                mobile: cleanMobile,
+            }, apiRequestOpts);
             if (res.success) {
                 toast.success('Mobile number verified on ABHA');
                 setPostCreateMobileOtpTxn('');
                 setPostCreateMobileOtp('');
                 setRequiresMobilePrompt(false);
+                if (onPatientUpdate) {
+                    onPatientUpdate({ ...abdm, mobileVerified: true, ...(res.maskedMobile ? { maskedAbhaMobile: res.maskedMobile } : {}) });
+                }
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'Mobile OTP verification failed'));
@@ -562,13 +747,37 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 patientId,
                 txnId,
                 email: cleanEmail,
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 setPostCreateEmailOtpTxn(res.txnId);
-                toast.success('Email verification OTP sent');
+                setSecondaryEmailCooldown(60);
+                toast.success(res.message || 'Email verification OTP sent');
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'Failed to send email OTP'));
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleResendEnrolEmailOtp = async () => {
+        if (secondaryEmailCooldown > 0 || !postCreateEmailOtpTxn) return;
+        const cleanEmail = String(emailInput || '').trim();
+        if (!cleanEmail.includes('@')) return;
+        setLoading(true);
+        setErrorMessage('');
+        try {
+            const res = await abdmPhase3API.resendCreateEmail({
+                patientId,
+                txnId: postCreateEmailOtpTxn,
+                email: cleanEmail,
+            }, apiRequestOpts);
+            if (res?.success) {
+                setSecondaryEmailCooldown(60);
+                toast.success(res.message || 'Email OTP resent');
+            }
+        } catch (err) {
+            setErrorMessage(extractErrMsg(err, 'Failed to resend email OTP'));
         } finally {
             setLoading(false);
         }
@@ -586,11 +795,15 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 patientId,
                 txnId: postCreateEmailOtpTxn,
                 otp: postCreateEmailOtp.trim(),
-            });
+                email: String(emailInput || '').trim().toLowerCase(),
+            }, apiRequestOpts);
             if (res.success) {
                 toast.success('Email verified on ABHA profile');
                 setPostCreateEmailOtpTxn('');
                 setPostCreateEmailOtp('');
+                if (onPatientUpdate && res.email) {
+                    onPatientUpdate({ ...abdm, abhaEmail: res.email, emailVerified: true });
+                }
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'Email OTP verification failed'));
@@ -610,19 +823,26 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setLoading(true);
         setErrorMessage('');
         setCustomAddressConflict(false);
+        setCustomAddressSavedMsg('');
         try {
             const res = await abdmPhase3API.createAbhaAddress({
                 patientId,
                 txnId,
                 abhaAddress: policyCheck.normalized,
                 preferred: 1,
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 toast.success('Preferred ABHA Address saved');
+                setCustomAddressSavedMsg(`Saved preferred ABHA Address: ${res.preferredAbhaAddress || res.maskedAbhaAddress}`);
                 if (onPatientUpdate) {
-                    onPatientUpdate({ maskedAbhaAddress: res.maskedAbhaAddress });
+                    onPatientUpdate({
+                        ...abdm,
+                        maskedAbhaAddress: res.maskedAbhaAddress,
+                        preferredAbhaAddress: res.preferredAbhaAddress,
+                        abhaAddressList: res.abhaAddressList,
+                        ...(res.maskedAbhaNumber ? { maskedAbhaNumber: res.maskedAbhaNumber } : {}),
+                    });
                 }
-                closeModal();
             }
         } catch (err) {
             if (isAbhaAddressAlreadyExistsError(err)) {
@@ -647,10 +867,15 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setLoading(true);
         setErrorMessage('');
         try {
-            const res = await abdmPhase3API.searchAddress({ abhaAddress: cleanAddr });
+            const res = await abdmPhase3API.searchAddress({ abhaAddress: cleanAddr }, apiRequestOpts);
             setAddressInfo(res);
+            if (res && res.exists === false) {
+                setErrorMessage(res.message || 'No ABHA profile found for this ABHA Address.');
+            } else if (Array.isArray(res.authMethods) && res.authMethods.length > 0 && !res.authMethods.includes(authMethod)) {
+                setAuthMethod(res.authMethods[0]);
+            }
             if (res.alreadyLinkedInFacility) {
-                setErrorMessage('This ABHA Address is already linked to another patient in this facility.');
+                setErrorMessage(`This ABHA Address is already linked to another patient${res.existingPatient?.name ? ` (${res.existingPatient.name} · MRN: ${res.existingPatient.mrn})` : ''} in this facility.`);
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'ABHA Address lookup failed'));
@@ -676,7 +901,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 authMethod,
                 consentRecordId: consentRes?.consentId,
                 reverify: isVerified,
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 handleStartOtpSuccess(res, 'OTP sent for ABHA Address verification');
             }
@@ -697,7 +922,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setErrorMessage('');
         setReviewConflict(null);
         try {
-            const res = await abdmPhase3API.verifyAddress({ patientId, txnId, otp: otp.trim() });
+            const res = await abdmPhase3API.verifyAddress({ patientId, txnId, otp: otp.trim() }, apiRequestOpts);
             if (res.success) {
                 toast.success('ABHA Address linked & verified!');
                 setReauthNeededMessage('');
@@ -734,7 +959,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                 aadhaarNumber: aadhaarCheck.value,
                 consentRecordId: consentRes?.consentId,
                 reverify: isVerified,
-            });
+            }, apiRequestOpts);
             if (res.accountExists === false) {
                 setModalMode('create');
                 setStep(1);
@@ -761,7 +986,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setErrorMessage('');
         setReviewConflict(null);
         try {
-            const res = await abdmPhase3API.verifyAadhaarLogin({ patientId, txnId, otp: otp.trim() });
+            const res = await abdmPhase3API.verifyAadhaarLogin({ patientId, txnId, otp: otp.trim() }, apiRequestOpts);
             if (res.accountExists === false) {
                 setModalMode('create');
                 setStep(1);
@@ -801,7 +1026,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setMobileSearchResults([]);
         setMobileSearchEmpty(false);
         try {
-            const res = await abdmPhase3API.searchMobile({ patientId, mobile: mobCheck.value });
+            const res = await abdmPhase3API.searchMobile({ patientId, mobile: mobCheck.value }, apiRequestOpts);
             setTxnId(res.txnId || '');
             const list = res.accounts || [];
             setMobileSearchResults(list);
@@ -826,12 +1051,13 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setLoading(true);
         setErrorMessage('');
         try {
-            await submitConsentRecord('ABHA_VERIFICATION');
+            const consentRes = await submitConsentRecord('ABHA_VERIFICATION');
             const res = await abdmPhase3API.startFindMobile({
                 patientId,
                 txnId,
                 index: selectedAccountIndex,
-            });
+                consentRecordId: consentRes?.consentId,
+            }, apiRequestOpts);
             if (res.success) {
                 handleStartOtpSuccess(res, 'Verification OTP sent to mobile');
             }
@@ -852,7 +1078,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setErrorMessage('');
         setReviewConflict(null);
         try {
-            const res = await abdmPhase3API.verifyFindMobile({ patientId, txnId, otp: otp.trim() });
+            const res = await abdmPhase3API.verifyFindMobile({ patientId, txnId, otp: otp.trim() }, apiRequestOpts);
             if (res.success) {
                 toast.success('Recovered ABHA linked & verified!');
                 setRequiresMobilePrompt(Boolean(res.requiresMobileUpdate));
@@ -878,7 +1104,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                     patientId,
                     txnId,
                     aadhaarNumber: aadhaarInput.trim(),
-                });
+                }, apiRequestOpts);
             } else if (modalMode === 'link') {
                 res = await abdmPhase3API.resendLink({
                     patientId,
@@ -886,7 +1112,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                     abhaIdentifier: abhaIdentifier.trim(),
                     authMethod,
                     reverify: isVerified,
-                });
+                }, apiRequestOpts);
             } else if (modalMode === 'address') {
                 res = await abdmPhase3API.resendAddress({
                     patientId,
@@ -894,27 +1120,34 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                     abhaAddress: abhaAddressInput.trim(),
                     authMethod,
                     reverify: isVerified,
-                });
+                }, apiRequestOpts);
             } else if (modalMode === 'aadhaar_login') {
                 res = await abdmPhase3API.resendAadhaarLogin({
                     patientId,
                     txnId,
                     aadhaarNumber: aadhaarInput.trim(),
                     reverify: isVerified,
-                });
+                }, apiRequestOpts);
             } else if (modalMode === 'find_mobile') {
                 res = await abdmPhase3API.resendFindMobile({
                     patientId,
                     txnId,
                     index: selectedAccountIndex,
-                });
+                }, apiRequestOpts);
+            } else if (modalMode === 'update_mobile') {
+                res = await abdmPhase3API.resendUpdateMobile({
+                    patientId,
+                    txnId,
+                    mobile: String(mobileInput || '').replace(/\D/g, '').slice(-10),
+                }, apiRequestOpts);
             }
             if (res?.success) {
                 setTxnId(res.txnId || txnId);
                 setResendCount(res.resendCount ?? resendCount + 1);
                 setMaxResends(res.maxResends ?? maxResends);
                 setResendCooldown(60);
-                toast.success('OTP resent by ABDM');
+                if (res.message) setOtpHintMessage(res.message);
+                toast.success(res.message || 'OTP resent by ABDM');
             }
         } catch (err) {
             setErrorMessage(extractErrMsg(err, 'Could not resend OTP'));
@@ -923,21 +1156,43 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         }
     };
 
-    // ── Verified Actions: Card, QR, Update Mobile, Unlink ────────────────────
-    const handleOpenMedia = async (kind) => {
+    // ── Verified Actions: Card (PDF/PNG), QR, Update Mobile, Lookup, Unlink ──
+    const handleLookupFacilityAbha = async ({ abhaNumber = '', abhaAddress = '' } = {}) => {
+        setLookupResult(null);
+        try {
+            const res = await abdmPhase3API.lookupPatient({ abhaNumber, abhaAddress }, apiRequestOpts);
+            setLookupResult(res);
+            if (res?.found && res.patient && String(res.patient._id) !== String(patientId)) {
+                setErrorMessage(`ABHA already linked in facility to ${res.patient.name} (MRN: ${res.patient.mrn}).`);
+            }
+        } catch (err) {
+            setErrorMessage(extractErrMsg(err, 'Facility ABHA lookup failed'));
+        }
+    };
+
+    const handleOpenMedia = async (kind, format = 'auto') => {
         setLoading(true);
         setErrorMessage('');
         setReauthNeededMessage('');
         try {
             const blob = kind === 'qr'
-                ? await abdmPhase3API.fetchAbhaQrBlob(patientId)
-                : await abdmPhase3API.fetchAbhaCardBlob(patientId);
+                ? await abdmPhase3API.fetchAbhaQrBlob(patientId, apiRequestOpts)
+                : await abdmPhase3API.fetchAbhaCardBlob(patientId, { ...apiRequestOpts, format });
+            const blobType = String(blob?.type || '').toLowerCase();
+            const isPdf = blobType.includes('pdf') || (kind === 'card' && format === 'pdf' && !blobType.includes('image/'));
+            const ext = isPdf ? 'pdf' : (blobType.includes('jpeg') ? 'jpg' : (blobType.includes('svg') ? 'svg' : 'png'));
             const url = URL.createObjectURL(blob);
-            setMediaModal({
-                kind,
-                url,
-                title: kind === 'qr' ? 'Official ABHA QR Code' : 'Official ABHA Card',
-                filename: kind === 'qr' ? `abha-qr-${patientId}.png` : `abha-card-${patientId}.png`,
+            setMediaModal((prev) => {
+                if (prev?.url) URL.revokeObjectURL(prev.url);
+                return {
+                    kind,
+                    url,
+                    format,
+                    isPdf,
+                    contentType: blob?.type || (isPdf ? 'application/pdf' : 'image/png'),
+                    title: kind === 'qr' ? 'Official ABHA QR Code' : `Official ABHA Card (${isPdf ? 'PDF' : 'Image'})`,
+                    filename: kind === 'qr' ? `abha-qr-${patientId}.${ext}` : `abha-card-${patientId}.${ext}`,
+                };
             });
         } catch (err) {
             const code = err?.parsedCode || err?.response?.data?.code;
@@ -961,8 +1216,8 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setLoading(true);
         setErrorMessage('');
         try {
-            await submitConsentRecord('MOBILE_UPDATE');
-            const res = await abdmPhase3API.startUpdateMobile({ patientId, mobile: cleanMobile });
+            const consentRes = await submitConsentRecord('MOBILE_UPDATE');
+            const res = await abdmPhase3API.startUpdateMobile({ patientId, mobile: cleanMobile, consentRecordId: consentRes?.consentId }, apiRequestOpts);
             if (res.success) {
                 handleStartOtpSuccess(res, 'Mobile update OTP sent');
             }
@@ -982,10 +1237,14 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
         setLoading(true);
         setErrorMessage('');
         try {
-            const res = await abdmPhase3API.verifyUpdateMobile({ patientId, txnId, otp: otp.trim() });
+            const cleanMobile = String(mobileInput || '').replace(/\D/g, '').slice(-10);
+            const res = await abdmPhase3API.verifyUpdateMobile({ patientId, txnId, otp: otp.trim(), mobile: cleanMobile }, apiRequestOpts);
             if (res.success) {
                 toast.success('ABHA mobile number updated!');
                 setRequiresMobilePrompt(false);
+                if (onPatientUpdate) {
+                    onPatientUpdate({ ...abdm, mobileVerified: true, ...(res.maskedMobile ? { maskedAbhaMobile: res.maskedMobile } : {}) });
+                }
                 closeModal();
             }
         } catch (err) {
@@ -1003,7 +1262,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
             const res = await abdmPhase3API.unlinkAbha({
                 patientId,
                 reason: unlinkReason.trim() || 'Requested by authorized facility/patient',
-            });
+            }, apiRequestOpts);
             if (res.success) {
                 toast.success('ABHA unlinked cleanly');
                 setRequiresMobilePrompt(false);
@@ -1105,8 +1364,21 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
             ) : isVerified ? (
                 <div>
                     {requiresMobilePrompt && (
+                        <div className="abdm-alert-box abdm-alert-info" style={{ marginBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <span>ABHA registered mobile differs from the local patient mobile. Update ABHA mobile to match local phone?</span>
+                            <div style={{ display: 'flex', gap: '6px' }}>
+                                <button type="button" className="abdm-btn abdm-btn-primary abdm-btn-sm" onClick={() => openModal('update_mobile')}>
+                                    Yes, Update ABHA Mobile
+                                </button>
+                                <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={() => setRequiresMobilePrompt(false)}>
+                                    No, Keep As-Is
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {!abdm.kycVerified && (
                         <div className="abdm-alert-box abdm-alert-info" style={{ marginBottom: '12px' }}>
-                            ABHA mobile differs from patient's local mobile. You can update the ABHA registered mobile using the button below.
+                            Non-eKYC ABHA linked: some ABHA Card endpoints require eKYC verification or an active PHR session.
                         </div>
                     )}
                     {reauthNeededMessage && (
@@ -1126,33 +1398,59 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                     )}
                     <div className="abdm-verified-grid">
                         <div className="abdm-field-box">
+                            <span className="abdm-field-label">ABHA Holder Name</span>
+                            <span className="abdm-field-val">
+                                {liveProfile?.name || abdm.abhaName || patient?.name || 'Verified'}
+                            </span>
+                        </div>
+                        <div className="abdm-field-box">
                             <span className="abdm-field-label">ABHA Number</span>
                             <span className="abdm-field-val">
-                                {abdm.maskedAbhaNumber || (abdm.abhaNumber ? `**-****-****-${abdm.abhaNumber.slice(-4)}` : '************')}
+                                {liveProfile?.maskedAbhaNumber || abdm.maskedAbhaNumber || (abdm.abhaNumber ? `**-****-****-${abdm.abhaNumber.slice(-4)}` : 'Not Issued')}
                             </span>
                         </div>
                         <div className="abdm-field-box">
                             <span className="abdm-field-label">ABHA Address</span>
                             <span className="abdm-field-val">
-                                {abdm.maskedAbhaAddress || abdm.abhaAddress || '********@abdm'}
+                                {liveProfile?.maskedAbhaAddress || abdm.maskedAbhaAddress || abdm.abhaAddress || 'Not Set'}
                             </span>
                         </div>
                         <div className="abdm-field-box">
-                            <span className="abdm-field-label">Verification Date</span>
+                            <span className="abdm-field-label">DOB &amp; Gender</span>
                             <span className="abdm-field-val">
-                                {abdm.verifiedAt ? new Date(abdm.verifiedAt).toLocaleDateString('en-IN') : 'Verified'}
+                                {liveProfile?.dob || abdm.fullDob || abdm.abhaYearOfBirth || '—'} · {liveProfile?.gender || abdm.abhaGender || '—'}
+                            </span>
+                        </div>
+                        <div className="abdm-field-box">
+                            <span className="abdm-field-label">ABHA Contact</span>
+                            <span className="abdm-field-val">
+                                {liveProfile?.maskedMobile || abdm.maskedAbhaMobile || '—'}
+                                {(liveProfile?.email || abdm.abhaEmail) ? ` · ${liveProfile?.email || abdm.abhaEmail}` : ''}
+                            </span>
+                        </div>
+                        <div className="abdm-field-box">
+                            <span className="abdm-field-label">Verification Date &amp; eKYC</span>
+                            <span className="abdm-field-val">
+                                {abdm.verifiedAt ? new Date(abdm.verifiedAt).toLocaleDateString('en-IN') : 'Verified'} · {abdm.kycVerified ? 'eKYC Verified' : 'Self-Declared'}
                             </span>
                         </div>
                     </div>
+
+                    {(liveProfile?.address || abdm.abhaAddressText || liveProfile?.stateName || abdm.stateName) && (
+                        <div style={{ marginTop: '8px', padding: '8px 10px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: '0.8rem', color: '#334155' }}>
+                            <strong>ABDM Address:</strong>{' '}
+                            {[liveProfile?.address || abdm.abhaAddressText, liveProfile?.districtName || abdm.districtName, liveProfile?.stateName || abdm.stateName, liveProfile?.pincode || abdm.pincode].filter(Boolean).join(', ')}
+                        </div>
+                    )}
 
                     <div className="abdm-verified-actions">
                         <button
                             type="button"
                             className="abdm-btn abdm-btn-outline abdm-btn-sm"
-                            onClick={() => handleOpenMedia('card')}
+                            onClick={() => handleOpenMedia('card', 'auto')}
                             disabled={loading}
                         >
-                            <FiCreditCard /> View ABHA Card
+                            <FiCreditCard /> View ABHA Card (PDF/PNG)
                         </button>
                         <button
                             type="button"
@@ -1161,6 +1459,14 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                             disabled={loading}
                         >
                             <FiDownload /> View ABHA QR
+                        </button>
+                        <button
+                            type="button"
+                            className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                            onClick={handleSyncLiveProfile}
+                            disabled={loading || loadingLiveProfile}
+                        >
+                            <FiRefreshCw /> {loadingLiveProfile ? 'Syncing Profile...' : 'Sync Live Profile'}
                         </button>
                         <button
                             type="button"
@@ -1301,9 +1607,11 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                         <div className="abdm-modal-body">
                             {step === 1 && !['update_mobile', 'unlink'].includes(modalMode) && (
                                 <div className="abdm-mode-tabs">
-                                    {(isVerified
-                                        ? MODE_TABS.filter((t) => ['link', 'address', 'aadhaar_login'].includes(t.key))
-                                        : MODE_TABS
+                                    {(isPatientPortal
+                                        ? MODE_TABS.filter((t) => (isVerified ? ['link', 'address', 'aadhaar_login'] : ['link', 'address', 'aadhaar_login', 'find_mobile', 'create']).includes(t.key))
+                                        : (isVerified
+                                            ? MODE_TABS.filter((t) => ['link', 'address', 'aadhaar_login'].includes(t.key))
+                                            : MODE_TABS)
                                     ).map((t) => (
                                         <button
                                             key={t.key}
@@ -1370,7 +1678,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                             </div>
                                         </div>
                                     )}
-                                    {reviewConflict.reviewId ? (
+                                    {reviewConflict.reviewId && !isPatientPortal ? (
                                         <div>
                                             <input
                                                 type="text"
@@ -1399,6 +1707,10 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                 </button>
                                             </div>
                                         </div>
+                                    ) : reviewConflict.reviewId && isPatientPortal ? (
+                                        <p style={{ margin: 0, fontSize: '0.82rem', color: '#78350f' }}>
+                                            This verification has been queued for hospital reception/admin identity review. Please contact your facility desk with valid photo ID to complete linking.
+                                        </p>
                                     ) : (
                                         <button
                                             type="button"
@@ -1416,15 +1728,37 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                 <form onSubmit={handleStartLink}>
                                     <div className="abdm-form-group">
                                         <label className="abdm-input-label">14-Digit ABHA Number</label>
-                                        <input
-                                            type="text"
-                                            className="abdm-input"
-                                            placeholder="XX-XXXX-XXXX-XXXX"
-                                            value={abhaIdentifier}
-                                            onChange={(e) => setAbhaIdentifier(e.target.value)}
-                                            required
-                                            autoFocus
-                                        />
+                                        <div className="abdm-inline-row">
+                                            <input
+                                                type="text"
+                                                className="abdm-input"
+                                                placeholder="XX-XXXX-XXXX-XXXX"
+                                                value={abhaIdentifier}
+                                                onChange={(e) => {
+                                                    setAbhaIdentifier(e.target.value);
+                                                    setLookupResult(null);
+                                                }}
+                                                required
+                                                autoFocus
+                                            />
+                                            {!isPatientPortal && (
+                                                <button
+                                                    type="button"
+                                                    className="abdm-btn abdm-btn-outline"
+                                                    onClick={() => handleLookupFacilityAbha({ abhaNumber: abhaIdentifier.trim() })}
+                                                    disabled={loading || String(abhaIdentifier).replace(/\D/g, '').length !== 14}
+                                                >
+                                                    Lookup Patient
+                                                </button>
+                                            )}
+                                        </div>
+                                        {lookupResult && (
+                                            <p className="abdm-input-hint">
+                                                {lookupResult.found
+                                                    ? `Existing in facility: ${lookupResult.patient?.name} (${lookupResult.patient?.mrn})`
+                                                    : 'Not yet linked to any patient in this facility.'}
+                                            </p>
+                                        )}
                                     </div>
                                     <div className="abdm-form-group">
                                         <label className="abdm-input-label">Authentication Mode</label>
@@ -1454,7 +1788,10 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                 className="abdm-input"
                                                 placeholder="patientname@abdm or @sbx"
                                                 value={abhaAddressInput}
-                                                onChange={(e) => setAbhaAddressInput(e.target.value)}
+                                                onChange={(e) => {
+                                                    setAbhaAddressInput(e.target.value);
+                                                    setAddressInfo(null);
+                                                }}
                                                 required
                                                 autoFocus
                                             />
@@ -1464,15 +1801,21 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                         </div>
                                         {addressInfo && (
                                             <p className="abdm-input-hint">
-                                                Status: <strong>{addressInfo.status}</strong> {addressInfo.maskedAbhaNumber ? `| ABHA: ${addressInfo.maskedAbhaNumber}` : ''}
+                                                {addressInfo.exists === false
+                                                    ? 'Status: NOT_FOUND — Verify the ABHA Address spelling.'
+                                                    : <>Status: <strong>{addressInfo.status}</strong> {addressInfo.maskedAbhaNumber ? `| ABHA: ${addressInfo.maskedAbhaNumber}` : ''} {addressInfo.authMethods?.length ? `| Methods: ${addressInfo.authMethods.join(', ')}` : ''}</>}
                                             </p>
                                         )}
                                     </div>
                                     <div className="abdm-form-group">
                                         <label className="abdm-input-label">Authentication Mode</label>
                                         <select className="abdm-input" value={authMethod} onChange={(e) => setAuthMethod(e.target.value)}>
-                                            <option value="MOBILE_OTP">Mobile OTP (ABHA Registered Mobile)</option>
-                                            <option value="AADHAAR_OTP">Aadhaar OTP</option>
+                                            {(!addressInfo?.authMethods?.length || addressInfo.authMethods.includes('MOBILE_OTP')) && (
+                                                <option value="MOBILE_OTP">Mobile OTP (ABHA Registered Mobile)</option>
+                                            )}
+                                            {(!addressInfo?.authMethods?.length || addressInfo.authMethods.includes('AADHAAR_OTP')) && (
+                                                <option value="AADHAAR_OTP">Aadhaar OTP</option>
+                                            )}
                                         </select>
                                     </div>
                                     {renderConsentBlock()}
@@ -1694,6 +2037,11 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                             {/* Step 2: OTP Verification (All OTP Workflows) */}
                             {step === 2 && (
                                 <form onSubmit={handleStep2Submit}>
+                                    {otpHintMessage && (
+                                        <div className="abdm-alert-box abdm-alert-info" style={{ marginBottom: '12px' }}>
+                                            {otpHintMessage}
+                                        </div>
+                                    )}
                                     <div className="abdm-form-group">
                                         <label className="abdm-input-label">Enter 6-Digit ABDM OTP</label>
                                         <input
@@ -1707,32 +2055,30 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                             required
                                             autoFocus
                                         />
-                                        {modalMode !== 'update_mobile' && (
-                                            <div className="abdm-resend-bar">
-                                                <span>
-                                                    Resends used: {resendCount}/{maxResends}
-                                                </span>
-                                                <div style={{ display: 'flex', gap: '8px' }}>
-                                                    <button
-                                                        type="button"
-                                                        className="abdm-btn abdm-btn-outline abdm-btn-sm"
-                                                        onClick={handleResendOtp}
-                                                        disabled={loading || resendCooldown > 0 || resendCount >= maxResends}
-                                                    >
-                                                        <FiRefreshCw />
-                                                        {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend OTP'}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        className="abdm-btn abdm-btn-outline abdm-btn-sm"
-                                                        onClick={() => { setStep(1); setOtp(''); setTxnId(''); setErrorMessage(''); }}
-                                                        disabled={loading}
-                                                    >
-                                                        Restart Flow
-                                                    </button>
-                                                </div>
+                                        <div className="abdm-resend-bar">
+                                            <span>
+                                                Resends used: {resendCount}/{maxResends}
+                                            </span>
+                                            <div style={{ display: 'flex', gap: '8px' }}>
+                                                <button
+                                                    type="button"
+                                                    className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                    onClick={handleResendOtp}
+                                                    disabled={loading || resendCooldown > 0 || resendCount >= maxResends}
+                                                >
+                                                    <FiRefreshCw />
+                                                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend OTP'}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                    onClick={handleBackToInputStep}
+                                                    disabled={loading}
+                                                >
+                                                    Restart Flow
+                                                </button>
                                             </div>
-                                        )}
+                                        </div>
                                     </div>
 
                                     {modalMode === 'create' && (
@@ -1750,7 +2096,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                     )}
 
                                     <div className="abdm-modal-footer">
-                                        <button type="button" className="abdm-btn abdm-btn-outline" onClick={() => setStep(1)} disabled={loading}>
+                                        <button type="button" className="abdm-btn abdm-btn-outline" onClick={handleBackToInputStep} disabled={loading}>
                                             Back
                                         </button>
                                         <button type="submit" className="abdm-btn abdm-btn-primary" disabled={loading || otp.length !== 6}>
@@ -1898,6 +2244,21 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                         })()}
                                     </form>
 
+                                    {customAddressSavedMsg && (
+                                        <div className="abdm-alert-box abdm-alert-info" style={{ marginTop: '8px', background: '#ecfdf5', color: '#065f46', borderColor: '#a7f3d0' }}>
+                                            {customAddressSavedMsg}
+                                        </div>
+                                    )}
+
+                                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                                        <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={() => handleOpenMedia('card', 'auto')} disabled={loading}>
+                                            <FiCreditCard /> Preview ABHA Card (PDF/PNG)
+                                        </button>
+                                        <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={() => handleOpenMedia('qr')} disabled={loading}>
+                                            <FiDownload /> Preview ABHA QR
+                                        </button>
+                                    </div>
+
                                     {requiresMobilePrompt && (
                                         <div className="abdm-form-group">
                                             <label className="abdm-input-label">Verify Secondary Mobile Number</label>
@@ -1906,7 +2267,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                     Send Mobile OTP to {mobileInput}
                                                 </button>
                                             ) : (
-                                                <div className="abdm-inline-row">
+                                                <div className="abdm-inline-row" style={{ flexWrap: 'wrap' }}>
                                                     <input
                                                         type="text"
                                                         className="abdm-input"
@@ -1917,6 +2278,9 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                     />
                                                     <button type="button" className="abdm-btn abdm-btn-primary abdm-btn-sm" onClick={handleVerifyEnrolMobileOtp} disabled={loading}>
                                                         Verify Mobile
+                                                    </button>
+                                                    <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={handleResendEnrolMobileOtp} disabled={loading || secondaryMobileCooldown > 0}>
+                                                        {secondaryMobileCooldown > 0 ? `Resend (${secondaryMobileCooldown}s)` : 'Resend OTP'}
                                                     </button>
                                                 </div>
                                             )}
@@ -1939,7 +2303,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                 </button>
                                             </div>
                                         ) : (
-                                            <div className="abdm-inline-row">
+                                            <div className="abdm-inline-row" style={{ flexWrap: 'wrap' }}>
                                                 <input
                                                     type="text"
                                                     className="abdm-input"
@@ -1950,6 +2314,9 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                                                 />
                                                 <button type="button" className="abdm-btn abdm-btn-primary abdm-btn-sm" onClick={handleVerifyEnrolEmailOtp} disabled={loading}>
                                                     Verify Email
+                                                </button>
+                                                <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={handleResendEnrolEmailOtp} disabled={loading || secondaryEmailCooldown > 0}>
+                                                    {secondaryEmailCooldown > 0 ? `Resend (${secondaryEmailCooldown}s)` : 'Resend OTP'}
                                                 </button>
                                             </div>
                                         )}
@@ -1970,7 +2337,7 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
             {/* ABHA Card / QR Preview Modal */}
             {mediaModal && (
                 <div className="abdm-modal-overlay" onClick={closeMediaModal}>
-                    <div className="abdm-modal-card" onClick={(e) => e.stopPropagation()}>
+                    <div className="abdm-modal-card" style={{ maxWidth: mediaModal.isPdf ? '780px' : undefined }} onClick={(e) => e.stopPropagation()}>
                         <div className="abdm-modal-header">
                             <h3 className="abdm-modal-title">{mediaModal.title}</h3>
                             <button type="button" className="abdm-modal-close-btn" onClick={closeMediaModal}>
@@ -1978,12 +2345,30 @@ const AbdmSection = ({ patient, onPatientUpdate, compact = false, loadingStatus 
                             </button>
                         </div>
                         <div className="abdm-modal-body abdm-media-preview">
-                            <img src={mediaModal.url} alt={mediaModal.title} />
+                            {mediaModal.kind === 'card' && (
+                                <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginBottom: '10px', flexWrap: 'wrap' }}>
+                                    <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={() => handleOpenMedia('card', 'pdf')} disabled={loading}>
+                                        Load Official PDF
+                                    </button>
+                                    <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={() => handleOpenMedia('card', 'png')} disabled={loading}>
+                                        Load Official Image (PNG)
+                                    </button>
+                                </div>
+                            )}
+                            {mediaModal.isPdf ? (
+                                <iframe
+                                    title={mediaModal.title}
+                                    src={mediaModal.url}
+                                    style={{ width: '100%', height: '480px', border: '1px solid #e2e8f0', borderRadius: '8px', background: '#f8fafc' }}
+                                />
+                            ) : (
+                                <img src={mediaModal.url} alt={mediaModal.title} />
+                            )}
                         </div>
                         <div className="abdm-modal-footer">
                             <button type="button" className="abdm-btn abdm-btn-outline" onClick={closeMediaModal}>Close</button>
                             <a href={mediaModal.url} download={mediaModal.filename} className="abdm-btn abdm-btn-primary" style={{ textDecoration: 'none' }}>
-                                <FiDownload /> Download PNG
+                                <FiDownload /> Download {mediaModal.isPdf ? 'PDF' : 'Image'}
                             </a>
                         </div>
                     </div>

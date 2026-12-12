@@ -72,11 +72,11 @@ const { attachAbdmMappingGuards } = require('../utils/abdmMappingGuard');
 
 userSchema.index(
     { hospitalId: 1, 'abdm.abhaNumber': 1 },
-    { unique: true, partialFilterExpression: { 'abdm.abhaNumber': { $type: 'string', $gt: '' } } }
+    { name: 'unique_hospital_abdm_abhaNumber', unique: true, partialFilterExpression: { 'abdm.abhaNumber': { $type: 'string', $gt: '' } } }
 );
 userSchema.index(
     { hospitalId: 1, 'abdm.abhaAddress': 1 },
-    { unique: true, partialFilterExpression: { 'abdm.abhaAddress': { $type: 'string', $gt: '' } } }
+    { name: 'unique_hospital_abdm_abhaAddress', unique: true, partialFilterExpression: { 'abdm.abhaAddress': { $type: 'string', $gt: '' } } }
 );
 
 attachAbdmMappingGuards(userSchema, {
@@ -489,6 +489,7 @@ function getTenantModels(tenantDb) {
         SyncConflict: require('../models/syncConflict.model'),
         // ABDM models remain master-DB bound (keyed strictly by hospitalId) so root callbacks and cross-portal workflows share consistent state
         AbdmTxn: require('../models/abdmTxn.model'),
+        AbdmPatientTokenVault: require('../models/abdmPatientTokenVault.model'),
         AbdmConsentAgreement: require('../models/abdmConsentAgreement.model'),
         AbdmLinkToken: require('../models/abdmLinkToken.model'),
         AbdmCareContext: require('../models/abdmCareContext.model'),

@@ -21,6 +21,12 @@ const AbdmTxn = require('../../models/abdmTxn.model');
 const AbdmCareContext = require('../../models/abdmCareContext.model');
 const AbdmLinkToken = require('../../models/abdmLinkToken.model');
 const AbdmConsent = require('../../models/abdmConsent.model');
+const {
+    HipLinkToken,
+    HipCareContext,
+    HipDiscoverySession,
+    HipConsentArtefact,
+} = require('../../models/abdmHip');
 const client = require('./abdm.client');
 const config = require('./abdm.config');
 
@@ -43,6 +49,11 @@ const norm = (s) => String(s || '').toLowerCase()
 const yearOf = (dob) => { const m = String(dob || '').match(/(19|20)\d{2}/); return m ? Number(m[0]) : null; };
 const g1 = (g) => (g ? String(g).trim()[0].toUpperCase() : null);
 const sha = (txnId, otp) => crypto.createHash('sha256').update(`${txnId}:${otp}`).digest('hex');
+const canRunModelWrite = (Model, opName) => Boolean(
+    Model &&
+    typeof Model[opName] === 'function' &&
+    ((Model.db && Model.db.readyState === 1) || Object.prototype.hasOwnProperty.call(Model, opName))
+);
 const patientRef = (p) => p.patientUid || p.patientId || String(p._id);
 
 async function findPatientByRef(hospitalId, ref, hospitalDoc = null) {
@@ -384,6 +395,45 @@ async function onAbhaDeactivate({ hospital, body }) {
     }
     await AbdmLinkToken.deleteMany({ hospitalId: hospital._id, patientId: { $in: allIds } });
     await AbdmCareContext.updateMany({ hospitalId: hospital._id, patientId: { $in: allIds } }, { $set: { status: 'CREATED', linkedAt: null, abhaAddress: null } });
+
+    // M2 ABDM HIP cascade cleanup: revoke M2 link tokens, unlink M2 care contexts, expire active discovery sessions & revoke M2 consent artefacts
+    const now = new Date();
+    const m2TargetOr = [{ patientId: { $in: allIds } }];
+    if (address) m2TargetOr.push({ abhaAddress: address });
+
+    if (canRunModelWrite(HipLinkToken, 'updateMany')) {
+        await HipLinkToken.updateMany(
+            { hospitalId: hospital._id, $or: m2TargetOr, status: { $ne: 'REVOKED' } },
+            {
+                $set: {
+                    status: 'REVOKED',
+                    revokedAt: now,
+                    tokenEncrypted: null,
+                    tokenHash: null,
+                    error: { code: 'ABHA_DEACTIVATED', message: 'ABHA deactivated by patient' },
+                },
+            }
+        );
+    }
+    if (canRunModelWrite(HipCareContext, 'updateMany')) {
+        await HipCareContext.updateMany(
+            { hospitalId: hospital._id, $or: m2TargetOr },
+            { $set: { linkStatus: 'CREATED', linkedAt: null, abhaAddress: null, linkMethod: null, linkTokenId: null } }
+        );
+    }
+    if (canRunModelWrite(HipDiscoverySession, 'updateMany')) {
+        await HipDiscoverySession.updateMany(
+            { hospitalId: hospital._id, $or: m2TargetOr, status: { $in: ['DISCOVERED', 'INIT_SENT', 'LOCKED'] } },
+            { $set: { status: 'EXPIRED', otpHash: null, otpSalt: null } }
+        );
+    }
+    if (address && canRunModelWrite(HipConsentArtefact, 'updateMany')) {
+        await HipConsentArtefact.updateMany(
+            { hospitalId: hospital._id, patientAbhaAddress: address, status: 'GRANTED' },
+            { $set: { status: 'REVOKED', revokedAt: now } }
+        );
+    }
+
     return { result: 'DEACTIVATED', patients: allIds.length };
 }
 
@@ -730,20 +780,13 @@ async function onPatientShare({ hospital, hipId, requestId, body }) {
             const hasDifferentAbha = hasDifferentNumber || hasDifferentAddressOnly;
             const idCheck = identityService.verifyIdentityMatch({ patient: phoneMatch, abdmProfile, isEnrolmentNew: false });
 
-            if (!hasDifferentAbha && idCheck.allowAutoLink && !phoneMatch.abdm?.isVerified) {
-                patient = phoneMatch;
-                identityStatus = 'MATCHED';
-                abdmPatch.matchScore = idCheck.fieldComparisons.score;
-                patient.abdm = { ...(patient.abdm || {}), ...abdmPatch };
-                await patient.save();
-            } else {
-                queueStatus = 'MANUAL_REVIEW';
-                candidatePatient = phoneMatch;
-                identityStatus = hasDifferentAbha ? 'MISMATCH' : (idCheck.decision === 'MATCHED' ? 'MANUAL_REVIEW' : idCheck.decision);
-                identityReasons = hasDifferentAbha
-                    ? ['Existing patient with this mobile number already has a different ABHA linked.']
-                    : [...(idCheck.reasons || []), 'Uncertain match on existing phone record; staff review required before linking or creating separate profile.'];
-            }
+            // Never auto-link solely on an unverified mobile match; require explicit reception desk confirmation
+            queueStatus = 'MANUAL_REVIEW';
+            candidatePatient = phoneMatch;
+            identityStatus = hasDifferentAbha ? 'MISMATCH' : (idCheck.decision === 'MISMATCH' ? 'MISMATCH' : 'MANUAL_REVIEW');
+            identityReasons = hasDifferentAbha
+                ? ['Existing patient with this mobile number already has a different ABHA linked.']
+                : [...(idCheck.reasons || []), 'Phone-only match found on unverified record; staff confirmation required before linking ABHA.'];
         } else {
             // Safe auto-registration via tenant-scoped workflow when no demographic/ABHA collision exists
             const safeGender = g1(p.gender) === 'F' ? 'Female' : (g1(p.gender) === 'M' ? 'Male' : 'Other');
@@ -751,13 +794,14 @@ async function onPatientShare({ hospital, hipId, requestId, body }) {
             const safeAge = (Number(p.yearOfBirth) || yearOf(p.dob))
                 ? Math.max(1, new Date().getFullYear() - (Number(p.yearOfBirth) || yearOf(p.dob)))
                 : undefined;
+            const syntheticWalkInPhone = () => `9${crypto.randomInt(100000000, 999999999)}`;
             if (isClinic) {
                 const uid = `SNS-${Date.now().toString().slice(-6)}${crypto.randomInt(10, 99)}`;
                 patient = await ClinicPatient.create({
                     clinicId: hospital._id,
                     patientUid: uid,
                     name: String(p.name || 'ABDM Walk-In Patient').trim(),
-                    phone: phone || '0000000000',
+                    phone: phone || syntheticWalkInPhone(),
                     age: safeAge || 18,
                     dob: parsedDob ? new Date(parsedDob) : null,
                     gender: safeGender,
@@ -777,7 +821,7 @@ async function onPatientShare({ hospital, hipId, requestId, body }) {
                     patientId: mrn,
                     mrn,
                     name: String(p.name || 'ABDM Walk-In Patient').trim(),
-                    phone: phone || '0000000000',
+                    phone: phone || syntheticWalkInPhone(),
                     age: safeAge,
                     dob: parsedDob || undefined,
                     gender: safeGender,
@@ -821,8 +865,47 @@ async function onPatientShare({ hospital, hipId, requestId, body }) {
         reviewId = auditDoc ? auditDoc._id : null;
     }
 
-    const tokenNumber = queueStatus === 'PROCESSED' ? String(crypto.randomInt(100, 999)) : null;
-    const expiresAtDate = new Date(Date.now() + 60 * 60 * 1000);
+    let tokenNumber = null;
+    if (queueStatus === 'PROCESSED') {
+        const dayStart = new Date();
+        dayStart.setHours(0, 0, 0, 0);
+        try {
+            const issuedToday = typeof AbdmScanShareQueue.countDocuments === 'function'
+                ? await AbdmScanShareQueue.countDocuments({
+                    hospitalId: hospital._id,
+                    tokenNumber: { $ne: null },
+                    receivedAt: { $gte: dayStart },
+                })
+                : 0;
+            tokenNumber = String(101 + Number(issuedToday || 0));
+        } catch (_) {
+            tokenNumber = String(crypto.randomInt(100, 999));
+        }
+    }
+    const expiresAtDate = new Date(Date.now() + 30 * 60 * 1000);
+
+    let onShareErrorMsg = null;
+    let ackStatus = 'PENDING';
+    if (queueStatus === 'PROCESSED') {
+        try {
+            await client.sendPatientOnShare({
+                hipId,
+                body: {
+                    acknowledgement: {
+                        status: 'SUCCESS',
+                        abhaAddress: abhaAddress || '',
+                        profile: { context, tokenNumber, expiry: expiresAtDate.toISOString() },
+                    },
+                    response: { requestId },
+                },
+            });
+            ackStatus = 'SUCCESS';
+        } catch (cbErr) {
+            queueStatus = 'FAILED';
+            ackStatus = 'FAILURE';
+            onShareErrorMsg = cbErr.message || 'on-share callback failed';
+        }
+    }
 
     await AbdmScanShareQueue.findOneAndUpdate(
         { requestId },
@@ -836,7 +919,8 @@ async function onPatientShare({ hospital, hipId, requestId, body }) {
                 tokenNumber,
                 expiresAt: expiresAtDate,
                 status: queueStatus,
-                acknowledgementStatus: queueStatus === 'PROCESSED' ? 'SUCCESS' : 'PENDING',
+                acknowledgementStatus: ackStatus,
+                lastError: onShareErrorMsg,
                 identityStatus,
                 identityReasons,
                 patientId: patient ? patient._id : null,
@@ -863,18 +947,18 @@ async function onPatientShare({ hospital, hipId, requestId, body }) {
         { upsert: true }
     );
 
-    if (queueStatus === 'PROCESSED') {
-        await client.sendPatientOnShare({
-            hipId,
-            body: {
-                acknowledgement: {
-                    status: 'SUCCESS',
-                    abhaAddress: abhaAddress || '',
-                    profile: { context, tokenNumber, expiry: expiresAtDate.toISOString() },
-                },
-                response: { requestId },
-            },
-        });
+    if (onShareErrorMsg) {
+        return {
+            shared: false,
+            status: 'FAILED',
+            error: onShareErrorMsg,
+            identityStatus,
+            patientId: patient ? String(patient._id) : null,
+            candidatePatientId: candidatePatient ? String(candidatePatient._id) : null,
+            patientModel,
+            context,
+            tokenNumber,
+        };
     }
 
     return {

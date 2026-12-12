@@ -99,6 +99,9 @@ function getDefaultModels() {
         InpatientDrugChart: require('../../models/inpatientDrugChart.model'),
         IPDVitals: require('../../models/ipdVitals.model'),
         SurgeryPlan: require('../../models/surgeryPlan.model'),
+        LabInvoice: require('../../models/labInvoice.model'),
+        PaymentTransaction: require('../../models/paymentTransaction.model'),
+        FacilityCharge: require('../../models/facilityCharge.model'),
     };
 }
 
@@ -231,8 +234,13 @@ const ALLOWED_SOURCE_MODELS = new Set([
     'PharmacyOrder',
     'Report',
     'Invoice',
+    'LabInvoice',
+    'PaymentTransaction',
     'UserDocument',
     'ClinicPatientReport',
+    'ImmunizationEntry',
+    'WellnessEntry',
+    'IPDVitals',
 ]);
 
 const SOURCE_MODEL_DEFAULT_HI_TYPE = Object.freeze({
@@ -245,6 +253,11 @@ const SOURCE_MODEL_DEFAULT_HI_TYPE = Object.freeze({
     UserDocument: 'HealthDocumentRecord',
     ClinicPatientReport: 'HealthDocumentRecord',
     Invoice: 'Invoice',
+    LabInvoice: 'Invoice',
+    PaymentTransaction: 'Invoice',
+    ImmunizationEntry: 'ImmunizationRecord',
+    WellnessEntry: 'WellnessRecord',
+    IPDVitals: 'WellnessRecord',
 });
 
 const SOURCE_MODEL_SORT = Object.freeze({
@@ -254,6 +267,9 @@ const SOURCE_MODEL_SORT = Object.freeze({
     ClinicalVisit: { visitDate: -1, createdAt: -1 },
     PharmacyOrder: { createdAt: -1 },
     Report: { uploadedAt: -1, createdAt: -1 },
+    LabInvoice: { createdAt: -1 },
+    PaymentTransaction: { paymentDate: -1, createdAt: -1 },
+    IPDVitals: { createdAt: -1 },
 });
 
 function buildPatientRefClauses(Model, { objectIds = [], stringIds = [] } = {}) {
@@ -379,6 +395,16 @@ function summarizeSourceRecord(rec, { sourceModel, sourceDb, fallbackId = null }
         title = rec.fileName || rec.name || rec.docType || 'Patient Document';
     } else if (sourceModel === 'ClinicPatientReport') {
         title = rec.name || rec.filename || 'Clinic Report';
+    } else if (sourceModel === 'LabInvoice' || sourceModel === 'Invoice') {
+        const amt = rec.netPayable ?? rec.grandTotal ?? rec.totalAmount ?? rec.amount ?? 0;
+        title = rec.invoiceNumber ? `Invoice ${rec.invoiceNumber} (INR ${amt})` : (rec.description || `Billing Invoice (INR ${amt})`);
+    } else if (sourceModel === 'PaymentTransaction') {
+        title = `${rec.description || rec.department || 'Payment Receipt'} (INR ${rec.amount || 0})`;
+    } else if (sourceModel === 'ImmunizationEntry') {
+        title = `${rec.vaccineName || 'Immunization'}${rec.doseNumber ? ` Dose ${rec.doseNumber}` : ''}`;
+    } else if (sourceModel === 'WellnessEntry' || sourceModel === 'IPDVitals') {
+        const bpVal = rec.bloodPressure || ((rec.systolicBP && rec.diastolicBP) ? `${rec.systolicBP}/${rec.diastolicBP}` : '');
+        title = `Vitals & Wellness${bpVal ? ` (BP ${bpVal})` : ''}`;
     }
 
     const cleanTitle = sanitizeCareContextDisplay(title);
@@ -645,6 +671,61 @@ function createPatientResolver({
             };
         }
 
+        if (sourceModel === 'ImmunizationEntry') {
+            if (!patientDoc) return null;
+            const entry = resolveEmbeddedEntry(patientDoc.immunizations || [], sourceRecordId, ['_id', 'vaccineName']);
+            if (!entry) return null;
+            return {
+                ...entry,
+                sourceDb: 'master',
+                sourceModel: 'ImmunizationEntry',
+                hospitalId,
+                patientId: patientDoc._id,
+            };
+        }
+
+        if (sourceModel === 'WellnessEntry') {
+            if (!patientDoc) return null;
+            if (String(sourceRecordId) === 'current-vitals' && patientDoc.vitals && typeof patientDoc.vitals === 'object') {
+                return {
+                    ...patientDoc.vitals,
+                    _id: 'current-vitals',
+                    recordDate: patientDoc.vitals.lastRecorded || patientDoc.updatedAt || new Date(),
+                    sourceDb: 'master',
+                    sourceModel: 'WellnessEntry',
+                    hospitalId,
+                    patientId: patientDoc._id,
+                };
+            }
+            const entry = resolveEmbeddedEntry(patientDoc.wellnessRecords || [], sourceRecordId, ['_id']);
+            if (!entry) return null;
+            return {
+                ...entry,
+                sourceDb: 'master',
+                sourceModel: 'WellnessEntry',
+                hospitalId,
+                patientId: patientDoc._id,
+            };
+        }
+
+        if (sourceModel === 'Invoice') {
+            for (const candidateModel of ['LabInvoice', 'PaymentTransaction']) {
+                const M = m[candidateModel];
+                if (!M) continue;
+                const found = await execFindOne(M, { _id: sourceRecordId, hospitalId });
+                if (found && verifyRecordOwnership(found, { hospitalId, patientId, patientDoc })) {
+                    return {
+                        ...found,
+                        totalAmount: found.netPayable ?? found.grandTotal ?? found.totalAmount ?? found.amount ?? 0,
+                        lineItems: Array.isArray(found.items) && found.items.length ? found.items : undefined,
+                        _resolvedFrom: 'master',
+                        _resolvedModel: candidateModel,
+                    };
+                }
+            }
+            return null;
+        }
+
         if (sourceDb === 'tenant') {
             try {
                 const tenantDb = await getTenantConnection(String(hospitalId));
@@ -743,6 +824,55 @@ function createPatientResolver({
                 .map((x) => x.item);
         }
 
+        if (cleanModel === 'ImmunizationEntry') {
+            const list = Array.isArray(patientDoc.immunizations) ? patientDoc.immunizations : [];
+            return list
+                .map((entry, idx) => {
+                    const fallbackId = entry && entry._id ? String(entry._id) : `index:${idx}`;
+                    return {
+                        sortTs: new Date((entry && (entry.administeredAt || entry.createdAt)) || 0).getTime() || 0,
+                        item: summarizeSourceRecord({ ...(entry || {}), recordDate: entry?.administeredAt }, {
+                            sourceModel: 'ImmunizationEntry',
+                            sourceDb: 'master',
+                            fallbackId,
+                        }),
+                    };
+                })
+                .sort((a, b) => b.sortTs - a.sortTs)
+                .slice(0, safeLimit)
+                .map((x) => x.item);
+        }
+
+        if (cleanModel === 'WellnessEntry') {
+            const list = Array.isArray(patientDoc.wellnessRecords) ? [...patientDoc.wellnessRecords] : [];
+            if (patientDoc.vitals && typeof patientDoc.vitals === 'object') {
+                const hasV = ['bloodPressure', 'pulse', 'temperature', 'spo2', 'weight', 'height', 'bmi', 'respiratoryRate']
+                    .some((k) => patientDoc.vitals[k] !== undefined && patientDoc.vitals[k] !== null && String(patientDoc.vitals[k]).trim() !== '');
+                if (hasV) {
+                    list.push({
+                        ...patientDoc.vitals,
+                        _id: 'current-vitals',
+                        recordedAt: patientDoc.vitals.lastRecorded || patientDoc.updatedAt || new Date(),
+                    });
+                }
+            }
+            return list
+                .map((entry, idx) => {
+                    const fallbackId = entry && entry._id ? String(entry._id) : `index:${idx}`;
+                    return {
+                        sortTs: new Date((entry && (entry.recordedAt || entry.lastRecorded || entry.createdAt)) || 0).getTime() || 0,
+                        item: summarizeSourceRecord({ ...(entry || {}), createdAt: entry?.recordedAt }, {
+                            sourceModel: 'WellnessEntry',
+                            sourceDb: 'master',
+                            fallbackId,
+                        }),
+                    };
+                })
+                .sort((a, b) => b.sortTs - a.sortTs)
+                .slice(0, safeLimit)
+                .map((x) => x.item);
+        }
+
         const objectIds = [patientDoc._id].filter(Boolean);
         const stringIds = Array.from(new Set([
             patientDoc._id && String(patientDoc._id),
@@ -750,6 +880,32 @@ function createPatientResolver({
             patientDoc.uhid && String(patientDoc.uhid),
             patientDoc.patientUid && String(patientDoc.patientUid),
         ].filter(Boolean)));
+
+        if (cleanModel === 'Invoice') {
+            const billingMerged = [];
+            for (const candModel of ['LabInvoice', 'PaymentTransaction']) {
+                const M = m[candModel];
+                if (!M) continue;
+                const refClauses = buildPatientRefClauses(M, { objectIds, stringIds });
+                if (refClauses.length === 0) continue;
+                const rows = await execFindSorted(M, { hospitalId, $or: refClauses }, SOURCE_MODEL_SORT[candModel] || { createdAt: -1 }, safeLimit);
+                for (const rec of rows) {
+                    if (!verifyRecordOwnership(rec, { hospitalId, patientId, patientDoc })) continue;
+                    const ts = new Date(rec.paymentDate || rec.createdAt || 0).getTime() || 0;
+                    billingMerged.push({
+                        sortTs: ts,
+                        item: summarizeSourceRecord(rec, {
+                            sourceModel: candModel,
+                            sourceDb: 'master',
+                        }),
+                    });
+                }
+            }
+            return billingMerged
+                .sort((a, b) => b.sortTs - a.sortTs)
+                .slice(0, safeLimit)
+                .map((x) => x.item);
+        }
 
         const sortSpec = SOURCE_MODEL_SORT[cleanModel] || { createdAt: -1 };
         const fetchOwnedFromModel = async (CandidateModel) => {

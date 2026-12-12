@@ -227,8 +227,24 @@ router.post('/register', verifyToken, verifyReception, async (req, res) => {
             return res.status(200).json({ success: true, message: 'Patient record updated!', user, abdmLinkResult });
         }
 
-        // Create New Walk-in Patient — use smart hospital/clinic MRN sequence
+        // Create New Walk-in Patient — validate pre-reg ABHA uniqueness BEFORE inserting User row
         const hospitalId = req.user.hospitalId || req.body.hospitalId;
+        if (req.body.abdmPreRegSessionId && hospitalId) {
+            try {
+                const abhaService = require('../modules/abdm/abha.service');
+                await abhaService.validatePreRegSessionBeforeRegistration({
+                    hospitalId,
+                    sessionId: req.body.abdmPreRegSessionId,
+                });
+            } catch (preErr) {
+                return res.status(preErr.status || 409).json({
+                    success: false,
+                    code: preErr.code || 'ABHA_ALREADY_LINKED_IN_FACILITY',
+                    existingPatient: preErr.existingPatient || null,
+                    message: preErr.message,
+                });
+            }
+        }
         const Hospital = require('../models/hospital.model');
         const hospital = hospitalId ? await Hospital.findById(hospitalId) : null;
         const patientId = await generateSmartMRN(hospitalId, hospital, User);

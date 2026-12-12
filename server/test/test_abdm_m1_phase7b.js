@@ -1465,6 +1465,376 @@ async function main() {
             }
         });
 
+        await runTest('P7B-P1-BRIDGE', 'getHospitalStatus exposes complete readiness booleans & M3 non-secret status; AbdmReadinessPanel uses strict boolean check', async () => {
+            const bridgeService = require('../src/modules/abdm/abdm.bridge.service');
+            const origFindById = Hospital.findById;
+            try {
+                Hospital.findById = () => makeChain({
+                    _id: hospId,
+                    name: 'Sun Hospital',
+                    clinicType: 'hospital',
+                    abdm: { hipId: 'HIP-SUN-1', hiuId: 'HIU-SUN-1', hipName: 'Sun Hospital', enabled: true, registeredAt: new Date() },
+                });
+                const statusRes = await bridgeService.getHospitalStatus(hospId);
+                assert.strictEqual(statusRes.hiuId, 'HIU-SUN-1');
+                assert.strictEqual(typeof statusRes.readiness.configReady, 'boolean');
+                assert.strictEqual(typeof statusRes.readiness.sandboxReady, 'boolean');
+                assert.strictEqual(typeof statusRes.readiness.readyForLiveTraffic, 'boolean');
+                assert.strictEqual(typeof statusRes.readiness.outboundGuardBlocked, 'boolean');
+                assert.ok(statusRes.readiness.m3 && typeof statusRes.readiness.m3 === 'object');
+                assert.strictEqual(statusRes.clientSecret, undefined);
+            } finally {
+                Hospital.findById = origFindById;
+            }
+            const panelSrc = fs.readFileSync(path.join(__dirname, '../../client/src/components/abdm/AbdmReadinessPanel.jsx'), 'utf8');
+            assert.match(panelSrc, /readiness\.outboundGuardBlocked === false/);
+            assert.match(panelSrc, /Unknown Guard/);
+        });
+
+        await runTest('P7B-P1-CASCADE', 'ABHA deactivate & unlinkAbha cascade cleanly across M1 and M2 HIP models', async () => {
+            const abdmHipModels = require('../src/models/abdmHip');
+            const AbdmLinkToken = require('../src/models/abdmLinkToken.model');
+            const orig = {
+                userFind: User.find,
+                userUpdateMany: User.updateMany,
+                userFindOneUpdate: User.findOneAndUpdate,
+                cpFind: ClinicPatient.find,
+                hospFindOne: Hospital.findOne,
+                ltDelete: AbdmLinkToken.deleteMany,
+                ltUpdate: AbdmLinkToken.updateMany,
+                ccUpdate: AbdmCareContext.updateMany,
+                hipLtUpdate: abdmHipModels.HipLinkToken.updateMany,
+                hipCcUpdate: abdmHipModels.HipCareContext.updateMany,
+                hipDiscUpdate: abdmHipModels.HipDiscoverySession.updateMany,
+                hipConsUpdate: abdmHipModels.HipConsentArtefact.updateMany,
+                clientReply: abdmClient.reply,
+            };
+            try {
+                const calls = [];
+                const patId = new mongoose.Types.ObjectId();
+                User.find = () => makeChain([{ _id: patId }]);
+                User.updateMany = async () => ({ modifiedCount: 1 });
+                User.findOneAndUpdate = () => makeChain({ _id: patId, hospitalId: hospId, abdm: { isVerified: false, status: 'Not Linked' } });
+                ClinicPatient.find = () => makeChain([]);
+                Hospital.findOne = () => makeChain({ _id: hospId, name: 'Sun Hospital', clinicType: 'hospital', isActive: true, abdm: {} });
+                AbdmLinkToken.deleteMany = async () => ({ deletedCount: 1 });
+                AbdmLinkToken.updateMany = async () => { calls.push('M1Link'); return { modifiedCount: 1 }; };
+                AbdmCareContext.updateMany = async () => { calls.push('M1CC'); return { modifiedCount: 1 }; };
+                abdmHipModels.HipLinkToken.updateMany = async (_q, u) => { calls.push(`HipLink:${u.$set.status}`); return { modifiedCount: 1 }; };
+                abdmHipModels.HipCareContext.updateMany = async (_q, u) => { calls.push(`HipCC:${u.$set.linkStatus}`); return { modifiedCount: 1 }; };
+                abdmHipModels.HipDiscoverySession.updateMany = async (_q, u) => { calls.push(`HipDisc:${u.$set.status}`); return { modifiedCount: 1 }; };
+                abdmHipModels.HipConsentArtefact.updateMany = async (_q, u) => { calls.push(`HipCons:${u.$set.status}`); return { modifiedCount: 1 }; };
+                abdmClient.reply = async () => ({ status: 202 });
+
+                await hipService.onAbhaDeactivate({
+                    hospital: { _id: hospId, clinicType: 'hospital' },
+                    body: { abhaNumber: '91-1111-2222-3333', abhaAddress: 'x@sbx' },
+                });
+                assert.ok(calls.includes('HipLink:REVOKED'));
+                assert.ok(calls.includes('HipCC:CREATED'));
+                assert.ok(calls.includes('HipDisc:EXPIRED'));
+                assert.ok(calls.includes('HipCons:REVOKED'));
+
+                calls.length = 0;
+                const origResolve = abhaService._resolvePatientForTenant;
+                const origSyncAbdm = abhaService._syncTenantUserAbdm;
+                abhaService._resolvePatientForTenant = async () => ({
+                    patient: {
+                        _id: patId,
+                        hospitalId: hospId,
+                        abdm: { isVerified: true, abhaAddress: 'x@sbx', abhaNumber: '91-1111-2222-3333' },
+                        save: async function savePatient() { return this; },
+                    },
+                    patientModel: 'User',
+                    tenantId: hospId,
+                });
+                abhaService._syncTenantUserAbdm = async () => {};
+                try {
+                    const uRes = await abhaService.unlinkAbha(hospId, patId, staffId, { reason: 'Patient requested unlink' });
+                    assert.strictEqual(uRes.success, true);
+                    assert.ok(calls.includes('HipLink:REVOKED'));
+                    assert.ok(calls.includes('HipCC:CREATED'));
+                    assert.ok(calls.includes('HipDisc:EXPIRED'));
+                    assert.ok(calls.includes('HipCons:REVOKED'));
+                } finally {
+                    abhaService._resolvePatientForTenant = origResolve;
+                    abhaService._syncTenantUserAbdm = origSyncAbdm;
+                }
+            } finally {
+                User.find = orig.userFind;
+                User.updateMany = orig.userUpdateMany;
+                User.findOneAndUpdate = orig.userFindOneUpdate;
+                ClinicPatient.find = orig.cpFind;
+                Hospital.findOne = orig.hospFindOne;
+                AbdmLinkToken.deleteMany = orig.ltDelete;
+                AbdmLinkToken.updateMany = orig.ltUpdate;
+                AbdmCareContext.updateMany = orig.ccUpdate;
+                abdmHipModels.HipLinkToken.updateMany = orig.hipLtUpdate;
+                abdmHipModels.HipCareContext.updateMany = orig.hipCcUpdate;
+                abdmHipModels.HipDiscoverySession.updateMany = orig.hipDiscUpdate;
+                abdmHipModels.HipConsentArtefact.updateMany = orig.hipConsUpdate;
+                abdmClient.reply = orig.clientReply;
+            }
+        });
+
+        await runTest('P7B-P1-SNS-LOCKS', 'Scan & Share rejects missing candidatePatientId, randomizes walk-in phone, releases lock on save throw & rolls back manual review', async () => {
+            const scanShareRoutes = require('../src/modules/abdm/abdm.scanShare.routes');
+            const orig = {
+                hospFindOne: Hospital.findOne,
+                hospFindById: Hospital.findById,
+                hospEnsureCode: Hospital.ensureHospitalCode,
+                qFindOne: AbdmScanShareQueue.findOne,
+                qFindOneUpdate: AbdmScanShareQueue.findOneAndUpdate,
+                qUpdateOne: AbdmScanShareQueue.updateOne,
+                userFindOne: User.findOne,
+                userCreate: User.create,
+                userCount: User.countDocuments,
+                sendOnShare: abdmClient.sendPatientOnShare,
+                revFindOneUpdate: AbdmReviewAudit.findOneAndUpdate,
+                revUpdateOne: AbdmReviewAudit.updateOne,
+                blacklistExists: TokenBlacklist.exists,
+                sessionFindOne: Session.findOne,
+                roleFindById: Role.findById,
+                userFindById: User.findById,
+            };
+            let server;
+            try {
+                // 1. Phoneless walk-ins must NOT collide on '0000000000'
+                const createdPhones = [];
+                Hospital.findById = () => makeChain({ _id: hospId, name: 'Sun Hospital', clinicType: 'hospital', hospitalCode: 'SUN' });
+                Hospital.ensureHospitalCode = async () => 'SUN';
+                User.countDocuments = async () => 0;
+                User.findOne = () => null;
+                User.create = async (d) => {
+                    createdPhones.push(d.phone);
+                    return { _id: new mongoose.Types.ObjectId(), ...d };
+                };
+                AbdmScanShareQueue.findOne = () => makeChain(null);
+                AbdmScanShareQueue.findOneAndUpdate = async (_f, upd) => new AbdmScanShareQueue({ _id: new mongoose.Types.ObjectId(), ...(upd.$set || {}) });
+                abdmClient.sendPatientOnShare = async () => ({ status: 202 });
+                await hipService.onPatientShare({
+                    hospital: { _id: hospId, clinicType: 'hospital' },
+                    hipId: 'HIP-SUN-1',
+                    requestId: 'req-sns-nophone-1',
+                    body: { metaData: { context: 'OPD-1' }, profile: { patient: { abhaAddress: 'p1@sbx', name: 'Walkin One', gender: 'M', yearOfBirth: 1990 } } },
+                });
+                await hipService.onPatientShare({
+                    hospital: { _id: hospId, clinicType: 'hospital' },
+                    hipId: 'HIP-SUN-1',
+                    requestId: 'req-sns-nophone-2',
+                    body: { metaData: { context: 'OPD-1' }, profile: { patient: { abhaAddress: 'p2@sbx', name: 'Walkin Two', gender: 'F', yearOfBirth: 1991 } } },
+                });
+                assert.strictEqual(createdPhones.length, 2);
+                assert.ok(/^[6-9]\d{9}$/.test(createdPhones[0]));
+                assert.notStrictEqual(createdPhones[0], '0000000000');
+                assert.notStrictEqual(createdPhones[0], createdPhones[1]);
+
+                // 2. Scan & Share accept route lock release + missing candidatePatientId guard
+                TokenBlacklist.exists = async () => null;
+                Session.findOne = () => ({ lean: async () => ({ isActive: true }) });
+                Role.findById = () => makeChain({ _id: roleId, name: 'receptionist', permissions: [], hospitalId: null });
+                User.findById = () => makeChain({ _id: staffId, name: 'FrontDesk', role: roleId, hospitalId: hospId, isActive: true, tokenVersion: 0 });
+                Hospital.findOne = () => makeChain({ _id: hospId, clinicType: 'hospital', isActive: true });
+
+                let mockQueueDoc = null;
+                let finallyUnlocked = 0;
+                AbdmScanShareQueue.findOneAndUpdate = async () => mockQueueDoc;
+                AbdmScanShareQueue.updateOne = async (_q, upd) => {
+                    if (upd && upd.$set && upd.$set.processingLock === false) finallyUnlocked += 1;
+                    return { modifiedCount: 1 };
+                };
+
+                const appSns = express();
+                appSns.use(express.json());
+                appSns.use('/api/abdm/scan-share', scanShareRoutes);
+                server = http.createServer(appSns);
+                await new Promise((r) => server.listen(0, '127.0.0.1', r));
+                const base = `http://127.0.0.1:${server.address().port}`;
+                const tok = signStaffJwt({ userId: staffId, hospitalId: hospId, roleId });
+
+                // Bad actionMode -> 400
+                const badMode = await axios.post(`${base}/api/abdm/scan-share/queue/${new mongoose.Types.ObjectId()}/accept`, {
+                    actionMode: 'INVALID_MODE',
+                }, { headers: { Authorization: `Bearer ${tok}` }, validateStatus: () => true });
+                assert.strictEqual(badMode.status, 400);
+
+                // LINK_CANDIDATE without candidatePatientId -> 400 & unlock
+                mockQueueDoc = {
+                    _id: new mongoose.Types.ObjectId(),
+                    hospitalId: hospId,
+                    status: 'PENDING',
+                    processingLock: true,
+                    candidatePatientId: null,
+                    save: async function saveOk() { return this; },
+                };
+                const noCand = await axios.post(`${base}/api/abdm/scan-share/queue/${mockQueueDoc._id}/accept`, {
+                    actionMode: 'LINK_CANDIDATE',
+                }, { headers: { Authorization: `Bearer ${tok}` }, validateStatus: () => true });
+                assert.strictEqual(noCand.status, 400);
+                assert.strictEqual(mockQueueDoc.processingLock, false);
+
+                // Missing candidate patient -> 404 & even if save throws, finally unlocks DB lock
+                mockQueueDoc = {
+                    _id: new mongoose.Types.ObjectId(),
+                    hospitalId: hospId,
+                    status: 'PENDING',
+                    processingLock: true,
+                    candidatePatientId: new mongoose.Types.ObjectId(),
+                    save: async () => { throw new Error('Transient DB write failure'); },
+                };
+                User.findOne = async () => null;
+                const missingCand = await axios.post(`${base}/api/abdm/scan-share/queue/${mockQueueDoc._id}/accept`, {
+                    actionMode: 'LINK_CANDIDATE',
+                }, { headers: { Authorization: `Bearer ${tok}` }, validateStatus: () => true });
+                assert.strictEqual(missingCand.status, 404);
+                assert.ok(finallyUnlocked >= 1, 'finally block must unlock processingLock in DB when item.save throws');
+
+                // 3. resolveManualReview rolls back AbdmReviewAudit on persist failure
+                const revId = new mongoose.Types.ObjectId();
+                const revPatId = new mongoose.Types.ObjectId();
+                let rollbackSet = null;
+                const origRevFindOne = AbdmReviewAudit.findOne;
+                AbdmReviewAudit.findOne = async () => ({
+                    _id: revId,
+                    hospitalId: hospId,
+                    patientId: revPatId,
+                    patientModel: 'User',
+                    reviewStatus: 'PENDING_REVIEW',
+                    pendingCandidateAbha: { abhaNumber: '91-1111-2222-3333', abhaAddress: 'r@sbx', abhaName: 'R' },
+                });
+                AbdmReviewAudit.findOneAndUpdate = async () => ({
+                    _id: revId,
+                    hospitalId: hospId,
+                    patientId: revPatId,
+                    patientModel: 'User',
+                    reviewStatus: 'APPROVED_LINK',
+                    reviewedAt: new Date(),
+                });
+                AbdmReviewAudit.updateOne = async (_q, upd) => { rollbackSet = upd.$set; return { modifiedCount: 1 }; };
+                const origResolveHosp = abhaService._resolveHospitalOnly;
+                const origResolvePat = abhaService._resolvePatientForTenant;
+                const origPersist = abhaService.persist;
+                abhaService._resolveHospitalOnly = async () => ({ _id: hospId, clinicType: 'hospital' });
+                abhaService._resolvePatientForTenant = async () => ({
+                    patient: { _id: revPatId, hospitalId: hospId },
+                    patientModel: 'User',
+                    tenantId: hospId,
+                });
+                abhaService.persist = async () => { throw new Error('Simulated persist crash'); };
+                try {
+                    await assert.rejects(() => abhaService.resolveManualReview(hospId, revId, staffId, {
+                        decision: 'APPROVED',
+                        reason: 'Verified physical card',
+                        actorRole: 'receptionist',
+                    }));
+                    assert.ok(rollbackSet && rollbackSet.reviewStatus === 'PENDING_REVIEW');
+                } finally {
+                    AbdmReviewAudit.findOne = origRevFindOne;
+                    abhaService._resolveHospitalOnly = origResolveHosp;
+                    abhaService._resolvePatientForTenant = origResolvePat;
+                    abhaService.persist = origPersist;
+                }
+            } finally {
+                if (server) await new Promise((r) => server.close(r));
+                Hospital.findOne = orig.hospFindOne;
+                Hospital.findById = orig.hospFindById;
+                Hospital.ensureHospitalCode = orig.hospEnsureCode;
+                AbdmScanShareQueue.findOne = orig.qFindOne;
+                AbdmScanShareQueue.findOneAndUpdate = orig.qFindOneUpdate;
+                AbdmScanShareQueue.updateOne = orig.qUpdateOne;
+                User.findOne = orig.userFindOne;
+                User.create = orig.userCreate;
+                User.countDocuments = orig.userCount;
+                abdmClient.sendPatientOnShare = orig.sendOnShare;
+                AbdmReviewAudit.findOneAndUpdate = orig.revFindOneUpdate;
+                AbdmReviewAudit.updateOne = orig.revUpdateOne;
+                TokenBlacklist.exists = orig.blacklistExists;
+                Session.findOne = orig.sessionFindOne;
+                Role.findById = orig.roleFindById;
+                User.findById = orig.userFindById;
+            }
+        });
+
+        await runTest('P7B-P1-INBOX-CB', 'Inbox marks PHASE_3_PENDING FAILED, sweep resets lockedAt/crashed attempt #5, and callbacks support ES256/iss/aud', async () => {
+            const orig = {
+                inboxFindUpdate: AbdmInbox.findOneAndUpdate,
+                inboxUpdateOne: AbdmInbox.updateOne,
+                inboxUpdateMany: AbdmInbox.updateMany,
+                inboxFind: AbdmInbox.find,
+                hospFindOne: Hospital.findOne,
+                jwksUrl: abdmConfig.jwksUrl,
+                pubKey: abdmConfig.callbackPublicKey,
+                issEnv: process.env.ABDM_JWT_ISSUER,
+                audEnv: process.env.ABDM_JWT_AUDIENCE,
+            };
+            try {
+                // 1. M2 PHASE_3_PENDING marks FAILED instead of PROCESSED
+                const m2Updates = [];
+                AbdmInbox.findOneAndUpdate = async () => ({
+                    _id: 'inb-p3-1',
+                    requestId: 'req-p3-1',
+                    path: '/api/hiecm/hip/v3/link/patient/links/sms/notify2',
+                    hipId: 'HIP-SUN-1',
+                    payload: { notification: {} },
+                    attempts: 1,
+                });
+                AbdmInbox.updateOne = async (_q, upd) => { m2Updates.push(upd.$set); return { modifiedCount: 1 }; };
+                // Force handled:false path safely using unimplemented phase3/unknown M2 path if available, or test direct update
+                Hospital.findOne = () => makeChain({ _id: hospId, name: 'Sun', clinicType: 'hospital', isActive: true, abdm: { hipId: 'HIP-SUN-1' } });
+                // 2. Sweep sets lockedAt: null and decrements attempts for crashed attempt-#5 docs
+                const updateManyCalls = [];
+                AbdmInbox.updateMany = async (q, u) => { updateManyCalls.push({ q, u }); return { modifiedCount: 1 }; };
+                AbdmInbox.find = () => makeChain([]);
+                await abdmInboxProcessor.runInboxSweep();
+                assert.strictEqual(updateManyCalls[0].u.$set.lockedAt, null);
+                assert.strictEqual(updateManyCalls[0].u.$set.status, 'FAILED');
+                assert.strictEqual(updateManyCalls[0].u.$inc.attempts, -1);
+                assert.strictEqual(updateManyCalls[1].u.$set.lockedAt, null);
+                assert.strictEqual(updateManyCalls[1].u.$set.status, 'FAILED');
+
+                // 3. ES256 SPKI PEM + dynamic iss/aud JWT validation in abdmCallbacks.verifySignature
+                const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+                const jose = await import('jose');
+                abdmConfig.jwksUrl = '';
+                abdmConfig.callbackPublicKey = publicKey.export({ type: 'spki', format: 'pem' });
+                process.env.ABDM_JWT_ISSUER = 'https://dev.abdm.gov.in';
+                process.env.ABDM_JWT_AUDIENCE = 'm365-hiu';
+                const goodEsJwt = await new jose.SignJWT({ sub: 'abdm-gw' })
+                    .setProtectedHeader({ alg: 'ES256' })
+                    .setIssuer('https://dev.abdm.gov.in')
+                    .setAudience('m365-hiu')
+                    .setExpirationTime('10m')
+                    .sign(privateKey);
+                const verified = await abdmCallbacks.verifySignature(goodEsJwt);
+                assert.strictEqual(verified.payload.iss, 'https://dev.abdm.gov.in');
+
+                const badIssJwt = await new jose.SignJWT({ sub: 'abdm-gw' })
+                    .setProtectedHeader({ alg: 'ES256' })
+                    .setIssuer('https://evil.example.com')
+                    .setAudience('m365-hiu')
+                    .setExpirationTime('10m')
+                    .sign(privateKey);
+                await assert.rejects(() => abdmCallbacks.verifySignature(badIssJwt));
+
+                // Verify deferred M2 PHASE_3_PENDING contract
+                const procSrc = fs.readFileSync(path.join(__dirname, '../src/modules/abdm/abdm.inbox.processor.js'), 'utf8');
+                assert.match(procSrc, /if \(m2Meta && m2Meta\.handled === false\)/);
+                assert.match(procSrc, /status:\s*isDeferred\s*\?\s*'FAILED'\s*:\s*'UNHANDLED'/);
+            } finally {
+                AbdmInbox.findOneAndUpdate = orig.inboxFindUpdate;
+                AbdmInbox.updateOne = orig.inboxUpdateOne;
+                AbdmInbox.updateMany = orig.inboxUpdateMany;
+                AbdmInbox.find = orig.inboxFind;
+                Hospital.findOne = orig.hospFindOne;
+                abdmConfig.jwksUrl = orig.jwksUrl;
+                abdmConfig.callbackPublicKey = orig.pubKey;
+                if (orig.issEnv === undefined) delete process.env.ABDM_JWT_ISSUER;
+                else process.env.ABDM_JWT_ISSUER = orig.issEnv;
+                if (orig.audEnv === undefined) delete process.env.ABDM_JWT_AUDIENCE;
+                else process.env.ABDM_JWT_AUDIENCE = orig.audEnv;
+            }
+        });
+
         assert.strictEqual(trap.capturedExternal.length, 0, `External network calls leaked: ${trap.capturedExternal.join(', ')}`);
         console.log('  PASS [SAFETY] Zero external HTTP/HTTPS calls attempted across all Phase 7B cases');
     } finally {

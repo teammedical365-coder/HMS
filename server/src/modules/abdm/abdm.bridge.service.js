@@ -17,11 +17,420 @@ const AbdmScanShareQueue = require('../../models/abdmScanShareQueue.model');
 const Hospital = require('../../models/hospital.model');
 const User = require('../../models/user.model');
 const ClinicPatient = require('../../models/clinicPatient.model');
+const AbdmM3AuditEvent = require('../../models/abdmM3AuditEvent.model');
 const callbacks = require('./abdm.callbacks');
 const { analyzeCollectionIndexes, TARGET_INDEXES } = require('../../../scripts/migrate-abdm-unique-indexes');
 
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 const maskId = (s) => (s ? `${s.slice(0, 4)}...${s.slice(-4)}` : null);
+const VALID_REGISTRATION_STATUSES = Object.freeze([
+    'NOT_REGISTERED',
+    'PENDING',
+    'REGISTERED',
+    'FAILED',
+    'VERIFICATION_REQUIRED',
+]);
+
+function escapeRegex(raw) {
+    return String(raw || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function resolveEffectiveRegistrationStatus(abdm = null) {
+    if (!abdm) return 'NOT_REGISTERED';
+    const explicit = abdm.registrationStatus ? String(abdm.registrationStatus).trim().toUpperCase() : '';
+    const hasHip = Boolean(abdm.hipId && String(abdm.hipId).trim());
+    const enabled = Boolean(abdm.enabled);
+    if (explicit && VALID_REGISTRATION_STATUSES.includes(explicit)) {
+        if (explicit === 'NOT_REGISTERED' && hasHip && enabled) return 'REGISTERED';
+        return explicit;
+    }
+    if (hasHip && enabled) return 'REGISTERED';
+    if (hasHip && !enabled) return 'VERIFICATION_REQUIRED';
+    return 'NOT_REGISTERED';
+}
+
+function sanitizeGatewaySummary(resData, status = null) {
+    if (!resData && status == null) return null;
+    if (Array.isArray(resData)) {
+        return {
+            status,
+            serviceCount: resData.length,
+            serviceIds: resData.slice(0, 10).map((s) => (s && s.id ? String(s.id) : null)).filter(Boolean),
+        };
+    }
+    if (resData && typeof resData === 'object') {
+        const services = Array.isArray(resData.services) ? resData.services : null;
+        return {
+            status,
+            message: resData.message || resData.detail || null,
+            code: resData.code || null,
+            serviceCount: services ? services.length : undefined,
+        };
+    }
+    return { status, message: String(resData).slice(0, 200) };
+}
+
+function extractBridgeServiceList(rawData) {
+    if (Array.isArray(rawData)) return rawData;
+    if (rawData && Array.isArray(rawData.services)) return rawData.services;
+    return [];
+}
+
+function extractServiceTypes(match) {
+    if (!match || typeof match !== 'object') return [];
+    if (Array.isArray(match.types)) {
+        return match.types.map((t) => String(t || '').trim().toUpperCase()).filter(Boolean);
+    }
+    if (match.type) {
+        return [String(match.type).trim().toUpperCase()];
+    }
+    return [];
+}
+
+function pushRegistrationHistory(hospital, entry) {
+    const existing = Array.isArray(hospital.abdm?.registrationHistory)
+        ? hospital.abdm.registrationHistory
+        : [];
+    const next = [...existing, {
+        status: entry.status,
+        hipId: entry.hipId || null,
+        hiuId: entry.hiuId || null,
+        facilityName: entry.facilityName || hospital.name || null,
+        environment: entry.environment || null,
+        action: entry.action || 'REGISTER',
+        gatewayStatus: entry.gatewayStatus ?? null,
+        gatewayResponse: entry.gatewayResponse ?? null,
+        message: entry.message || null,
+        error: entry.error || null,
+        actorId: entry.actorId || null,
+        actorName: entry.actorName || null,
+        actorEmail: entry.actorEmail || null,
+        requestedAt: entry.requestedAt || null,
+        verifiedAt: entry.verifiedAt || null,
+        timestamp: entry.timestamp || new Date(),
+    }].slice(-25);
+    hospital.set('abdm.registrationHistory', next);
+}
+
+async function recordBridgeAudit({ hospitalId, actorUserId = null, actorRole = 'superadmin', action, outcome = 'SUCCESS', reason = '', metadata = {} }) {
+    if (!hospitalId || !mongoose.connection || mongoose.connection.readyState !== 1) return;
+    try {
+        await AbdmM3AuditEvent.create({
+            hospitalId,
+            actorUserId: actorUserId || null,
+            actorRole: String(actorRole || 'superadmin'),
+            action,
+            outcome,
+            reason: String(reason || '').slice(0, 300),
+            metadata,
+        });
+    } catch (_) {
+        // Non-blocking audit persistence
+    }
+}
+
+function buildNextRequiredAction({ hipId, enabled, registrationStatus, readiness }) {
+    if (registrationStatus === 'FAILED') {
+        return {
+            step: 'RETRY_HIP_REGISTRATION',
+            title: 'Retry HIP Facility Registration',
+            description: 'Previous ABDM Bridge facility registration failed. Ask the Platform Super Admin to inspect the Gateway error and re-register this facility HIP ID.',
+            actor: 'PLATFORM_ADMIN',
+        };
+    }
+    if (registrationStatus === 'VERIFICATION_REQUIRED') {
+        return {
+            step: 'VERIFY_HIP_REGISTRATION',
+            title: 'Verify Facility Registration on ABDM Bridge',
+            description: 'This facility HIP ID requires verification against ABDM Gateway/HFR before live HIP/HIU workflows can operate.',
+            actor: 'PLATFORM_ADMIN',
+        };
+    }
+    if (registrationStatus === 'PENDING') {
+        return {
+            step: 'AWAIT_BRIDGE_PROPAGATION',
+            title: 'Registration Pending Verification',
+            description: 'ABDM Bridge registration was submitted. Verify registered services on Gateway once propagation completes.',
+            actor: 'PLATFORM_ADMIN',
+        };
+    }
+    if (!hipId) {
+        return {
+            step: 'ASSIGN_HIP_ID',
+            title: 'HIP ID Not Assigned',
+            description: 'This facility does not have an assigned ABDM HIP ID. Ask the Platform Super Admin to manually enter and save the official ABDM HIP ID.',
+            actor: 'PLATFORM_ADMIN',
+        };
+    }
+    if (!enabled || registrationStatus !== 'REGISTERED') {
+        return {
+            step: 'REGISTER_ON_BRIDGE',
+            title: 'HIP Mapping Saved — Registration/Verification Pending',
+            description: `Facility HIP ID ${hipId} is saved locally (${registrationStatus}). Verify on ABDM Gateway or Register/Update HIP on Bridge before live traffic.`,
+            actor: 'PLATFORM_ADMIN',
+        };
+    }
+    if (readiness && readiness.checks && !readiness.checks.m3Configuration.ready) {
+        return {
+            step: 'ENABLE_M3_RUNTIME',
+            title: 'ABDM M3 HIU Workflows Disabled or Incomplete',
+            description: readiness.checks.m3Configuration.remediation || 'Enable ABDM_M3_ENABLED=true and verify HIU/Fidelius environment prerequisites on the server.',
+            actor: 'PLATFORM_ADMIN',
+        };
+    }
+    return {
+        step: 'NONE',
+        title: 'Facility Ready',
+        description: 'Facility HIP registration and configured readiness checks are in good standing.',
+        actor: 'NONE',
+    };
+}
+
+function buildOperationalChecks({ base = {}, indexReadiness = {}, redisHealth = null, hospitalDoc = null, m3Readiness = null, facilityCounts = null }) {
+    const checkedAt = new Date().toISOString();
+    const hasClientCreds = Boolean(base.configured);
+    const hasTokenKey = Boolean(base.tokenEncryptionReady);
+    const hasCallbackUrl = Boolean(base.bridgeUrlConfigured && base.bridgeUrlValid && base.httpsBridge);
+    const hasValidJwks = Boolean(base.jwksConfigured && base.jwksValid && base.callbackVerificationReady && !base.allowUnsignedCallbacks);
+    const hasIndexes = Boolean(indexReadiness && indexReadiness.checked && indexReadiness.ready);
+    const isRedisUrlMode = Boolean(redisHealth && redisHealth.configured);
+    const hasVerifiedRedis = Boolean(isRedisUrlMode && redisHealth.connected === true && !redisHealth.fallbackActive);
+    const hasCustomSharedStore = Boolean(!isRedisUrlMode && base.sharedRateLimitStoreConfigured);
+    const outboundAllowed = !base.outboundGuardBlocked;
+
+    let hipStatus = 'FAIL';
+    let hipReady = false;
+    let hipDetail = 'No facility selected to inspect HIP registration';
+    let hipRemediation = 'Select a hospital or clinic from the directory and register a valid ABDM HIP ID.';
+    let hipCheckedAt = checkedAt;
+
+    if (hospitalDoc) {
+        const effStatus = resolveEffectiveRegistrationStatus(hospitalDoc.abdm);
+        const hipId = hospitalDoc.abdm?.hipId || null;
+        const hiuId = hospitalDoc.abdm?.hiuId || null;
+        const enabled = Boolean(hospitalDoc.abdm?.enabled);
+        if (hospitalDoc.abdm?.lastVerifiedAt || hospitalDoc.abdm?.lastRegisteredAt) {
+            hipCheckedAt = new Date(hospitalDoc.abdm.lastVerifiedAt || hospitalDoc.abdm.lastRegisteredAt).toISOString();
+        }
+        if (effStatus === 'REGISTERED' && hipId && enabled) {
+            hipStatus = 'PASS';
+            hipReady = true;
+            hipDetail = `Verified HIP ID ${hipId} is active for ${hospitalDoc.name}${hiuId ? ` (HIU: ${hiuId})` : ''}`;
+            hipRemediation = null;
+        } else if (effStatus === 'PENDING' || effStatus === 'VERIFICATION_REQUIRED') {
+            hipStatus = 'WARN';
+            hipDetail = hipId
+                ? `HIP ID ${hipId} status is ${effStatus.replace(/_/g, ' ')} (enabled=${enabled})`
+                : `Facility registration status is ${effStatus.replace(/_/g, ' ')}`;
+            hipRemediation = 'Run ABDM Gateway service verification or complete HFR linking before enabling live facility traffic.';
+        } else if (effStatus === 'FAILED') {
+            hipStatus = 'FAIL';
+            hipDetail = hospitalDoc.abdm?.lastRegistrationError || 'Last HIP registration attempt failed on ABDM Bridge';
+            hipRemediation = 'Resolve the Gateway error and re-register a valid ABDM HIP ID for this facility.';
+        } else {
+            hipStatus = 'FAIL';
+            hipDetail = 'Facility has not registered an ABDM HIP ID yet';
+            hipRemediation = 'Register an official ABDM HIP ID via Platform Bridge management (Super Admin).';
+        }
+    } else if (facilityCounts && facilityCounts.total > 0) {
+        hipStatus = facilityCounts.registered > 0 ? 'WARN' : 'FAIL';
+        hipReady = false;
+        hipDetail = `${facilityCounts.registered}/${facilityCounts.total} active facilities have REGISTERED HIP IDs (select a facility for details)`;
+        hipRemediation = facilityCounts.registered === facilityCounts.total
+            ? 'Select a facility above to verify individual HIP/HIU service status.'
+            : 'Select each unregistered facility and assign/verify its ABDM HIP ID.';
+    }
+
+    let m3Status = 'FAIL';
+    let m3Ready = false;
+    let m3Detail = 'M3 readiness could not be evaluated';
+    let m3Remediation = 'Set ABDM_M3_ENABLED=true and verify DB, encryption, Fidelius, and HIU trust settings.';
+    if (m3Readiness) {
+        if (!m3Readiness.runtimeActive) {
+            m3Status = 'FAIL';
+            const extraMissing = Array.isArray(m3Readiness.dataPushAuthMissingFields) && m3Readiness.dataPushAuthMissingFields.length > 0
+                ? `; peer trust pending: ${m3Readiness.dataPushAuthMissingFields.join(', ')}`
+                : '';
+            m3Detail = `M3 HIU workflows are disabled (ABDM_M3_ENABLED is not enabled in this runtime)${extraMissing}`;
+            m3Remediation = 'Verify HIU ID, ABDM_TOKEN_ENCRYPTION_KEY, ABDM_M3_FIDELIUS_ENABLED=true, and Sandbox/Production peer data-push JWKS/issuer/audience/allowed-clients before setting ABDM_M3_ENABLED=true.';
+        } else if (!m3Readiness.readyForLiveHiuTraffic) {
+            m3Status = 'WARN';
+            m3Detail = `M3 runtime enabled, but prerequisites incomplete: ${(m3Readiness.blockers || []).slice(0, 3).join('; ') || 'check blockers'}`;
+            m3Remediation = 'Resolve all reported M3 HIU blockers (HIU ID, Fidelius M3-E flag, token encryption key, and peer data-push JWKS/URL) before live traffic.';
+        } else {
+            m3Status = 'PASS';
+            m3Ready = true;
+            m3Detail = `M3 HIU active (${m3Readiness.hiuIdSource || 'configured'}), Fidelius & peer trust ready`;
+            m3Remediation = null;
+        }
+    }
+
+    const checks = {
+        clientCredentials: {
+            key: 'clientCredentials',
+            label: 'Client Credentials',
+            scope: 'PLATFORM',
+            status: hasClientCreds ? 'PASS' : 'FAIL',
+            ready: hasClientCreds,
+            checkedAt,
+            detail: hasClientCreds
+                ? `ABDM client credentials configured (${base.env || 'sandbox'} / X-CM-ID: ${base.xCmId || 'sbx'})`
+                : 'ABDM_CLIENT_ID and/or ABDM_CLIENT_SECRET missing',
+            remediation: hasClientCreds ? null : 'Configure ABDM_CLIENT_ID and ABDM_CLIENT_SECRET in server environment variables.',
+        },
+        tokenEncryption: {
+            key: 'tokenEncryption',
+            label: 'Token Encryption',
+            scope: 'PLATFORM',
+            status: hasTokenKey ? 'PASS' : 'FAIL',
+            ready: hasTokenKey,
+            checkedAt,
+            detail: hasTokenKey
+                ? 'ABDM token vault AES-256 encryption key configured'
+                : 'ABDM_TOKEN_ENCRYPTION_KEY is missing or invalid',
+            remediation: hasTokenKey ? null : 'Configure a valid 64-hex (32-byte) ABDM_TOKEN_ENCRYPTION_KEY on the backend server.',
+        },
+        callbackUrl: {
+            key: 'callbackUrl',
+            label: 'Callback Bridge URL',
+            scope: 'PLATFORM',
+            status: hasCallbackUrl ? 'PASS' : 'FAIL',
+            ready: hasCallbackUrl,
+            checkedAt,
+            detail: hasCallbackUrl
+                ? 'HTTPS public callback bridge URL validated'
+                : (!base.bridgeUrlConfigured
+                    ? 'ABDM_BRIDGE_URL is not configured'
+                    : 'ABDM_BRIDGE_URL failed HTTPS/public backend domain validation'),
+            remediation: hasCallbackUrl ? null : 'Set ABDM_BRIDGE_URL to your HTTPS API origin (e.g. https://api.medical365.in) and register it on ABDM Gateway.',
+        },
+        jwks: {
+            key: 'jwks',
+            label: 'Gateway JWKS / JWT Verification',
+            scope: 'PLATFORM',
+            status: hasValidJwks ? 'PASS' : (base.allowUnsignedCallbacks ? 'WARN' : 'FAIL'),
+            ready: hasValidJwks,
+            checkedAt,
+            detail: base.allowUnsignedCallbacks
+                ? 'Unsigned callback bypass is enabled — JWT verification not strictly enforced'
+                : (hasValidJwks
+                    ? 'ABDM Gateway JWKS / public key signature verification enabled'
+                    : (!base.jwksConfigured ? 'ABDM_JWKS_URL / ABDM_CALLBACK_PUBLIC_KEY not configured' : 'ABDM JWKS configuration is invalid')),
+            remediation: hasValidJwks ? null : 'Set a valid HTTPS ABDM_JWKS_URL (or ABDM_CALLBACK_PUBLIC_KEY) and ensure ABDM_ALLOW_UNSIGNED_CALLBACKS=false.',
+        },
+        mongoIndexes: {
+            key: 'mongoIndexes',
+            label: 'MongoDB ABHA Indexes',
+            scope: 'PLATFORM',
+            status: hasIndexes ? 'PASS' : 'FAIL',
+            ready: hasIndexes,
+            checkedAt: indexReadiness.checkedAt || null,
+            detail: !indexReadiness.checked
+                ? (indexReadiness.reason || 'MongoDB disconnected — ABHA indexes could not be checked')
+                : (indexReadiness.ready
+                    ? 'User & ClinicPatient ABHA partial unique indexes verified (0 missing, 0 conflicting)'
+                    : `ABHA index issue: ${(indexReadiness.user?.missingTargets?.length || 0) + (indexReadiness.clinicPatient?.missingTargets?.length || 0)} missing, ${(indexReadiness.user?.conflictingCount || 0) + (indexReadiness.clinicPatient?.conflictingCount || 0)} conflicting${Array.isArray(indexReadiness.conflictingDetails) && indexReadiness.conflictingDetails.length ? ` [${indexReadiness.conflictingDetails.join('; ')}]` : ''}`),
+            remediation: hasIndexes ? null : 'Run dry-run audit `node server/scripts/migrate-abdm-unique-indexes.js`, confirm 0 duplicates, then apply index remediation when approved.',
+        },
+        redisRateLimit: (() => {
+            const checkedAt = (redisHealth && redisHealth.checkedAt) || null;
+            if (isRedisUrlMode) {
+                if (redisHealth.connected && !redisHealth.fallbackActive) {
+                    return {
+                        key: 'redisRateLimit',
+                        label: 'Redis / Rate Limiting',
+                        scope: 'PLATFORM',
+                        status: 'PASS',
+                        ready: true,
+                        checkedAt,
+                        detail: `Distributed Redis store verified (${redisHealth.target || 'redis'}) — PING ${redisHealth.pingResult || 'PONG'} (${redisHealth.latencyMs ?? 0}ms)`,
+                        remediation: null,
+                    };
+                }
+                return {
+                    key: 'redisRateLimit',
+                    label: 'Redis / Rate Limiting',
+                    scope: 'PLATFORM',
+                    status: 'FAIL',
+                    ready: false,
+                    checkedAt,
+                    detail: `Redis configured (${redisHealth.target || 'redis'}) but ${redisHealth.status || 'UNAVAILABLE'}${redisHealth.reason ? `: ${redisHealth.reason}` : ''}${redisHealth.fallbackActive ? ' (single-instance memory fallback active)' : ''}`,
+                    remediation: 'Verify REDIS_URL host, port, password, TLS scheme (rediss://), and network connectivity so PING succeeds.',
+                };
+            }
+            if (hasCustomSharedStore) {
+                return {
+                    key: 'redisRateLimit',
+                    label: 'Redis / Rate Limiting',
+                    scope: 'PLATFORM',
+                    status: 'PASS',
+                    ready: true,
+                    checkedAt,
+                    detail: 'Distributed shared rate-limit store module configured',
+                    remediation: null,
+                };
+            }
+            return {
+                key: 'redisRateLimit',
+                label: 'Redis / Rate Limiting',
+                scope: 'PLATFORM',
+                status: base.multiInstanceMode ? 'FAIL' : 'WARN',
+                ready: false,
+                checkedAt,
+                detail: base.multiInstanceMode
+                    ? 'Multi-instance deployment detected without REDIS_URL shared store'
+                    : 'Redis not configured — running in-memory single-instance rate limiter only (not multi-instance safe)',
+                remediation: 'Configure REDIS_URL for shared distributed rate limiting across multiple API workers/instances.',
+            };
+        })(),
+        outboundPolicy: {
+            key: 'outboundPolicy',
+            label: 'Outbound Policy Guard',
+            scope: 'PLATFORM',
+            status: outboundAllowed ? 'PASS' : 'WARN',
+            ready: outboundAllowed,
+            checkedAt,
+            detail: outboundAllowed
+                ? `Outbound ABDM requests allowed (${base.outboundGuardMode || 'allowlist'})`
+                : `Outbound ABDM HTTP guard is blocking external Gateway calls (${base.outboundGuardMode || 'blocked'})`,
+            remediation: outboundAllowed ? null : 'Unset ABDM_BLOCK_OUTBOUND only when authorized for Sandbox or Production Gateway calls.',
+        },
+        hipRegistration: {
+            key: 'hipRegistration',
+            label: 'HIP Facility Registration',
+            scope: 'FACILITY',
+            status: hipStatus,
+            ready: hipReady,
+            checkedAt: hipCheckedAt,
+            detail: hipDetail,
+            remediation: hipRemediation,
+        },
+        m3Configuration: {
+            key: 'm3Configuration',
+            label: 'M3 HIU Configuration',
+            scope: 'PLATFORM / FACILITY',
+            status: m3Status,
+            ready: m3Ready,
+            checkedAt,
+            detail: m3Detail,
+            remediation: m3Remediation,
+        },
+    };
+
+    const checksList = [
+        checks.clientCredentials,
+        checks.tokenEncryption,
+        checks.callbackUrl,
+        checks.jwks,
+        checks.mongoIndexes,
+        checks.redisRateLimit,
+        checks.outboundPolicy,
+        checks.hipRegistration,
+        checks.m3Configuration,
+    ];
+
+    return { checks, checksList };
+}
 
 function validateBridgeUrl(raw) {
     if (!raw) throw httpError(400, 'ABDM_BRIDGE_URL is not set on the server (use your backend host, e.g. https://api.medical365.in)');
@@ -61,8 +470,9 @@ async function probeBridge(baseUrl) {
 }
 
 async function getDbIndexReadiness() {
+    const checkedAt = new Date().toISOString();
     if (!mongoose.connection || mongoose.connection.readyState !== 1) {
-        return { checked: false, ready: false, reason: 'MongoDB not connected in current runtime' };
+        return { checked: false, ready: false, checkedAt, reason: 'MongoDB not connected in current runtime' };
     }
     try {
         const [userIdx, clinicIdx] = await Promise.all([
@@ -71,35 +481,54 @@ async function getDbIndexReadiness() {
         ]);
         const userAnalysis = analyzeCollectionIndexes(userIdx, TARGET_INDEXES.User);
         const clinicAnalysis = analyzeCollectionIndexes(clinicIdx, TARGET_INDEXES.ClinicPatient);
+        const userConflicting = userAnalysis.conflicting.map((c) => ({ name: c.name, reason: c.reason || 'Conflicting index' }));
+        const clinicConflicting = clinicAnalysis.conflicting.map((c) => ({ name: c.name, reason: c.reason || 'Conflicting index' }));
+        const conflictingDetails = [];
+        if (userConflicting.length) {
+            conflictingDetails.push(`users: ${userConflicting.map((c) => c.name).join(', ')}`);
+        }
+        if (clinicConflicting.length) {
+            conflictingDetails.push(`clinicpatients: ${clinicConflicting.map((c) => c.name).join(', ')}`);
+        }
         const ready =
             userAnalysis.missingTargets.length === 0 &&
-            userAnalysis.conflicting.length === 0 &&
+            userConflicting.length === 0 &&
             clinicAnalysis.missingTargets.length === 0 &&
-            clinicAnalysis.conflicting.length === 0;
+            clinicConflicting.length === 0;
         return {
             checked: true,
             ready,
+            checkedAt,
             user: {
                 compliantCount: userAnalysis.compliant.length,
                 missingTargets: userAnalysis.missingTargets.map((t) => t.name),
-                conflictingCount: userAnalysis.conflicting.length,
+                conflictingCount: userConflicting.length,
+                conflictingIndexes: userConflicting,
             },
             clinicPatient: {
                 compliantCount: clinicAnalysis.compliant.length,
                 missingTargets: clinicAnalysis.missingTargets.map((t) => t.name),
-                conflictingCount: clinicAnalysis.conflicting.length,
+                conflictingCount: clinicConflicting.length,
+                conflictingIndexes: clinicConflicting,
             },
+            conflictingDetails,
         };
     } catch (err) {
-        return { checked: false, ready: false, reason: err.message };
+        return { checked: false, ready: false, checkedAt, reason: err.message };
     }
 }
 
-async function getOperationalReadiness({ hospitalId = null } = {}) {
+async function getOperationalReadiness({ hospitalId = null, hospitalDoc = null } = {}) {
+    const abdmRedisStore = require('./abdm.redisStore');
     const base = typeof config.getReadinessReport === 'function' ? config.getReadinessReport() : {};
-    const indexReadiness = await getDbIndexReadiness();
+    const [indexReadiness, redisHealth] = await Promise.all([
+        getDbIndexReadiness(),
+        abdmRedisStore.verifyRedisConnectivity({ timeoutMs: 1500 }),
+    ]);
     const callbackStats = typeof callbacks.getLastCallbackStats === 'function' ? callbacks.getLastCallbackStats() : null;
 
+    let resolvedHospital = hospitalDoc || null;
+    let facilityCounts = null;
     let latestInbox = null;
     let monitoring = {
         pendingReviews: 0,
@@ -109,21 +538,25 @@ async function getOperationalReadiness({ hospitalId = null } = {}) {
         scanShareManualReview: 0,
         scanShareProcessed: 0,
         scanShareFailed: 0,
+        scanShareRejected: 0,
     };
 
     if (mongoose.connection && mongoose.connection.readyState === 1) {
-        const reviewFilter = hospitalId ? { hospitalId, reviewStatus: 'PENDING_REVIEW' } : { reviewStatus: 'PENDING_REVIEW' };
-        const consentBase = hospitalId ? { hospitalId } : {};
-        const queueBase = hospitalId ? { hospitalId } : {};
+        if (!resolvedHospital && hospitalId && mongoose.Types.ObjectId.isValid(String(hospitalId))) {
+            resolvedHospital = await Hospital.findById(hospitalId).select('_id name clinicType hospitalCode clinicCode isActive abdm').lean().catch(() => null);
+        }
+        const effectiveHospitalId = resolvedHospital ? resolvedHospital._id : hospitalId;
+        const reviewFilter = effectiveHospitalId ? { hospitalId: effectiveHospitalId, reviewStatus: 'PENDING_REVIEW' } : { reviewStatus: 'PENDING_REVIEW' };
+        const consentBase = effectiveHospitalId ? { hospitalId: effectiveHospitalId } : {};
+        const queueBase = effectiveHospitalId ? { hospitalId: effectiveHospitalId } : {};
 
         let hipFilter = {};
-        if (hospitalId) {
-            const hDoc = await Hospital.findById(hospitalId).select('abdm.hipId').lean().catch(() => null);
-            if (hDoc?.abdm?.hipId) hipFilter = { hipId: hDoc.abdm.hipId };
+        if (effectiveHospitalId) {
+            if (resolvedHospital?.abdm?.hipId) hipFilter = { hipId: resolvedHospital.abdm.hipId };
             else hipFilter = { _id: null };
         }
 
-        const [inboxDoc, pendingReviews, consentGrants, consentWithdrawals, sPending, sManual, sProcessed, sFailed] = await Promise.all([
+        const [inboxDoc, pendingReviews, consentGrants, consentWithdrawals, sPending, sManual, sProcessed, sFailed, sRejected, allFacilities] = await Promise.all([
             AbdmInbox.findOne(hipFilter).sort({ createdAt: -1 }).select('path hipId status receivedAt lastError createdAt').lean().catch(() => null),
             AbdmReviewAudit.countDocuments(reviewFilter).catch(() => 0),
             AbdmConsentAgreement.countDocuments({ ...consentBase, status: 'GRANTED' }).catch(() => 0),
@@ -132,7 +565,20 @@ async function getOperationalReadiness({ hospitalId = null } = {}) {
             AbdmScanShareQueue.countDocuments({ ...queueBase, status: 'MANUAL_REVIEW' }).catch(() => 0),
             AbdmScanShareQueue.countDocuments({ ...queueBase, status: 'PROCESSED' }).catch(() => 0),
             AbdmScanShareQueue.countDocuments({ ...queueBase, status: 'FAILED' }).catch(() => 0),
+            AbdmScanShareQueue.countDocuments({ ...queueBase, status: 'REJECTED' }).catch(() => 0),
+            !resolvedHospital
+                ? Hospital.find({ isActive: { $ne: false } }).select('clinicType abdm.enabled abdm.hipId abdm.registrationStatus').lean().catch(() => [])
+                : Promise.resolve(null),
         ]);
+        if (Array.isArray(allFacilities)) {
+            facilityCounts = allFacilities.reduce((acc, f) => {
+                acc.total += 1;
+                if (resolveEffectiveRegistrationStatus(f.abdm) === 'REGISTERED' && f.abdm?.hipId && f.abdm?.enabled) {
+                    acc.registered += 1;
+                }
+                return acc;
+            }, { total: 0, registered: 0 });
+        }
         latestInbox = inboxDoc ? {
             path: inboxDoc.path,
             hipId: inboxDoc.hipId || null,
@@ -148,12 +594,27 @@ async function getOperationalReadiness({ hospitalId = null } = {}) {
             scanShareManualReview: sManual,
             scanShareProcessed: sProcessed,
             scanShareFailed: sFailed,
+            scanShareRejected: sRejected,
         };
     }
 
+    const m3Config = require('./m3/m3.config');
+    const m3Readiness = typeof m3Config.getM3ReadinessReport === 'function'
+        ? m3Config.getM3ReadinessReport({ hospital: resolvedHospital })
+        : null;
+
+    const { checks, checksList } = buildOperationalChecks({
+        base,
+        indexReadiness,
+        redisHealth,
+        hospitalDoc: resolvedHospital,
+        m3Readiness,
+        facilityCounts,
+    });
+
     const overallHealth = (base.blockers && base.blockers.length > 0)
         ? 'BLOCKED'
-        : (base.readyForLiveTraffic && indexReadiness.ready !== false)
+        : (base.readyForLiveTraffic && indexReadiness.ready === true && (!resolvedHospital || checks.hipRegistration.ready))
             ? 'READY'
             : 'CONFIGURATION_PENDING';
 
@@ -162,26 +623,140 @@ async function getOperationalReadiness({ hospitalId = null } = {}) {
         healthStatus: overallHealth,
         databaseIndexes: indexReadiness,
         redisReadiness: {
-            configured: Boolean(base.redisUrlConfigured || base.sharedRateLimitStoreConfigured),
+            configured: Boolean(redisHealth?.configured || base.redisUrlConfigured || base.sharedRateLimitStoreConfigured),
+            connected: Boolean(redisHealth?.connected),
+            status: redisHealth?.status || (base.sharedRateLimitStoreConfigured ? 'CUSTOM_STORE' : 'NOT_CONFIGURED'),
+            latencyMs: redisHealth?.latencyMs ?? null,
+            checkedAt: redisHealth?.checkedAt || null,
+            target: redisHealth?.target || null,
+            reason: redisHealth?.reason || null,
+            fallbackActive: Boolean(redisHealth?.fallbackActive),
+            lastFallbackAt: redisHealth?.lastFallbackAt || null,
+            lastFallbackError: redisHealth?.lastFallbackError || null,
             multiInstanceMode: Boolean(base.multiInstanceMode),
-            sharedStoreActive: Boolean(base.sharedRateLimitStoreConfigured),
+            sharedStoreActive: Boolean((redisHealth?.configured && redisHealth?.connected) || (!redisHealth?.configured && base.sharedRateLimitStoreConfigured)),
         },
         callbacks: {
             inMemoryStats: callbackStats,
             lastInboxCallback: latestInbox,
         },
         monitoring,
+        checks,
+        checksList,
+        facilityContext: resolvedHospital ? {
+            hospitalId: String(resolvedHospital._id),
+            name: resolvedHospital.name,
+            facilityType: resolvedHospital.clinicType === 'clinic' ? 'clinic' : 'hospital',
+            hipId: resolvedHospital.abdm?.hipId || null,
+            hiuId: resolvedHospital.abdm?.hiuId || null,
+            abdmEnabled: Boolean(resolvedHospital.abdm?.enabled),
+            registrationStatus: resolveEffectiveRegistrationStatus(resolvedHospital.abdm),
+        } : null,
+        m3: m3Readiness,
     };
 }
 
-async function getBridgeConfig() {
+async function listBridgeFacilities({ search = '', clinicType = 'all', registrationStatus = 'all', includeInactive = false, limit = 100 } = {}) {
+    if (!mongoose.connection || mongoose.connection.readyState !== 1) {
+        throw httpError(503, 'Database unavailable while loading facilities');
+    }
+    const boundedLimit = Math.max(1, Math.min(250, Number(limit) || 100));
+    const filter = {};
+    if (!includeInactive) {
+        filter.isActive = { $ne: false };
+    }
+    const normalizedType = String(clinicType || 'all').toLowerCase().trim();
+    if (normalizedType === 'clinic') {
+        filter.clinicType = 'clinic';
+    } else if (normalizedType === 'hospital') {
+        filter.$or = [{ clinicType: 'hospital' }, { clinicType: { $exists: false } }, { clinicType: null }, { clinicType: '' }];
+    }
+
+    const q = String(search || '').trim();
+    if (q) {
+        const rx = new RegExp(escapeRegex(q), 'i');
+        const searchOr = [
+            { name: rx },
+            { hospitalCode: rx },
+            { clinicCode: rx },
+            { 'abdm.hipId': rx },
+            { 'abdm.hiuId': rx },
+        ];
+        if (mongoose.Types.ObjectId.isValid(q)) {
+            searchOr.push({ _id: q });
+        }
+        if (filter.$or) {
+            filter.$and = [{ $or: filter.$or }, { $or: searchOr }];
+            delete filter.$or;
+        } else {
+            filter.$or = searchOr;
+        }
+    }
+
+    const docs = await Hospital.find(filter)
+        .select('_id name clinicType hospitalCode clinicCode isActive isDemoEnabled abdm createdAt updatedAt')
+        .sort({ name: 1 })
+        .lean();
+
+    const mapped = docs.map((h) => {
+        const effStatus = resolveEffectiveRegistrationStatus(h.abdm);
+        const fType = h.clinicType === 'clinic' ? 'clinic' : 'hospital';
+        return {
+            hospitalId: String(h._id),
+            _id: String(h._id),
+            name: h.name,
+            facilityType: fType,
+            clinicType: h.clinicType || 'hospital',
+            code: h.hospitalCode || h.clinicCode || null,
+            isActive: h.isActive !== false,
+            isDemoEnabled: Boolean(h.isDemoEnabled),
+            abdmEnabled: Boolean(h.abdm && h.abdm.enabled),
+            hipId: (h.abdm && h.abdm.hipId) || null,
+            hiuId: (h.abdm && h.abdm.hiuId) || null,
+            registrationStatus: effStatus,
+            environment: (h.abdm && h.abdm.environment) || config.env || 'sandbox',
+            lastMappedAt: (h.abdm && h.abdm.lastMappedAt) || null,
+            lastMappedByName: (h.abdm && h.abdm.lastMappedByName) || null,
+            lastRegisteredAt: (h.abdm && h.abdm.lastRegisteredAt) || null,
+            lastVerifiedAt: (h.abdm && h.abdm.lastVerifiedAt) || null,
+            lastRegistrationError: (h.abdm && h.abdm.lastRegistrationError) || null,
+        };
+    });
+
+    const wantedReg = String(registrationStatus || 'all').toUpperCase().trim();
+    const filtered = (wantedReg && wantedReg !== 'ALL' && VALID_REGISTRATION_STATUSES.includes(wantedReg))
+        ? mapped.filter((f) => f.registrationStatus === wantedReg)
+        : mapped;
+
+    const counts = mapped.reduce((acc, f) => {
+        acc.total += 1;
+        if (f.facilityType === 'clinic') acc.clinics += 1;
+        else acc.hospitals += 1;
+        if (f.registrationStatus === 'REGISTERED') acc.registered += 1;
+        else if (f.registrationStatus === 'PENDING') acc.pending += 1;
+        else if (f.registrationStatus === 'FAILED') acc.failed += 1;
+        else if (f.registrationStatus === 'VERIFICATION_REQUIRED') acc.verificationRequired += 1;
+        else acc.notRegistered += 1;
+        return acc;
+    }, { total: 0, hospitals: 0, clinics: 0, registered: 0, pending: 0, failed: 0, verificationRequired: 0, notRegistered: 0 });
+
+    return {
+        success: true,
+        environment: config.env || 'sandbox',
+        total: filtered.length,
+        counts,
+        facilities: filtered.slice(0, boundedLimit),
+    };
+}
+
+async function getBridgeConfig({ hospitalId = null } = {}) {
     const stored = await AbdmBridge.findOne({ clientId: config.clientId }).lean().catch(() => null);
     let live = null;
     let liveError = null;
     if (client.isConfigured()) {
         try { live = (await client.getBridgeServices()).data; } catch (e) { liveError = e.message; }
     }
-    const readiness = await getOperationalReadiness();
+    const readiness = await getOperationalReadiness({ hospitalId });
     return {
         success: true,
         isConfigured: client.isConfigured(),
@@ -195,10 +770,19 @@ async function getBridgeConfig() {
     };
 }
 
-async function getPlatformReadiness() {
-    const readiness = await getOperationalReadiness();
+async function getPlatformReadiness({ hospitalId = null } = {}) {
+    let hospitalDoc = null;
+    if (hospitalId) {
+        if (!mongoose.Types.ObjectId.isValid(String(hospitalId))) {
+            throw httpError(400, 'Invalid facility ID');
+        }
+        hospitalDoc = await Hospital.findById(hospitalId).select('_id name clinicType hospitalCode clinicCode isActive abdm').lean();
+        if (!hospitalDoc) throw httpError(404, 'Facility not found');
+    }
+    const readiness = await getOperationalReadiness({ hospitalId: hospitalDoc ? hospitalDoc._id : null, hospitalDoc });
     return {
         success: true,
+        facility: hospitalDoc ? await getHospitalStatus(hospitalDoc._id, { existingReadiness: readiness, hospitalDoc }) : null,
         readiness,
     };
 }
@@ -243,52 +827,746 @@ async function verifyServices() {
     return { success: true, services: res.data };
 }
 
-async function registerHospitalHip(hospitalId, { hipId, name, alias }, userId = null) {
-    client.assertConfigured();
-    const id = String(hipId || '').trim();
-    if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) throw httpError(400, 'hipId must be 3-64 chars: letters, digits, _ or -');
+const inFlightFacilityRegistrations = new Set();
 
-    const hospital = await Hospital.findById(hospitalId).select('_id name abdm');
-    if (!hospital) throw httpError(404, 'Hospital not found');
-    const clash = await Hospital.findOne({ 'abdm.hipId': id, _id: { $ne: hospital._id } }).select('_id').lean();
-    if (clash) throw httpError(409, 'This HIP ID is already assigned to another hospital');
-
-    // Sandbox: register the facility by API. Production: link the facility through HFR instead.
-    const svc = await client.addUpdateServices([{ id, name: name || hospital.name, type: 'HIP', active: true, alias: alias || [hospital.name] }]);
-
-    hospital.set('abdm.enabled', true);
-    hospital.set('abdm.hipId', id);
-    await hospital.save();
-    return { success: true, hospitalId: hospital._id, hipId: id, gatewayStatus: svc.status, registeredBy: userId };
+function resolveEnrichedGatewayErrorMessage(err, fallbackMsg = 'ABDM Gateway rejected HIP registration', facilityName = '') {
+    const data = err?.responseData || err?.response?.data || null;
+    let baseMsg = '';
+    let detailStr = '';
+    if (Array.isArray(data) && data[0]?.error?.message) {
+        baseMsg = String(data[0].error.message);
+    } else if (data && typeof data === 'object') {
+        baseMsg = String(data.error?.message || data.message || '');
+        if (Array.isArray(data.details) && data.details.length > 0) {
+            detailStr = data.details
+                .map((d) => [d?.attribute?.key, d?.message].filter(Boolean).join(': '))
+                .filter(Boolean)
+                .join('; ');
+        }
+    }
+    if (!baseMsg) {
+        baseMsg = String(err?.message || fallbackMsg);
+    }
+    if (detailStr && !baseMsg.includes(detailStr)) {
+        baseMsg = `${baseMsg} (${detailStr})`;
+    }
+    if (/please make a valid request/i.test(baseMsg) && !/HFR/i.test(baseMsg)) {
+        const facHint = facilityName ? ` for "${facilityName}"` : '';
+        const bridgeHint = config.clientId ? ` (Bridge ID: ${config.clientId})` : '';
+        baseMsg = `${baseMsg} — Legacy /devservice/v1/bridges/addUpdateServices rejected/unavailable${facHint}. Link the official HFR Facility/HIP ID under Bridge${bridgeHint} in the ABDM HFR/Facility portal or verify via Gateway services (PATCH /gateway/v3/bridge/url & GET /gateway/v3/bridge-services).`;
+    }
+    return baseMsg.slice(0, 500);
 }
 
-async function getHospitalStatus(hospitalId) {
-    const h = await Hospital.findById(hospitalId).select('name clinicType abdm').lean();
-    if (!h) throw httpError(404, 'Hospital not found');
-    const hipId = (h.abdm && h.abdm.hipId) || null;
-    const enabled = Boolean(h.abdm && h.abdm.enabled);
-    const readiness = await getOperationalReadiness({ hospitalId: h._id });
+async function saveHospitalHipMapping(
+    hospitalId,
+    { hipId, hiuId = undefined, expectedFacilityType = null, confirmReplace = false } = {},
+    userId = null,
+    actorMeta = {}
+) {
+    if (!mongoose.Types.ObjectId.isValid(String(hospitalId || ''))) {
+        throw httpError(400, 'Invalid facility ID');
+    }
+
+    const id = String(hipId || '').trim();
+    if (!id) {
+        throw httpError(400, 'Official ABDM HIP ID is required');
+    }
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
+        throw httpError(400, 'hipId must be 3-64 chars: letters, digits, _ or -');
+    }
+
+    const hasHiuField = hiuId !== undefined;
+    const trimmedHiu = hasHiuField && hiuId !== null ? String(hiuId).trim() : '';
+    const cleanHiuId = trimmedHiu ? trimmedHiu : null;
+    if (cleanHiuId && !/^[A-Za-z0-9_-]{3,64}$/.test(cleanHiuId)) {
+        throw httpError(400, 'hiuId must be 3-64 chars: letters, digits, _ or -');
+    }
+
+    const hospital = await Hospital.findById(hospitalId).select('_id name clinicType hospitalCode clinicCode isActive abdm');
+    if (!hospital) throw httpError(404, 'Facility not found');
+    if (hospital.isActive === false) {
+        throw httpError(400, 'Inactive facilities cannot be mapped to ABDM');
+    }
+
+    const actualType = hospital.clinicType === 'clinic' ? 'clinic' : 'hospital';
+    if (expectedFacilityType && String(expectedFacilityType).toLowerCase().trim() !== actualType) {
+        throw httpError(409, `Selected facility type mismatch: expected ${expectedFacilityType}, found ${actualType}`);
+    }
+
+    const hipRegex = new RegExp(`^${escapeRegex(id)}$`, 'i');
+    const clash = await Hospital.findOne({ 'abdm.hipId': hipRegex, _id: { $ne: hospital._id } })
+        .select('_id name clinicType abdm.hipId')
+        .lean();
+    if (clash) {
+        throw httpError(409, `HIP ID "${id}" is already assigned to another facility (${clash.name})`);
+    }
+
+    if (cleanHiuId) {
+        const hiuRegex = new RegExp(`^${escapeRegex(cleanHiuId)}$`, 'i');
+        const hiuClash = await Hospital.findOne({ 'abdm.hiuId': hiuRegex, _id: { $ne: hospital._id } })
+            .select('_id name')
+            .lean();
+        if (hiuClash) {
+            throw httpError(409, `HIU ID "${cleanHiuId}" is already assigned to another facility (${hiuClash.name})`);
+        }
+    }
+
+    const previousHipId = hospital.abdm?.hipId ? String(hospital.abdm.hipId).trim() : null;
+    const previousHiuId = hospital.abdm?.hiuId ? String(hospital.abdm.hiuId).trim() : null;
+    const previousStatus = resolveEffectiveRegistrationStatus(hospital.abdm);
+    const hipChanged = !previousHipId || previousHipId.toLowerCase() !== id.toLowerCase();
+    const hiuChanged = hasHiuField && ((previousHiuId || null) !== cleanHiuId);
+
+    if (previousHipId && previousHipId.toLowerCase() !== id.toLowerCase() && confirmReplace !== true) {
+        throw httpError(409, `Facility "${hospital.name}" already has HIP ID ${previousHipId}. Confirm replacement before updating.`);
+    }
+
+    const now = new Date();
+    const envName = config.env || 'sandbox';
+    // Saving a mapping locally MUST NEVER automatically mark Gateway registration succeeded.
+    const nextStatus = hipChanged
+        ? 'NOT_REGISTERED'
+        : (previousStatus === 'REGISTERED' ? (hiuChanged ? 'VERIFICATION_REQUIRED' : 'REGISTERED') : 'NOT_REGISTERED');
+    const nextEnabled = nextStatus === 'REGISTERED' && Boolean(hospital.abdm?.enabled);
+    const nextHiu = hasHiuField ? cleanHiuId : previousHiuId;
+
+    hospital.set('abdm.hipId', id);
+    if (hasHiuField) {
+        hospital.set('abdm.hiuId', cleanHiuId);
+    }
+    hospital.set('abdm.enabled', nextEnabled);
+    hospital.set('abdm.registrationStatus', nextStatus);
+    hospital.set('abdm.environment', envName);
+    hospital.set('abdm.lastMappedAt', now);
+    hospital.set('abdm.lastMappedBy', userId || null);
+    hospital.set('abdm.lastMappedByName', actorMeta.actorName || null);
+    hospital.set('abdm.lastMappedByEmail', actorMeta.actorEmail || null);
+    if (hipChanged) {
+        hospital.set('abdm.lastVerifiedAt', null);
+        hospital.set('abdm.lastRegisteredAt', null);
+        hospital.set('abdm.lastRegistrationError', null);
+        hospital.set('abdm.lastGatewayStatus', null);
+        hospital.set('abdm.lastGatewayResponse', null);
+    }
+
+    pushRegistrationHistory(hospital, {
+        status: nextStatus,
+        hipId: id,
+        hiuId: nextHiu,
+        facilityName: hospital.name,
+        environment: envName,
+        action: previousHipId && hipChanged ? 'MAPPING_REPLACED' : 'MAPPING_SAVED',
+        message: 'Local HIP/HIU facility mapping saved (ABDM Bridge registration/verification pending)',
+        actorId: userId || null,
+        actorName: actorMeta.actorName || null,
+        actorEmail: actorMeta.actorEmail || null,
+        requestedAt: now,
+        verifiedAt: null,
+        timestamp: now,
+    });
+    await hospital.save();
+
+    await recordBridgeAudit({
+        hospitalId: hospital._id,
+        actorUserId: userId,
+        actorRole: actorMeta.actorRole || 'superadmin',
+        action: 'BRIDGE_HIP_MAPPING_SAVED',
+        outcome: 'SUCCESS',
+        reason: `Saved local HIP mapping ${id} (${previousStatus} -> ${nextStatus})`,
+        metadata: { hipId: id, previousHipId, hiuId: nextHiu, registrationStatus: nextStatus },
+    });
+
     return {
         success: true,
+        hospitalId: String(hospital._id),
+        facilityName: hospital.name,
+        facilityType: actualType,
+        hipId: id,
+        hiuId: nextHiu,
+        enabled: nextEnabled,
+        registrationStatus: nextStatus,
+        environment: envName,
+        lastMappedAt: now,
+        lastMappedBy: userId || null,
+        lastMappedByName: actorMeta.actorName || null,
+        lastMappedByEmail: actorMeta.actorEmail || null,
+        message: 'Facility ABDM mapping saved locally. Verify on Gateway or Register/Update HIP on Bridge next.',
+    };
+}
+
+async function registerHospitalHip(
+    hospitalId,
+    { hipId, hiuId, name, alias, expectedFacilityType, confirmReplace = false, registerHiu = false } = {},
+    userId = null,
+    actorMeta = {}
+) {
+    client.assertConfigured();
+    if (!mongoose.Types.ObjectId.isValid(String(hospitalId || ''))) {
+        throw httpError(400, 'Invalid facility ID');
+    }
+    const lockKey = String(hospitalId);
+    if (inFlightFacilityRegistrations.has(lockKey)) {
+        throw httpError(409, 'A Bridge registration request is already in progress for this facility. Please wait for it to finish.');
+    }
+
+    inFlightFacilityRegistrations.add(lockKey);
+    try {
+        const hospital = await Hospital.findById(hospitalId).select('_id name clinicType hospitalCode clinicCode isActive abdm');
+        if (!hospital) throw httpError(404, 'Facility not found');
+        if (hospital.isActive === false) {
+            throw httpError(400, 'Inactive facilities cannot be registered on ABDM Bridge');
+        }
+
+        const rawHipId = (hipId !== undefined && hipId !== null && String(hipId).trim() !== '')
+            ? String(hipId).trim()
+            : (hospital.abdm?.hipId ? String(hospital.abdm.hipId).trim() : '');
+        const id = rawHipId;
+        if (!id) {
+            throw httpError(400, 'Official ABDM HIP ID is required');
+        }
+        if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
+            throw httpError(400, 'hipId must be 3-64 chars: letters, digits, _ or -');
+        }
+
+        const hasExplicitHiu = hiuId !== undefined && hiuId !== null && String(hiuId).trim() !== '';
+        const cleanHiuId = hasExplicitHiu ? String(hiuId).trim() : null;
+        if (cleanHiuId && !/^[A-Za-z0-9_-]{3,64}$/.test(cleanHiuId)) {
+            throw httpError(400, 'hiuId must be 3-64 chars: letters, digits, _ or -');
+        }
+
+        const actualType = hospital.clinicType === 'clinic' ? 'clinic' : 'hospital';
+        if (expectedFacilityType && String(expectedFacilityType).toLowerCase().trim() !== actualType) {
+            throw httpError(409, `Selected facility type mismatch: expected ${expectedFacilityType}, found ${actualType}`);
+        }
+
+        const hipRegex = new RegExp(`^${escapeRegex(id)}$`, 'i');
+        const clash = await Hospital.findOne({ 'abdm.hipId': hipRegex, _id: { $ne: hospital._id } })
+            .select('_id name clinicType abdm.hipId')
+            .lean();
+        if (clash) {
+            throw httpError(409, `HIP ID "${id}" is already assigned to another facility (${clash.name})`);
+        }
+
+        const effectiveHiuId = hasExplicitHiu ? cleanHiuId : (hospital.abdm?.hiuId || null);
+        if (cleanHiuId) {
+            const hiuRegex = new RegExp(`^${escapeRegex(cleanHiuId)}$`, 'i');
+            const hiuClash = await Hospital.findOne({ 'abdm.hiuId': hiuRegex, _id: { $ne: hospital._id } })
+                .select('_id name')
+                .lean();
+            if (hiuClash) {
+                throw httpError(409, `HIU ID "${cleanHiuId}" is already assigned to another facility (${hiuClash.name})`);
+            }
+        }
+
+        const previousHipId = hospital.abdm?.hipId ? String(hospital.abdm.hipId).trim() : null;
+        if (previousHipId && previousHipId.toLowerCase() !== id.toLowerCase() && confirmReplace !== true) {
+            throw httpError(409, `Facility "${hospital.name}" already has HIP ID ${previousHipId}. Confirm replacement before updating.`);
+        }
+
+        const requestedAt = new Date();
+        const envName = config.env || 'sandbox';
+        const previousStatus = resolveEffectiveRegistrationStatus(hospital.abdm);
+        const previousEnabled = Boolean(hospital.abdm?.enabled);
+        const previousVerifiedAt = hospital.abdm?.lastVerifiedAt || null;
+        const wasPreviouslyVerifiedSameHip = Boolean(
+            previousHipId &&
+            previousHipId.toLowerCase() === id.toLowerCase() &&
+            previousStatus === 'REGISTERED' &&
+            previousEnabled === true
+        );
+        const cleanName = String(name || hospital.name || '').trim();
+        const rawAliasList = Array.isArray(alias)
+            ? alias.map((a) => String(a || '').trim()).filter(Boolean)
+            : (typeof alias === 'string' && alias.trim() ? [alias.trim()] : []);
+        const finalAlias = rawAliasList.length ? rawAliasList : [cleanName];
+
+        // Preserve existing verified state for same HIP until Gateway confirms otherwise; only stage PENDING for new/unverified mappings
+        hospital.set('abdm.hipId', id);
+        if (hasExplicitHiu) {
+            hospital.set('abdm.hiuId', cleanHiuId);
+        }
+        if (!wasPreviouslyVerifiedSameHip) {
+            hospital.set('abdm.enabled', false);
+            hospital.set('abdm.registrationStatus', 'PENDING');
+        }
+        hospital.set('abdm.environment', envName);
+        if (!hospital.abdm?.lastMappedAt || previousHipId?.toLowerCase() !== id.toLowerCase()) {
+            hospital.set('abdm.lastMappedAt', requestedAt);
+            hospital.set('abdm.lastMappedBy', userId || null);
+            hospital.set('abdm.lastMappedByName', actorMeta.actorName || null);
+            hospital.set('abdm.lastMappedByEmail', actorMeta.actorEmail || null);
+        }
+        if (!wasPreviouslyVerifiedSameHip) {
+            hospital.set('abdm.lastRegistrationError', null);
+        }
+        pushRegistrationHistory(hospital, {
+            status: wasPreviouslyVerifiedSameHip ? previousStatus : 'PENDING',
+            hipId: id,
+            hiuId: effectiveHiuId,
+            facilityName: hospital.name,
+            environment: envName,
+            action: previousHipId && previousHipId.toLowerCase() !== id.toLowerCase() ? 'UPDATE_ATTEMPT' : 'REGISTER_ATTEMPT',
+            message: 'Submitting facility HIP registration to ABDM Gateway Bridge',
+            actorId: userId || null,
+            actorName: actorMeta.actorName || null,
+            actorEmail: actorMeta.actorEmail || null,
+            requestedAt,
+            verifiedAt: wasPreviouslyVerifiedSameHip ? previousVerifiedAt : null,
+            timestamp: requestedAt,
+        });
+        await hospital.save();
+
+        const servicesPayload = [{
+            id,
+            name: cleanName,
+            type: 'HIP',
+            active: true,
+            alias: finalAlias,
+        }];
+        if (registerHiu === true && effectiveHiuId) {
+            servicesPayload.push({
+                id: effectiveHiuId,
+                name: cleanName,
+                type: 'HIU',
+                active: true,
+                alias: finalAlias,
+            });
+        }
+
+        let svc;
+        let legacyDevserviceError = null;
+        let verifiedViaBridgeServices = false;
+        try {
+            // Sandbox: PUT /devservice/v1/bridges/addUpdateServices. Production links via HFR.
+            svc = await client.addUpdateServices(servicesPayload);
+        } catch (err) {
+            const isOutboundBlocked = Boolean(err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED'));
+            const gatewayStatus = Number(err?.status || err?.response?.status || 502) || 502;
+            const errMsg = resolveEnrichedGatewayErrorMessage(err, 'ABDM Gateway rejected HIP registration', cleanName);
+
+            // When legacy devservice returns 503/404/405 in ABDM Sandbox v3, inspect authoritative GET /gateway/v3/bridge-services
+            if (!isOutboundBlocked && (gatewayStatus >= 500 || gatewayStatus === 404 || gatewayStatus === 405)) {
+                const liveServicesRes = await client.getBridgeServices().catch(() => null);
+                const liveServices = extractBridgeServiceList(liveServicesRes?.data);
+                const liveMatch = liveServices.find(
+                    (s) => s && s.id && String(s.id).trim().toLowerCase() === id.toLowerCase() && s.active !== false
+                );
+                if (liveMatch) {
+                    verifiedViaBridgeServices = true;
+                    legacyDevserviceError = `Legacy addUpdateServices returned HTTP ${gatewayStatus}; verified active on ABDM Gateway /bridge-services`;
+                    const matchedTypes = extractServiceTypes(liveMatch);
+                    svc = {
+                        status: liveServicesRes?.status || 200,
+                        services: liveServices,
+                        data: {
+                            verifiedViaBridgeServices: true,
+                            legacyDevserviceStatus: gatewayStatus,
+                            bridge: liveServicesRes?.data?.bridge || null,
+                            matchedService: {
+                                id: liveMatch.id,
+                                name: liveMatch.name,
+                                type: liveMatch.type || matchedTypes[0] || 'HIP',
+                                types: matchedTypes,
+                                active: liveMatch.active,
+                            },
+                        },
+                    };
+                }
+            }
+
+            if (!svc) {
+                const rawErrData = err?.responseData || err?.response?.data || { message: errMsg };
+                const gatewaySummary = sanitizeGatewaySummary(rawErrData, gatewayStatus);
+
+                // Preserve entered mapping; ALSO never destroy an existing verified same-HIP registration
+                hospital.set('abdm.hipId', id);
+                if (hasExplicitHiu) {
+                    hospital.set('abdm.hiuId', cleanHiuId);
+                }
+                if (wasPreviouslyVerifiedSameHip) {
+                    hospital.set('abdm.enabled', true);
+                    hospital.set('abdm.registrationStatus', 'REGISTERED');
+                    if (previousVerifiedAt) hospital.set('abdm.lastVerifiedAt', previousVerifiedAt);
+                } else {
+                    hospital.set('abdm.enabled', false);
+                    hospital.set('abdm.registrationStatus', 'FAILED');
+                }
+                hospital.set('abdm.environment', envName);
+                hospital.set('abdm.lastGatewayStatus', gatewayStatus);
+                hospital.set('abdm.lastRegistrationError', errMsg);
+                hospital.set('abdm.lastGatewayResponse', gatewaySummary);
+                pushRegistrationHistory(hospital, {
+                    status: wasPreviouslyVerifiedSameHip ? 'REGISTERED' : 'FAILED',
+                    hipId: id,
+                    hiuId: effectiveHiuId,
+                    facilityName: hospital.name,
+                    environment: envName,
+                    action: 'REGISTER_FAILED',
+                    gatewayStatus,
+                    gatewayResponse: gatewaySummary,
+                    message: wasPreviouslyVerifiedSameHip
+                        ? 'ABDM Bridge update call failed; previously verified active HIP mapping preserved'
+                        : 'ABDM Bridge call failed; entered facility mapping preserved',
+                    error: errMsg,
+                    actorId: userId || null,
+                    actorName: actorMeta.actorName || null,
+                    actorEmail: actorMeta.actorEmail || null,
+                    requestedAt,
+                    verifiedAt: wasPreviouslyVerifiedSameHip ? previousVerifiedAt : null,
+                });
+                await hospital.save();
+                await recordBridgeAudit({
+                    hospitalId: hospital._id,
+                    actorUserId: userId,
+                    actorRole: actorMeta.actorRole || 'superadmin',
+                    action: 'BRIDGE_HIP_REGISTER_FAILED',
+                    outcome: 'FAILURE',
+                    reason: errMsg,
+                    metadata: {
+                        attemptedHipId: id,
+                        previousHipId,
+                        previousStatus,
+                        gatewayStatus,
+                        mappingPreserved: true,
+                        verifiedStatePreserved: wasPreviouslyVerifiedSameHip,
+                    },
+                });
+                const propagateStatus = isOutboundBlocked
+                    ? (err.status || 503)
+                    : (gatewayStatus >= 400 && gatewayStatus < 500 ? gatewayStatus : 502);
+                const thrownErr = httpError(propagateStatus, errMsg);
+                thrownErr.gatewayStatus = gatewayStatus;
+                thrownErr.gatewayResponse = gatewaySummary;
+                thrownErr.abdmCode = err?.abdmCode || null;
+                thrownErr.hipId = id;
+                thrownErr.hiuId = effectiveHiuId;
+                thrownErr.mappingPreserved = true;
+                thrownErr.verifiedStatePreserved = wasPreviouslyVerifiedSameHip;
+                throw thrownErr;
+            }
+        }
+
+        const svcStatus = Number(svc && svc.status);
+        if (!svc || ![200, 201, 202, 204].includes(svcStatus)) {
+            throw httpError(502, `Unexpected HTTP ${svcStatus || 'unknown'} response from ABDM Bridge service endpoint`);
+        }
+
+        const verifiedAt = new Date();
+        const nextStatus = envName === 'production' && !verifiedViaBridgeServices
+            ? 'VERIFICATION_REQUIRED'
+            : (svcStatus === 202 ? 'PENDING' : 'REGISTERED');
+        const isNowActive = nextStatus === 'REGISTERED';
+        const gatewaySummary = verifiedViaBridgeServices
+            ? svc.data
+            : sanitizeGatewaySummary(svc.data ? svc.data : { services: svc.services }, svcStatus);
+        const syncedTypes = svc?.data?.matchedService?.types || [];
+        if (!hasExplicitHiu && !hospital.abdm?.hiuId && syncedTypes.includes('HIU')) {
+            hospital.set('abdm.hiuId', id);
+        }
+
+        hospital.set('abdm.enabled', isNowActive);
+        hospital.set('abdm.hipId', id);
+        if (hasExplicitHiu) {
+            hospital.set('abdm.hiuId', cleanHiuId);
+        }
+        hospital.set('abdm.registrationStatus', nextStatus);
+        hospital.set('abdm.environment', envName);
+        hospital.set('abdm.lastRegisteredAt', requestedAt);
+        hospital.set('abdm.lastRegistrationError', null);
+        hospital.set('abdm.lastGatewayStatus', svcStatus);
+        hospital.set('abdm.lastGatewayResponse', gatewaySummary);
+        if (isNowActive) {
+            hospital.set('abdm.lastVerifiedAt', verifiedAt);
+        }
+        pushRegistrationHistory(hospital, {
+            status: nextStatus,
+            hipId: id,
+            hiuId: hospital.abdm?.hiuId || null,
+            facilityName: hospital.name,
+            environment: envName,
+            action: verifiedViaBridgeServices
+                ? 'VERIFY_SERVICES_FALLBACK'
+                : (previousHipId && previousHipId.toLowerCase() !== id.toLowerCase() ? 'HIP_REPLACED' : 'HIP_REGISTERED'),
+            gatewayStatus: svcStatus,
+            gatewayResponse: gatewaySummary,
+            message: verifiedViaBridgeServices
+                ? `Verified active on ABDM Gateway bridge-services (${syncedTypes.join('/') || 'HIP'}); ${legacyDevserviceError}`
+                : (envName === 'production'
+                    ? 'Submitted — verify HFR bridge service linkage before enabling live traffic'
+                    : (isNowActive ? 'Registered with ABDM Bridge Gateway' : 'Accepted by ABDM Bridge Gateway (pending service verification)')),
+            actorId: userId || null,
+            actorName: actorMeta.actorName || null,
+            actorEmail: actorMeta.actorEmail || null,
+            requestedAt,
+            verifiedAt: isNowActive ? verifiedAt : null,
+            timestamp: verifiedAt,
+        });
+        await hospital.save();
+
+        await recordBridgeAudit({
+            hospitalId: hospital._id,
+            actorUserId: userId,
+            actorRole: actorMeta.actorRole || 'superadmin',
+            action: 'BRIDGE_HIP_REGISTER',
+            outcome: 'SUCCESS',
+            reason: `HIP ${id} transition: ${previousStatus} -> ${nextStatus}${verifiedViaBridgeServices ? ' (verified via bridge-services)' : ''}`,
+            metadata: {
+                hipId: id,
+                previousHipId,
+                registrationStatus: nextStatus,
+                gatewayStatus: svcStatus,
+                verifiedViaBridgeServices,
+            },
+        });
+
+        return {
+            success: true,
+            hospitalId: String(hospital._id),
+            facilityName: hospital.name,
+            facilityType: actualType,
+            hipId: id,
+            hiuId: hospital.abdm?.hiuId || null,
+            enabled: isNowActive,
+            registrationStatus: nextStatus,
+            environment: envName,
+            gatewayStatus: svcStatus,
+            gatewayResponse: gatewaySummary,
+            verifiedViaBridgeServices,
+            legacyDevserviceError,
+            lastRegisteredAt: requestedAt,
+            lastVerifiedAt: isNowActive ? verifiedAt : (hospital.abdm?.lastVerifiedAt || null),
+            registeredBy: userId,
+            registeredByName: actorMeta.actorName || null,
+        };
+    } finally {
+        inFlightFacilityRegistrations.delete(lockKey);
+    }
+}
+
+async function verifyHospitalHip(hospitalId, userId = null, actorMeta = {}) {
+    client.assertConfigured();
+    if (!mongoose.Types.ObjectId.isValid(String(hospitalId || ''))) {
+        throw httpError(400, 'Invalid facility ID');
+    }
+    const hospital = await Hospital.findById(hospitalId).select('_id name clinicType isActive abdm');
+    if (!hospital) throw httpError(404, 'Facility not found');
+    const hipId = hospital.abdm?.hipId ? String(hospital.abdm.hipId).trim() : null;
+    if (!hipId) {
+        throw httpError(400, 'No HIP ID is assigned to this facility yet');
+    }
+
+    const requestedAt = new Date();
+    const envName = config.env || 'sandbox';
+    let res;
+    try {
+        res = await client.getBridgeServices();
+    } catch (err) {
+        const errMsg = resolveEnrichedGatewayErrorMessage(err, 'Failed to verify services on ABDM Gateway', hospital.name);
+        const gatewayStatus = Number(err?.status || err?.response?.status || 502) || 502;
+        const gatewaySummary = sanitizeGatewaySummary(err?.responseData || err?.response?.data || { error: errMsg }, gatewayStatus);
+        hospital.set('abdm.lastRegistrationError', errMsg);
+        hospital.set('abdm.lastGatewayStatus', gatewayStatus);
+        hospital.set('abdm.lastGatewayResponse', gatewaySummary);
+        pushRegistrationHistory(hospital, {
+            status: 'FAILED',
+            hipId,
+            hiuId: hospital.abdm?.hiuId || null,
+            facilityName: hospital.name,
+            environment: envName,
+            action: 'VERIFY_FAILED',
+            gatewayStatus,
+            gatewayResponse: gatewaySummary,
+            error: errMsg,
+            actorId: userId || null,
+            actorName: actorMeta.actorName || null,
+            actorEmail: actorMeta.actorEmail || null,
+            requestedAt,
+            verifiedAt: null,
+        });
+        await hospital.save();
+        await recordBridgeAudit({
+            hospitalId: hospital._id,
+            actorUserId: userId,
+            actorRole: actorMeta.actorRole || 'superadmin',
+            action: 'BRIDGE_HIP_VERIFY',
+            outcome: 'FAILURE',
+            reason: errMsg,
+            metadata: { hipId, gatewayStatus },
+        });
+        const propagateStatus = (err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED'))
+            ? (err.status || 503)
+            : (gatewayStatus >= 400 && gatewayStatus < 500 ? gatewayStatus : 502);
+        const thrownErr = httpError(propagateStatus, errMsg);
+        thrownErr.gatewayStatus = gatewayStatus;
+        thrownErr.gatewayResponse = gatewaySummary;
+        throw thrownErr;
+    }
+
+    const verifiedAt = new Date();
+    const services = extractBridgeServiceList(res?.data);
+    const match = services.find((s) => s && s.id && String(s.id).trim().toLowerCase() === hipId.toLowerCase());
+    const matchedTypes = extractServiceTypes(match);
+    const verifiedActive = Boolean(match && match.active !== false);
+    const nextStatus = verifiedActive ? 'REGISTERED' : 'VERIFICATION_REQUIRED';
+    const message = verifiedActive
+        ? `Verified active on ABDM Bridge services (${match.name || hipId}${matchedTypes.length ? ` — ${matchedTypes.join('/')}` : ''})`
+        : (match ? 'Found on ABDM Bridge but marked inactive' : `HIP ID ${hipId} not yet listed under ABDM Bridge registered services`);
+
+    const gatewaySummary = {
+        status: res?.status || 200,
+        bridgeUrl: res?.data?.bridge?.url || null,
+        bridgeActive: res?.data?.bridge?.active ?? null,
+        matchedService: match ? {
+            id: match.id,
+            name: match.name,
+            type: match.type || matchedTypes[0] || null,
+            types: matchedTypes,
+            active: match.active,
+        } : null,
+        totalBridgeServices: services.length,
+    };
+
+    if (verifiedActive && matchedTypes.includes('HIU') && !hospital.abdm?.hiuId) {
+        hospital.set('abdm.hiuId', hipId);
+    }
+    hospital.set('abdm.registrationStatus', nextStatus);
+    hospital.set('abdm.enabled', verifiedActive);
+    hospital.set('abdm.environment', envName);
+    hospital.set('abdm.lastVerifiedAt', verifiedAt);
+    hospital.set('abdm.lastRegistrationError', verifiedActive ? null : message);
+    hospital.set('abdm.lastGatewayStatus', res?.status || 200);
+    hospital.set('abdm.lastGatewayResponse', gatewaySummary);
+    pushRegistrationHistory(hospital, {
+        status: nextStatus,
+        hipId,
+        hiuId: hospital.abdm?.hiuId || null,
+        facilityName: hospital.name,
+        environment: envName,
+        action: 'VERIFY_SERVICES',
+        gatewayStatus: res?.status || 200,
+        gatewayResponse: gatewaySummary,
+        message,
+        error: verifiedActive ? null : message,
+        actorId: userId || null,
+        actorName: actorMeta.actorName || null,
+        actorEmail: actorMeta.actorEmail || null,
+        requestedAt,
+        verifiedAt,
+        timestamp: verifiedAt,
+    });
+    await hospital.save();
+
+    await recordBridgeAudit({
+        hospitalId: hospital._id,
+        actorUserId: userId,
+        actorRole: actorMeta.actorRole || 'superadmin',
+        action: 'BRIDGE_HIP_VERIFY',
+        outcome: verifiedActive ? 'SUCCESS' : 'FAILURE',
+        reason: message,
+        metadata: { hipId, verifiedActive, nextStatus },
+    });
+
+    return {
+        success: true,
+        hospitalId: String(hospital._id),
+        facilityName: hospital.name,
+        hipId,
+        hiuId: hospital.abdm?.hiuId || null,
+        verified: verifiedActive,
+        registrationStatus: nextStatus,
+        enabled: verifiedActive,
+        lastVerifiedAt: verifiedAt,
+        gatewayStatus: res?.status || 200,
+        gatewayResponse: gatewaySummary,
+        message,
+        matchedService: gatewaySummary.matchedService,
+    };
+}
+
+async function getHospitalStatus(hospitalId, { existingReadiness = null, hospitalDoc = null } = {}) {
+    if (!mongoose.Types.ObjectId.isValid(String(hospitalId || ''))) {
+        throw httpError(400, 'Invalid facility ID');
+    }
+    const h = hospitalDoc || await Hospital.findById(hospitalId).select('name clinicType hospitalCode clinicCode isActive abdm').lean();
+    if (!h) throw httpError(404, 'Hospital not found');
+    const hipId = (h.abdm && h.abdm.hipId) || null;
+    const hiuId = (h.abdm && h.abdm.hiuId) || null;
+    const enabled = Boolean(h.abdm && h.abdm.enabled);
+    const registrationStatus = resolveEffectiveRegistrationStatus(h.abdm);
+    const readiness = existingReadiness || await getOperationalReadiness({ hospitalId: h._id, hospitalDoc: h });
+    const m3Readiness = readiness.m3 || null;
+    const nextRequiredAction = buildNextRequiredAction({ hipId, enabled, registrationStatus, readiness });
+
+    return {
+        success: true,
+        hospitalId: String(h._id),
         hospital: h.name,
+        facilityName: h.name,
+        facilityType: h.clinicType === 'clinic' ? 'clinic' : 'hospital',
         clinicType: h.clinicType || 'hospital',
+        facilityCode: h.hospitalCode || h.clinicCode || null,
+        isActive: h.isActive !== false,
         enabled,
         hipId,
+        hiuId,
+        registrationStatus,
+        environment: (h.abdm && h.abdm.environment) || readiness.env || 'sandbox',
+        lastMappedAt: (h.abdm && h.abdm.lastMappedAt) || null,
+        lastMappedBy: (h.abdm && h.abdm.lastMappedBy) || null,
+        lastMappedByName: (h.abdm && h.abdm.lastMappedByName) || null,
+        lastMappedByEmail: (h.abdm && h.abdm.lastMappedByEmail) || null,
+        lastRegisteredAt: (h.abdm && h.abdm.lastRegisteredAt) || null,
+        lastVerifiedAt: (h.abdm && h.abdm.lastVerifiedAt) || null,
+        lastRegistrationError: (h.abdm && h.abdm.lastRegistrationError) || null,
+        lastGatewayStatus: (h.abdm && h.abdm.lastGatewayStatus) || null,
+        lastGatewayResponse: (h.abdm && h.abdm.lastGatewayResponse) || null,
+        registrationHistory: Array.isArray(h.abdm?.registrationHistory)
+            ? [...h.abdm.registrationHistory].reverse()
+            : [],
+        nextRequiredAction,
         scanShareReady: Boolean(enabled && hipId),
         readiness: {
             env: readiness.env,
             entityType: readiness.entityType,
+            xCmId: readiness.xCmId,
             healthStatus: readiness.healthStatus,
             configured: readiness.configured,
-            tokenEncryptionReady: readiness.tokenEncryptionReady,
-            callbackVerificationReady: readiness.callbackVerificationReady,
-            httpsBridge: readiness.httpsBridge,
+            configReady: Boolean(readiness.configReady),
+            sandboxReady: Boolean(readiness.sandboxReady),
+            readyForLiveTraffic: Boolean(readiness.readyForLiveTraffic),
+            tokenEncryptionReady: Boolean(readiness.tokenEncryptionReady),
+            callbackVerificationReady: Boolean(readiness.callbackVerificationReady),
+            bridgeUrlConfigured: Boolean(readiness.bridgeUrlConfigured),
+            bridgeUrlValid: Boolean(readiness.bridgeUrlValid),
+            httpsBridge: Boolean(readiness.httpsBridge),
+            jwksConfigured: Boolean(readiness.jwksConfigured),
+            jwksValid: Boolean(readiness.jwksValid),
+            outboundGuardBlocked: Boolean(readiness.outboundGuardBlocked),
+            outboundGuardMode: readiness.outboundGuardMode,
+            allowUnsignedCallbacks: Boolean(readiness.allowUnsignedCallbacks),
             databaseIndexes: readiness.databaseIndexes,
             redisReadiness: readiness.redisReadiness,
             callbacks: readiness.callbacks,
             monitoring: readiness.monitoring,
             pendingExternal: readiness.pendingExternal,
             blockers: readiness.blockers,
+            checks: readiness.checks,
+            checksList: readiness.checksList,
+            m3: m3Readiness ? {
+                enabled: Boolean(m3Readiness.enabled),
+                runtimeActive: Boolean(m3Readiness.runtimeActive),
+                blockers: m3Readiness.blockers || [],
+                prerequisiteChecks: m3Readiness.prerequisiteChecks || null,
+                remediation: m3Readiness.remediation || [],
+                hiuIdConfigured: Boolean(m3Readiness.hiuIdConfigured),
+                hiuIdSource: m3Readiness.hiuIdSource,
+                fideliusInteropVerified: Boolean(m3Readiness.fideliusInteropVerified),
+                dataPushUrlConfigured: Boolean(m3Readiness.dataPushUrlConfigured),
+                dataPushUrlValid: Boolean(m3Readiness.dataPushUrlValid),
+                dataPushAuthConfigured: Boolean(m3Readiness.dataPushAuthConfigured),
+                readyForLiveHiuTraffic: Boolean(m3Readiness.readyForLiveHiuTraffic),
+            } : null,
         },
     };
 }
@@ -300,8 +1578,12 @@ module.exports = {
     getPlatformReadiness,
     getOperationalReadiness,
     getDbIndexReadiness,
+    listBridgeFacilities,
     registerBridgeUrl,
     verifyServices,
+    saveHospitalHipMapping,
     registerHospitalHip,
+    verifyHospitalHip,
     getHospitalStatus,
+    resolveEffectiveRegistrationStatus,
 };

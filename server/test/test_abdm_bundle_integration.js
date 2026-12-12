@@ -15,6 +15,7 @@
 require('dotenv').config({ path: require('path').resolve(__dirname, '../.env') });
 const assert = require('assert');
 const axios = require('axios');
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
@@ -37,6 +38,7 @@ const { getTenantModels } = require('../src/db/tenantModels');
 
 // Modules
 const config = require('../src/modules/abdm/abdm.config');
+const abdmClient = require('../src/modules/abdm/abdm.client');
 const { ABDM_CALLBACK_PATH } = require('../src/modules/abdm/abdm.callbacks');
 const bridgeService = require('../src/modules/abdm/abdm.bridge.service');
 const abhaService = require('../src/modules/abdm/abha.service');
@@ -77,6 +79,63 @@ async function runSuite() {
     const server = app.listen(0);
     const port = server.address().port;
     const baseUrl = `http://127.0.0.1:${port}`;
+    const createdInboxReqIds = [];
+
+    // Fail-closed Gateway callback JWT verification harness (ephemeral RS256 JWK + local fetch intercept, zero external calls)
+    const jose = await import('jose');
+    const { publicKey, privateKey } = await jose.generateKeyPair('RS256');
+    const testJwk = await jose.exportJWK(publicKey);
+    testJwk.kid = `bundle-test-kid-${crypto.randomBytes(4).toString('hex')}`;
+    testJwk.alg = 'RS256';
+    testJwk.use = 'sig';
+
+    const origJwksUrl = config.jwksUrl;
+    const origAllowUnsigned = config.allowUnsignedCallbacks;
+    const origEnvAllowUnsigned = process.env.ABDM_ALLOW_UNSIGNED_CALLBACKS;
+    const origGetGwToken = abdmClient.getGatewayToken;
+    const origAssertOutbound = abdmClient.assertOutboundAllowed;
+    const origFetch = globalThis.fetch;
+
+    const testJwksUrl = `https://dev.abdm.gov.in/api/hiecm/gateway/v3/certs?bundle_test=${crypto.randomUUID()}`;
+    config.jwksUrl = testJwksUrl;
+    config.allowUnsignedCallbacks = false;
+    process.env.ABDM_ALLOW_UNSIGNED_CALLBACKS = 'false';
+    abdmClient.getGatewayToken = async () => 'ephemeral-bundle-test-gw-token';
+    abdmClient.assertOutboundAllowed = (url, ctx) => {
+        if (String(url || '').startsWith(testJwksUrl)) return;
+        return origAssertOutbound.call(abdmClient, url, ctx);
+    };
+    globalThis.fetch = async (url, init = {}) => {
+        const targetUrl = String(url || '');
+        if (!targetUrl.startsWith(testJwksUrl)) {
+            throw new Error(`Unexpected outbound fetch blocked in offline test: ${targetUrl}`);
+        }
+        const h = init.headers ? new Headers(init.headers) : new Headers();
+        if (!h.get('REQUEST-ID') || !h.get('TIMESTAMP') || !h.get('X-CM-ID')) {
+            return new Response('', { status: 401 });
+        }
+        return new Response(JSON.stringify({ keys: [testJwk] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+        });
+    };
+
+    const signCallbackJwt = async ({ expiresIn = '5m', kid = testJwk.kid } = {}) => {
+        const builder = new jose.SignJWT({
+            sub: 'abdm-gateway-bundle-test',
+            azp: config.clientId || 'SBXID_TEST',
+            clientId: config.clientId || 'SBXID_TEST',
+        })
+            .setProtectedHeader({ alg: 'RS256', kid })
+            .setIssuedAt()
+            .setExpirationTime(expiresIn);
+        const envIss = String(process.env.ABDM_JWT_ISSUER || '').split(',').map((s) => s.trim()).filter(Boolean);
+        const issuers = envIss.length ? envIss : (Array.isArray(config.jwtIssuers) ? config.jwtIssuers : []);
+        if (issuers.length > 0) builder.setIssuer(issuers[0]);
+        const envAud = String(process.env.ABDM_JWT_AUDIENCE || config.jwtAudience || '').split(',').map((s) => s.trim()).filter(Boolean);
+        if (envAud.length > 0) builder.setAudience(envAud[0]);
+        return builder.sign(privateKey);
+    };
 
     // Create or retrieve real DB users for auth tests
     let testHospital = await Hospital.findOne({ name: 'ABDM Test Hospital' });
@@ -191,13 +250,48 @@ async function runSuite() {
             assert(res.data.error.message.includes('X-CM-ID'));
         }),
 
-        test('ABDM callback receives and acknowledges valid request with 202 ACK', async () => {
+        test('ABDM callback fails closed when Bearer JWT is missing or tampered (401)', async () => {
+            const missingRes = await axios.post(`${baseUrl}/v0.5/users/auth/on-init`, {
+                requestId: uuidv4(),
+                timestamp: new Date().toISOString()
+            }, {
+                validateStatus: () => true,
+                headers: {
+                    'X-CM-ID': config.xCmId,
+                    'REQUEST-ID': uuidv4(),
+                    'TIMESTAMP': new Date().toISOString()
+                }
+            });
+            assert.strictEqual(missingRes.status, 401);
+            assert(missingRes.data.error.message.includes('Missing bearer token'));
+
+            const validTok = await signCallbackJwt();
+            const tamperedTok = `${validTok.slice(0, -4)}XXXX`;
+            const badSigRes = await axios.post(`${baseUrl}/v0.5/users/auth/on-init`, {
+                requestId: uuidv4(),
+                timestamp: new Date().toISOString()
+            }, {
+                validateStatus: () => true,
+                headers: {
+                    'Authorization': `Bearer ${tamperedTok}`,
+                    'X-CM-ID': config.xCmId,
+                    'REQUEST-ID': uuidv4(),
+                    'TIMESTAMP': new Date().toISOString()
+                }
+            });
+            assert.strictEqual(badSigRes.status, 401);
+        }),
+
+        test('ABDM callback verifies signed Gateway JWT and acknowledges valid request with 202 ACK', async () => {
             const testReqId = uuidv4();
+            createdInboxReqIds.push(testReqId);
+            const callbackJwt = await signCallbackJwt();
             const res = await axios.post(`${baseUrl}/v0.5/users/auth/on-init`, {
                 requestId: testReqId,
                 timestamp: new Date().toISOString()
             }, {
                 headers: {
+                    'Authorization': `Bearer ${callbackJwt}`,
                     'X-CM-ID': config.xCmId,
                     'REQUEST-ID': testReqId,
                     'TIMESTAMP': new Date().toISOString(),
@@ -214,13 +308,16 @@ async function runSuite() {
             assert(['RECEIVED', 'PROCESSING', 'PROCESSED', 'UNHANDLED'].includes(doc.status));
         }),
 
-        test('ABDM callback handles duplicate request idempotently (202 duplicate)', async () => {
+        test('ABDM callback handles duplicate request idempotently with valid JWT (202 duplicate)', async () => {
             const testReqId = uuidv4();
+            createdInboxReqIds.push(testReqId);
+            const callbackJwt = await signCallbackJwt();
             const payload = {
                 requestId: testReqId,
                 timestamp: new Date().toISOString()
             };
             const headers = {
+                'Authorization': `Bearer ${callbackJwt}`,
                 'X-CM-ID': config.xCmId,
                 'REQUEST-ID': testReqId,
                 'TIMESTAMP': new Date().toISOString()
@@ -236,11 +333,13 @@ async function runSuite() {
 
         test('ABDM callback rejects stale timestamp outside drift window (400)', async () => {
             const staleTime = new Date(Date.now() - 30 * 60 * 1000).toISOString(); // 30 mins ago
+            const callbackJwt = await signCallbackJwt();
             const res = await axios.post(`${baseUrl}/v0.5/users/auth/on-init`, {
                 requestId: uuidv4()
             }, {
                 validateStatus: () => true,
                 headers: {
+                    'Authorization': `Bearer ${callbackJwt}`,
                     'X-CM-ID': config.xCmId,
                     'REQUEST-ID': uuidv4(),
                     'TIMESTAMP': staleTime
@@ -356,12 +455,24 @@ async function runSuite() {
         }),
     ];
 
-    for (const t of tests) {
-        await t();
+    try {
+        for (const t of tests) {
+            await t();
+        }
+    } finally {
+        config.jwksUrl = origJwksUrl;
+        config.allowUnsignedCallbacks = origAllowUnsigned;
+        if (origEnvAllowUnsigned === undefined) delete process.env.ABDM_ALLOW_UNSIGNED_CALLBACKS;
+        else process.env.ABDM_ALLOW_UNSIGNED_CALLBACKS = origEnvAllowUnsigned;
+        abdmClient.getGatewayToken = origGetGwToken;
+        abdmClient.assertOutboundAllowed = origAssertOutbound;
+        globalThis.fetch = origFetch;
+        if (createdInboxReqIds.length > 0) {
+            await AbdmInbox.deleteMany({ requestId: { $in: createdInboxReqIds } }).catch(() => {});
+        }
+        server.close();
+        await mongoose.disconnect();
     }
-
-    server.close();
-    await mongoose.disconnect();
 
     const passed = results.filter(r => r.passed).length;
     const failed = results.filter(r => !r.passed).length;

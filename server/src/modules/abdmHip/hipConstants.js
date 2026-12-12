@@ -49,11 +49,11 @@ const ABDM_ERROR_CODES = Object.freeze({
     'ABDM-1026': { code: 'ABDM-1026', message: 'Care context not found for patient', httpStatus: 404 },
     'ABDM-1031': { code: 'ABDM-1031', message: 'OTP expired, invalid, or maximum verification attempts exceeded', httpStatus: 400 },
     'ABDM-1038': { code: 'ABDM-1038', message: 'Multiple matching patient records found; unable to uniquely identify patient', httpStatus: 409 },
-    'ABDM-1056': { code: 'ABDM-1056', message: 'Link token is invalid, expired, or mismatched', httpStatus: 401 },
+    'ABDM-1056': { code: 'ABDM-1056', message: 'This care context has been already linked (or invalid link reference/token if explicit)', httpStatus: 409 },
     'ABDM-1062': { code: 'ABDM-1062', message: 'Consent artefact is expired, revoked, or inactive', httpStatus: 403 },
     'ABDM-1063': { code: 'ABDM-1063', message: 'Requested date range is invalid or exceeds permitted consent window', httpStatus: 400 },
     'ABDM-1101': { code: 'ABDM-1101', message: 'Invalid request payload or required ABDM headers', httpStatus: 400 },
-    'ABDM-1112': { code: 'ABDM-1112', message: 'Care context is already linked or duplicate reference number', httpStatus: 409 },
+    'ABDM-1112': { code: 'ABDM-1112', message: 'Invalid/expired consent artefact or unsupported encryption key material (pending Sandbox verification if seen on linking)', httpStatus: 400 },
     'ABDM-2402': { code: 'ABDM-2402', message: 'Health information transfer failed at HIU data push endpoint', httpStatus: 502 },
     'ABDM-2404': { code: 'ABDM-2404', message: 'Requested date range is outside consented period or invalid', httpStatus: 400 },
     'ABDM-2406': { code: 'ABDM-2406', message: 'Health information encryption or transfer processing failed', httpStatus: 500 },
@@ -62,6 +62,8 @@ const ABDM_ERROR_CODES = Object.freeze({
 
 const ABDM_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ABDM_TEXT_REGEX = /^[a-zA-Z0-9_\-@,. "':|()/]{1,255}$/;
+const ABDM_PHONE_E164_REGEX = /^\+91-?[6-9]\d{9}$|^\+[1-9]\d{7,14}$/;
 
 /**
  * Formats a Date into strict ABDM HIE-CM v3 ISO-8601 UTC millisecond format (YYYY-MM-DDTHH:mm:ss.SSSZ).
@@ -288,6 +290,8 @@ module.exports = {
     ABDM_ERROR_CODES,
     ABDM_TIMESTAMP_REGEX,
     UUID_REGEX,
+    ABDM_TEXT_REGEX,
+    ABDM_PHONE_E164_REGEX,
     formatAbdmTimestamp,
     buildGatewayHeaders,
     validateCareContextGroup,

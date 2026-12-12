@@ -97,11 +97,23 @@ const server = http.createServer(app);
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
+const SOCKET_ALLOWED_EXACT_ORIGINS = new Set();
+for (const rawCorsEnv of [process.env.CORS_ALLOWED_ORIGINS, process.env.CORS_ORIGIN]) {
+    if (!rawCorsEnv) continue;
+    String(rawCorsEnv).split(',').forEach((o) => {
+        const trimmed = o.trim().toLowerCase().replace(/\/+$/, '');
+        if (trimmed && trimmed !== '*') {
+            SOCKET_ALLOWED_EXACT_ORIGINS.add(trimmed);
+        }
+    });
+}
+
 // Socket.io CORS logic with strict origin verification
 const isAllowedOriginSocket = (origin) => {
     if (!origin) return true; 
     const clean = String(origin).trim().toLowerCase().replace(/\/+$/, '');
-    if (clean.includes('localhost') || clean.includes('127.0.0.1')) return true; 
+    if (SOCKET_ALLOWED_EXACT_ORIGINS.has(clean)) return true;
+    if (clean.includes('localhost') || clean.includes('127.0.0.1')) return true;  
     if (clean === 'https://medical365.in' || clean.endsWith('.medical365.in') || clean.includes('medical365.in')) return true;
     if (clean.endsWith('.vercel.app') || clean.endsWith('.onrender.com') || clean.endsWith('.netlify.app')) return true;
     if (clean.match(/^https?:\/\/(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/)) return true;
@@ -248,6 +260,18 @@ server.listen(PORT, '0.0.0.0', () => {
             console.log('✅ [ABDM] Inbox recovery worker started');
         } catch (inboxErr) {
             console.warn('⚠️ [ABDM Inbox Worker Warning]:', inboxErr.message);
+        }
+
+        // 6b. Start ABDM M3 pending completion recovery, expiry & retention purge workers
+        try {
+            const m3DataFlowService = require('./src/modules/abdm/m3/m3.dataflow.service');
+            const m3ConsentService = require('./src/modules/abdm/m3/m3.consent.service');
+            m3DataFlowService.startM3RecoveryWorker();
+            m3DataFlowService.startM3RetentionPurgeWorker();
+            m3ConsentService.startM3ConsentExpiryWorker();
+            console.log('✅ [ABDM M3] Completion recovery, consent expiry & retention purge workers started');
+        } catch (m3WorkerErr) {
+            console.warn('⚠️ [ABDM M3 Worker Warning]:', m3WorkerErr.message);
         }
 
         if (DEPLOYMENT_MODE === 'local') {

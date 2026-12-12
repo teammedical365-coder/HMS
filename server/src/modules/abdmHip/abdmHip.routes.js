@@ -23,7 +23,9 @@ router.post('/patients/:patientId/care-contexts/link', controller.linkPatientCar
 
 // Context Update & SMS Deep-Link Invitation
 router.post('/care-contexts/:referenceNumber/notify', controller.notifyContextUpdate);
+router.get('/patients/:patientId/sms-notifications', controller.listPatientSmsNotifications);
 router.post('/patients/:patientId/sms-notify', controller.sendSmsDeepLink);
+router.post('/patients/:patientId/clinical-records', controller.addPatientClinicalRecord);
 
 // M2 Consent Artefacts, FHIR Preview & Health Information Transfers
 router.get('/consents', controller.listConsents);

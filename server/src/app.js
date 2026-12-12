@@ -77,11 +77,14 @@ const ALLOWED_EXACT_ORIGINS = new Set([
     'https://hms-react-native-app-alpha.vercel.app'
 ]);
 
-// Parse any additional allowed origins from environment configuration
-if (process.env.CORS_ALLOWED_ORIGINS) {
-    process.env.CORS_ALLOWED_ORIGINS.split(',').forEach(o => {
-        const trimmed = o.trim();
-        if (trimmed) ALLOWED_EXACT_ORIGINS.add(trimmed);
+// Parse any additional allowed origins from environment configuration (CORS_ALLOWED_ORIGINS & CORS_ORIGIN)
+for (const rawCorsEnv of [process.env.CORS_ALLOWED_ORIGINS, process.env.CORS_ORIGIN]) {
+    if (!rawCorsEnv) continue;
+    String(rawCorsEnv).split(',').forEach((o) => {
+        const trimmed = o.trim().replace(/\/+$/, '');
+        if (trimmed && trimmed !== '*') {
+            ALLOWED_EXACT_ORIGINS.add(trimmed);
+        }
     });
 }
 
@@ -263,8 +266,26 @@ app.use(helmet({
 
 // ── CORS configuration moved to top of file ──
 
-// ── Body parsing (with size limits) ──────────────────────────────────────────
-app.use(express.json({ limit: '2mb' }));
+// ── Body parsing (with route-scoped M3 encrypted FHIR payload limit) ──────────
+const {
+    dataPushPath,
+    dataPushMaxBodyBytes,
+    abdmM3DataPushLimiter,
+    verifyM3DataPush,
+    m3DataPushHandler,
+    m3Router,
+} = require('./modules/abdm/m3/m3.routes');
+
+const globalJsonParser = express.json({ limit: '2mb' });
+const dataPushJsonParser = express.json({ limit: dataPushMaxBodyBytes || 15 * 1024 * 1024 });
+
+app.use((req, res, next) => {
+    const cleanPath = String(req.path || '').replace(/\/+$/, '') || '/';
+    if (req.method === 'POST' && cleanPath === dataPushPath) {
+        return next();
+    }
+    return globalJsonParser(req, res, next);
+});
 app.use(express.urlencoded({ extended: false, limit: '2mb' }));
 
 // ── NoSQL injection protection — strip $ and . from req.body/params/query ────
@@ -320,9 +341,7 @@ const { ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbac
     require('./modules/abdm/abdm.callbacks');
 app.post(ABDM_CALLBACK_PATH, abdmCallbackLimiter, verifyAbdmCallback, abdmCallbackHandler);
 
-const { dataPushPath, abdmM3DataPushLimiter, verifyM3DataPush, m3DataPushHandler, m3Router } =
-    require('./modules/abdm/m3/m3.routes');
-app.post(dataPushPath, abdmM3DataPushLimiter, verifyM3DataPush, m3DataPushHandler);
+app.post(dataPushPath, abdmM3DataPushLimiter, dataPushJsonParser, mongoSanitize(), hpp(), verifyM3DataPush, m3DataPushHandler);
 
 // ── Global rate limit (200 req / 15 min per IP) ───────────────────────────────
 app.use('/api/', generalLimiter);

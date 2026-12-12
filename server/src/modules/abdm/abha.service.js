@@ -19,59 +19,34 @@ const Hospital = require('../../models/hospital.model');
 const ClinicPatient = require('../../models/clinicPatient.model');
 const Role = require('../../models/role.model');
 const AbdmTxn = require('../../models/abdmTxn.model');
+const AbdmPatientTokenVault = require('../../models/abdmPatientTokenVault.model');
 const AbdmOtpQuota = require('../../models/abdmOtpQuota.model');
 const AbdmLinkToken = require('../../models/abdmLinkToken.model');
 const AbdmConsentAgreement = require('../../models/abdmConsentAgreement.model');
 const AbdmReviewAudit = require('../../models/abdmReviewAudit.model');
+const AbdmCareContext = require('../../models/abdmCareContext.model');
+const {
+    HipLinkToken,
+    HipCareContext,
+    HipDiscoverySession,
+    HipConsentArtefact,
+} = require('../../models/abdmHip');
 const identityService = require('./abdm.identity.service');
 const config = require('./abdm.config');
 const client = require('./abdm.client');
 const { resetAbdmOtpResendKey } = require('../../middleware/rateLimiter');
-const { getTenantConnection } = require('../../db/tenantDb');
-const { getTenantModels } = require('../../db/tenantModels');
+const tenantDb = require('../../db/tenantDb');
+const tenantModels = require('../../db/tenantModels');
 
 const MAX_RESENDS_LIMIT_MSG = 'Maximum OTP resend attempts reached. Please try again after 30 mins';
 const AADHAAR_INVALID_MSG = 'Aadhaar Number is not valid';
 const MOBILE_INVALID_MSG = 'Please enter a valid mobile number.';
 
-// Official ABDM HIE-CM v3 Milestone 1 Consent Language (v1.4, code: abha-enrollment, PRIVATE entity)
-// Note: As required for PRIVATE integrators, the word "government" is omitted from health record declarations.
-const ABDM_M1_TERMS_AND_CONDITIONS_EN =
-    'I, hereby declare that I am voluntarily sharing my Aadhaar number and demographic information issued by UIDAI, with National Health Authority (NHA) for the sole purpose of creation of ABHA number. I understand that my ABHA number can be used and shared for purposes as may be notified by ABDM from time to time including provision of healthcare services. Further, I am aware that my personal identifiable information (Name, Address, Age, Date of Birth, Gender and Photograph) may be made available to the entities working in the National Digital Health Ecosystem (NDHE) which inter alia includes stakeholders and entities such as healthcare professionals (e.g. doctors), facilities (e.g. hospitals, laboratories) and data fiduciaries (e.g. health programmes), which are registered with or linked to the Ayushman Bharat Digital Mission (ABDM), and various processes there under. I authorize NHA to use my Aadhaar number for performing Aadhaar based authentication with UIDAI as per the provisions of the Aadhaar (Targeted Delivery of Financial and other Subsidies, Benefits and Services) Act, 2016 for the aforesaid purpose. I understand that UIDAI will share my e-KYC details, or response of “Yes” with NHA upon successful authentication. I have been duly informed about the option of using other IDs apart from Aadhaar; however, I consciously choose to use Aadhaar number for the purpose of availing benefits across the NDHE. I am aware that my personal identifiable information excluding Aadhaar number / VID number can be used and shared for purposes as mentioned above. I reserve the right to revoke the given consent at any point of time as per provisions of Aadhaar Act and Regulations.';
-
-const ABDM_M1_PRIVATE_DECLARATIONS_EN = [
-    {
-        key: 'aadhaarAuthVoluntary',
-        required: true,
-        defaultValue: false,
-        label: 'I am voluntarily sharing my Aadhaar Number / Virtual ID issued by the Unique Identification Authority of India (“UIDAI”), and my demographic information for the purpose of creating an Ayushman Bharat Health Account number (“ABHA number”) and Ayushman Bharat Health Account address (“ABHA Address”). I authorize NHA to use my Aadhaar number / Virtual ID for performing Aadhaar based authentication with UIDAI as per the provisions of the Aadhaar (Targeted Delivery of Financial and other Subsidies, Benefits and Services) Act, 2016 for the aforesaid purpose. I understand that UIDAI will share my e-KYC details, or response of “Yes” with NHA upon successful authentication.',
-    },
-    {
-        key: 'alternateDocumentOptIn',
-        required: false,
-        mustRemainFalseForAadhaarOtp: true,
-        defaultValue: false,
-        label: 'I intend to create Ayushman Bharat Health Account Number (“ABHA number”) and Ayushman Bharat Health Account address (“ABHA Address”) using document other than Aadhaar.',
-    },
-    {
-        key: 'legacyRecordLinking',
-        required: true,
-        defaultValue: false,
-        label: 'I consent to usage of my ABHA address and ABHA number for linking of my legacy (past) health records and those which will be generated during this encounter.',
-    },
-    {
-        key: 'healthRecordSharing',
-        required: true,
-        defaultValue: false,
-        label: 'I authorize the sharing of all my health records with healthcare provider(s) for the purpose of providing healthcare services to me during this encounter.',
-    },
-    {
-        key: 'anonymizedPublicHealthUse',
-        required: true,
-        defaultValue: false,
-        label: 'I consent to the anonymization and subsequent use of my health records for public health purposes.',
-    },
-];
+const {
+    ABDM_M1_TERMS_AND_CONDITIONS_EN,
+    ABDM_M1_PRIVATE_DECLARATIONS_EN,
+    CONSENT_TRANSLATIONS,
+} = require('./abdm.consentTranslations');
 
 const STAFF_ROLE_NAMES = new Set([
     'hospitaladmin', 'hospital admin', 'superadmin', 'centraladmin', 'admin',
@@ -941,15 +916,23 @@ class AbhaService {
         } catch (_) {
             // Fallback to direct atomic update below so status never remains stuck in PROCESSING
         }
+        const sanitizedFallbackMessage = String(message || '')
+            .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+            .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
+            .replace(/\b\d{12}\b/g, '[REDACTED_ID]')
+            .slice(0, 300);
         await AbdmTxn.updateOne(
             { _id: claimedTxn._id },
             {
                 $set: {
                     status: 'FAILED',
                     processingStartedAt: null,
+                    encryptedXToken: null,
+                    encryptedRToken: null,
+                    encryptedTToken: null,
                     sanitizedError: {
                         code: String(code).slice(0, 64),
-                        message: String(message || '').slice(0, 300),
+                        message: sanitizedFallbackMessage,
                         at: new Date(),
                     },
                 },
@@ -992,6 +975,24 @@ class AbhaService {
                     doc.verifiedAt = now;
                     doc.processingStartedAt = null;
                     await doc.save();
+                    await this._archiveVerifiedTokensToVault({
+                        hospitalId: doc.hospitalId,
+                        patientId: doc.patientId,
+                        patientModel: doc.patientModel || 'User',
+                        flow: doc.flow,
+                        txnId: doc.txnId,
+                        tokens,
+                        scope,
+                        encryptedSnapshot: {
+                            encryptedXToken: doc.encryptedXToken,
+                            xTokenExpiresAt: doc.xTokenExpiresAt,
+                            encryptedRToken: doc.encryptedRToken,
+                            rTokenExpiresAt: doc.rTokenExpiresAt,
+                            encryptedTToken: doc.encryptedTToken,
+                            tokenScope: doc.tokenScope,
+                        },
+                        now,
+                    });
                     return { tokensArchived: true };
                 } catch (encErr) {
                     // Never store plaintext tokens or leave transaction stuck in PROCESSING after patient persistence succeeded.
@@ -1035,17 +1036,137 @@ class AbhaService {
         return { tokensArchived: false };
     }
 
+    _canUseModel(Model, methodName = 'findOne') {
+        return Boolean(
+            Model &&
+            typeof Model[methodName] === 'function' &&
+            (
+                (Model.db && Model.db.readyState === 1) ||
+                (mongoose.connection && mongoose.connection.readyState === 1) ||
+                Object.prototype.hasOwnProperty.call(Model, methodName)
+            )
+        );
+    }
+
+    async _archiveVerifiedTokensToVault({
+        hospitalId,
+        patientId = null,
+        patientModel = 'User',
+        flow = 'LOGIN',
+        txnId = null,
+        tokens = null,
+        scope = null,
+        encryptedSnapshot = null,
+        preserveExistingRExpiry = false,
+        isRefresh = false,
+        now = new Date(),
+    } = {}) {
+        if (!hospitalId || !patientId) return { vaulted: false };
+        if (!this._canUseModel(AbdmPatientTokenVault, 'findOneAndUpdate')) return { vaulted: false };
+        const checkNow = now instanceof Date ? now : new Date(now);
+        const snap = encryptedSnapshot || {};
+        const hasEncrypted = Boolean(snap.encryptedXToken || snap.encryptedRToken || snap.encryptedTToken);
+        const hasRaw = Boolean(tokens && (tokens.token || tokens.xToken || tokens.refreshToken || tokens.rToken || tokens.tToken));
+        if (!hasEncrypted && !hasRaw) return { vaulted: false };
+
+        let setFields;
+        if (hasRaw) {
+            const tempDoc = new AbdmPatientTokenVault({
+                hospitalId,
+                patientId,
+                patientModel: patientModel || 'User',
+                clinicType: patientModel === 'ClinicPatient' ? 'clinic' : 'hospital',
+                flow: flow || 'LOGIN',
+                txnId: txnId || null,
+            });
+            if (preserveExistingRExpiry && snap.rTokenExpiresAt) {
+                tempDoc.rTokenExpiresAt = snap.rTokenExpiresAt;
+            }
+            tempDoc.setTemporaryTokens(
+                { ...tokens, scope, preserveExistingRExpiry, flow, txnId },
+                checkNow
+            );
+            setFields = {
+                patientModel: tempDoc.patientModel,
+                clinicType: tempDoc.clinicType,
+                flow: tempDoc.flow,
+                txnId: tempDoc.txnId,
+                encryptedXToken: tempDoc.encryptedXToken,
+                encryptedRToken: tempDoc.encryptedRToken,
+                encryptedTToken: tempDoc.encryptedTToken,
+                xTokenExpiresAt: tempDoc.xTokenExpiresAt,
+                rTokenExpiresAt: tempDoc.rTokenExpiresAt,
+                tokenScope: tempDoc.tokenScope,
+                encryptionVersion: tempDoc.encryptionVersion || 2,
+                expiresAt: tempDoc.expiresAt,
+                ...(isRefresh ? { lastRefreshedAt: checkNow } : { lastVerifiedAt: checkNow }),
+            };
+        } else {
+            const candidateTimes = [];
+            if (snap.xTokenExpiresAt && new Date(snap.xTokenExpiresAt).getTime() > checkNow.getTime()) {
+                candidateTimes.push(new Date(snap.xTokenExpiresAt).getTime());
+            }
+            if (snap.rTokenExpiresAt && new Date(snap.rTokenExpiresAt).getTime() > checkNow.getTime()) {
+                candidateTimes.push(new Date(snap.rTokenExpiresAt).getTime());
+            }
+            if (candidateTimes.length === 0) return { vaulted: false };
+            setFields = {
+                patientModel: patientModel || 'User',
+                clinicType: patientModel === 'ClinicPatient' ? 'clinic' : 'hospital',
+                flow: flow || 'LOGIN',
+                txnId: txnId || null,
+                encryptedXToken: snap.encryptedXToken || null,
+                encryptedRToken: snap.encryptedRToken || null,
+                encryptedTToken: snap.encryptedTToken || null,
+                xTokenExpiresAt: snap.xTokenExpiresAt || null,
+                rTokenExpiresAt: snap.rTokenExpiresAt || null,
+                tokenScope: Array.isArray(snap.tokenScope) ? snap.tokenScope : [],
+                encryptionVersion: 2,
+                expiresAt: new Date(Math.max(...candidateTimes)),
+                ...(isRefresh ? { lastRefreshedAt: checkNow } : { lastVerifiedAt: checkNow }),
+            };
+        }
+
+        await AbdmPatientTokenVault.findOneAndUpdate(
+            { hospitalId, patientId },
+            { $set: setFields },
+            { upsert: true, new: true }
+        );
+        return { vaulted: true };
+    }
+
     async getStatus(hospitalId, patientId) {
         const { patient, patientModel } = await this._resolvePatientForTenant(hospitalId, patientId);
         const a = patient.abdm || {};
-        const hasActiveToken = AbdmTxn.db && AbdmTxn.db.readyState === 1
-            ? Boolean(await AbdmTxn.exists({
-                hospitalId,
-                patientId: patient._id,
-                status: 'VERIFIED',
-                $or: [{ encryptedXToken: { $ne: null } }, { encryptedRToken: { $ne: null } }],
-            }).catch(() => false))
-            : false;
+        const now = new Date();
+        let hasActiveToken = false;
+        if (a.isVerified) {
+            if (this._canUseModel(AbdmPatientTokenVault, 'findOne')) {
+                const vaultQ = AbdmPatientTokenVault.findOne({
+                    hospitalId,
+                    patientId: patient._id,
+                    $or: [
+                        { xTokenExpiresAt: { $gt: now } },
+                        { rTokenExpiresAt: { $gt: now } },
+                    ],
+                });
+                const vaultMatch = vaultQ && typeof vaultQ.select === 'function'
+                    ? await vaultQ.select('_id').lean().catch(() => null)
+                    : await Promise.resolve(vaultQ).catch(() => null);
+                hasActiveToken = Boolean(vaultMatch);
+            }
+            if (!hasActiveToken && (AbdmTxn.db && AbdmTxn.db.readyState === 1 || Object.prototype.hasOwnProperty.call(AbdmTxn, 'exists'))) {
+                hasActiveToken = Boolean(await AbdmTxn.exists({
+                    hospitalId,
+                    patientId: patient._id,
+                    status: 'VERIFIED',
+                    $or: [
+                        { encryptedXToken: { $ne: null }, xTokenExpiresAt: { $gt: now } },
+                        { encryptedRToken: { $ne: null }, rTokenExpiresAt: { $gt: now } },
+                    ],
+                }).catch(() => false));
+            }
+        }
         return {
             success: true,
             isConfigured: client.isConfigured(),
@@ -1058,11 +1179,28 @@ class AbhaService {
                 isVerified: Boolean(a.isVerified),
                 verifiedAt: a.verifiedAt || null,
                 linkedAt: a.linkedAt || null,
+                lastSyncedAt: a.lastSyncedAt || null,
                 maskedAbhaNumber: a.abhaNumber ? this.maskAbhaNumber(a.abhaNumber) : null,
                 maskedAbhaAddress: a.abhaAddress ? this.maskAbhaAddress(a.abhaAddress) : null,
+                preferredAbhaAddress: a.preferredAbhaAddress || a.abhaAddress || null,
+                abhaAddressList: Array.isArray(a.abhaAddressList) ? a.abhaAddressList : (a.abhaAddress ? [a.abhaAddress] : []),
                 abhaName: a.abhaName || null,
                 abhaGender: a.abhaGender || null,
                 abhaYearOfBirth: a.abhaYearOfBirth || null,
+                dayOfBirth: a.dayOfBirth || null,
+                monthOfBirth: a.monthOfBirth || null,
+                fullDob: a.fullDob || null,
+                maskedAbhaMobile: a.abhaMobile ? this.maskMobile(a.abhaMobile) : null,
+                abhaEmail: a.abhaEmail || null,
+                abhaAddressText: a.abhaAddressText || null,
+                stateName: a.stateName || null,
+                districtName: a.districtName || null,
+                pincode: a.pincode || null,
+                abhaStatus: a.abhaStatus || (a.isVerified ? 'ACTIVE' : null),
+                mobileVerified: Boolean(a.mobileVerified),
+                emailVerified: Boolean(a.emailVerified),
+                identityStatus: a.identityStatus || null,
+                verifiedMethod: a.verifiedMethod || null,
                 kycVerified: Boolean(a.kycVerified),
                 hasActiveToken,
             },
@@ -1205,9 +1343,9 @@ class AbhaService {
         }
 
         // Persist patient ABHA linkage FIRST so verified ABHA is never lost if optional token archival is skipped/fails
-        this._assertSameLinkedAbhaIfReverify(patient, profile, Boolean(claimed.meta && claimed.meta.reverify));
         let abha;
         try {
+            await this._assertSameLinkedAbhaIfReverify(patient, profile, Boolean(claimed.meta && claimed.meta.reverify), { claimedTxn: claimed });
             abha = await this.persist(patient, profile, {
                 patientModel,
                 tenantId,
@@ -1256,6 +1394,15 @@ class AbhaService {
         }
         const abhaNumber = `${digits.slice(0, 2)}-${digits.slice(2, 6)}-${digits.slice(6, 10)}-${digits.slice(10)}`;
 
+        if (reverify && patient.abdm && patient.abdm.isVerified && patient.abdm.abhaNumber) {
+            const linkedDigits = String(patient.abdm.abhaNumber || '').replace(/\D/g, '');
+            if (linkedDigits && linkedDigits !== digits) {
+                const mismatchErr = httpError(409, 'Entered ABHA Number does not match the patient\'s linked ABHA. Unlink existing ABHA first.');
+                mismatchErr.code = 'REVERIFY_ABHA_MISMATCH';
+                throw mismatchErr;
+            }
+        }
+
         await this._assertConsentAuthorized({
             hospitalId: tenantId,
             patientId: patient._id,
@@ -1288,6 +1435,12 @@ class AbhaService {
             });
         } catch (err) {
             await this._rollbackOtpSendSlot(reservation);
+            if (this._isAbhaNotFoundError(err)) {
+                const nfErr = httpError(404, 'No ABHA account found for the entered 14-digit ABHA number.');
+                nfErr.code = 'ABHA_NOT_FOUND';
+                nfErr.abdmCode = err.abdmCode || 'ABDM-1114';
+                throw nfErr;
+            }
             throw err;
         }
 
@@ -1310,7 +1463,7 @@ class AbhaService {
             throw err;
         }
 
-        return { success: true, configured: true, txnId: r.txnId, authMode: authMethod, message: 'OTP sent by ABDM' };
+        return { success: true, configured: true, txnId: r.txnId, authMode: authMethod, message: (r && r.message) || 'OTP sent by ABDM' };
     }
 
     async resendLinkOtp(hospitalId, patientId, userId, { txnId, abhaIdentifier, authMethod = 'AADHAAR_OTP', consentAgreementId = null, reverify = false }) {
@@ -1388,7 +1541,7 @@ class AbhaService {
             resendCount: tracked.resendCount,
             maxResends: tracked.maxResends,
             authMode: authMethod,
-            message: 'OTP resent by ABDM',
+            message: (r && r.message) || 'OTP resent by ABDM',
         };
     }
 
@@ -1438,21 +1591,21 @@ class AbhaService {
             throw httpError(502, 'ABDM did not return verified ABHA details');
         }
 
-        const linkXToken = tokens && (tokens.xToken || tokens.token);
-        if (linkXToken && (!profile.name || (!profile.yearOfBirth && !profile.dob) || !profile.gender) && typeof client.getProfileAccount === 'function') {
-            const fullAcc = await client.getProfileAccount({ xToken: linkXToken }).catch((e) => {
-                if (e && (e.isOutboundBlocked || e.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw e;
-                return null;
-            });
-            if (fullAcc && fullAcc.profile) {
-                profile = { ...profile, ...fullAcc.profile };
-            }
-        }
-
         // Persist patient ABHA linkage FIRST so verified ABHA is never lost if optional token archival is skipped/fails
-        this._assertSameLinkedAbhaIfReverify(patient, profile, Boolean(claimed.meta && claimed.meta.reverify));
         let abha;
         try {
+            const linkXToken = tokens && (tokens.xToken || tokens.token);
+            if (linkXToken && (!profile.name || (!profile.yearOfBirth && !profile.dob) || !profile.gender) && typeof client.getProfileAccount === 'function') {
+                const fullAcc = await client.getProfileAccount({ xToken: linkXToken }).catch((e) => {
+                    if (e && (e.isOutboundBlocked || e.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw e;
+                    return null;
+                });
+                if (fullAcc && fullAcc.profile) {
+                    profile = { ...profile, ...fullAcc.profile };
+                }
+            }
+
+            await this._assertSameLinkedAbhaIfReverify(patient, profile, Boolean(claimed.meta && claimed.meta.reverify), { claimedTxn: claimed });
             abha = await this.persist(patient, profile, {
                 patientModel,
                 tenantId,
@@ -1493,21 +1646,43 @@ class AbhaService {
         return clean.length <= 4 ? '******' : `******${clean.slice(-4)}`;
     }
 
-    _assertSameLinkedAbhaIfReverify(patient, profile, isReverify) {
+    _checkSameLinkedAbhaIfReverify(patient, profile, isReverify) {
         if (!isReverify || !patient || !patient.abdm || !patient.abdm.isVerified) return;
         const normalizeNum = (n) => String(n || '').replace(/\D/g, '');
         const existingNum = normalizeNum(patient.abdm.abhaNumber);
         const incomingNum = normalizeNum(profile && (profile.ABHANumber || profile.healthIdNumber || profile.abhaNumber));
         if (existingNum && incomingNum && existingNum !== incomingNum) {
-            throw httpError(409, 'Verified ABHA does not match this patient\'s linked ABHA. Unlink existing ABHA first.');
+            const err = httpError(409, 'Verified ABHA does not match this patient\'s linked ABHA. Unlink existing ABHA first.');
+            err.code = 'REVERIFY_ABHA_MISMATCH';
+            throw err;
         }
         const existingAddr = String(patient.abdm.abhaAddress || '').trim().toLowerCase();
         const incomingAddr = String(
             (profile && ((profile.phrAddress && profile.phrAddress[0]) || profile.preferredAbhaAddress || profile.preferredAddress || profile.abhaAddress)) || ''
         ).trim().toLowerCase();
         if (!existingNum && existingAddr && incomingAddr && existingAddr !== incomingAddr) {
-            throw httpError(409, 'Verified ABHA Address does not match this patient\'s linked ABHA. Unlink existing ABHA first.');
+            const err = httpError(409, 'Verified ABHA Address does not match this patient\'s linked ABHA. Unlink existing ABHA first.');
+            err.code = 'REVERIFY_ABHA_MISMATCH';
+            throw err;
         }
+    }
+
+    _assertSameLinkedAbhaIfReverify(patient, profile, isReverify, options = {}) {
+        const claimedTxn = (options && options.claimedTxn) || null;
+        if (!claimedTxn) {
+            return this._checkSameLinkedAbhaIfReverify(patient, profile, isReverify);
+        }
+        return (async () => {
+            try {
+                this._checkSameLinkedAbhaIfReverify(patient, profile, isReverify);
+            } catch (err) {
+                await this._markTxnFailed(claimedTxn, {
+                    code: err.code || 'REVERIFY_ABHA_MISMATCH',
+                    message: err.message,
+                });
+                throw err;
+            }
+        })();
     }
 
     _isAbhaNotFoundError(err) {
@@ -1530,16 +1705,54 @@ class AbhaService {
         return hospital;
     }
 
-    async _syncTenantUserAbdm(patient, resolvedModel, updateObj) {
-        if (resolvedModel === 'User' && patient.hospitalId && mongoose.connection.readyState === 1) {
+    async _syncTenantUserAbdm(patient, resolvedModel, updateObj, { maxRetries = 1 } = {}) {
+        if (resolvedModel !== 'User' || !patient || !patient.hospitalId || mongoose.connection.readyState !== 1) {
+            return { synced: false, skipped: true };
+        }
+        const attempts = Math.max(1, Number(maxRetries) + 1 || 2);
+        let lastErr = null;
+        for (let attempt = 1; attempt <= attempts; attempt += 1) {
             try {
-                const tdb = await getTenantConnection(String(patient.hospitalId));
-                const tm = getTenantModels(tdb);
-                if (tm.User) await tm.User.findByIdAndUpdate(patient._id, { $set: { abdm: updateObj } });
+                const tdb = await tenantDb.getTenantConnection(String(patient.hospitalId));
+                if (!tdb) {
+                    throw Object.assign(new Error('Tenant database connection unavailable for ABHA sync'), {
+                        status: 502,
+                        code: 'ABDM_TENANT_SYNC_FAILED',
+                    });
+                }
+                const tm = tenantModels.getTenantModels(tdb);
+                if (!tm || !tm.User) {
+                    throw Object.assign(new Error('Tenant User model unavailable for ABHA sync'), {
+                        status: 502,
+                        code: 'ABDM_TENANT_SYNC_FAILED',
+                    });
+                }
+                await tm.User.findByIdAndUpdate(patient._id, { $set: { abdm: updateObj } });
+                return { synced: true, attempt };
             } catch (err) {
-                console.error('[ABHA] tenant DB sync failed:', err.message); // no PHI in the log
+                lastErr = err;
+                console.error(`[ABHA] tenant DB sync attempt ${attempt}/${attempts} failed:`, err.message); // no PHI in the log
+                if (attempt < attempts) {
+                    await new Promise((r) => setTimeout(r, 25));
+                }
             }
         }
+        const syncErr = Object.assign(
+            new Error(`Tenant database ABHA sync failed: ${(lastErr && lastErr.message) || 'Unknown error'}`),
+            {
+                status: (lastErr && lastErr.status) || 502,
+                code: 'ABDM_TENANT_SYNC_FAILED',
+                cause: lastErr,
+            }
+        );
+        throw syncErr;
+    }
+
+    _clonePatientAbdmSnapshot(patient) {
+        const raw = patient && patient.abdm;
+        if (!raw) return undefined;
+        const plain = typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
+        return JSON.parse(JSON.stringify(plain));
     }
 
     async _initiatePatientOtpFlow({
@@ -1720,21 +1933,20 @@ class AbhaService {
             throw httpError(502, 'ABDM did not return verified ABHA details');
         }
 
-        const loginXToken = tokens && (tokens.xToken || tokens.token);
-        if (loginXToken && (!profile.name || (!profile.yearOfBirth && !profile.dob) || !profile.gender) && typeof client.getProfileAccount === 'function') {
-            const fullAcc = await client.getProfileAccount({ xToken: loginXToken }).catch((e) => {
-                if (e && (e.isOutboundBlocked || e.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw e;
-                return null;
-            });
-            if (fullAcc && fullAcc.profile) {
-                profile = { ...profile, ...fullAcc.profile };
-            }
-        }
-
-        this._assertSameLinkedAbhaIfReverify(patient, profile, Boolean(claimed.meta && claimed.meta.reverify));
-
         let abha;
         try {
+            const loginXToken = tokens && (tokens.xToken || tokens.token);
+            if (loginXToken && (!profile.name || (!profile.yearOfBirth && !profile.dob) || !profile.gender) && typeof client.getProfileAccount === 'function') {
+                const fullAcc = await client.getProfileAccount({ xToken: loginXToken }).catch((e) => {
+                    if (e && (e.isOutboundBlocked || e.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw e;
+                    return null;
+                });
+                if (fullAcc && fullAcc.profile) {
+                    profile = { ...profile, ...fullAcc.profile };
+                }
+            }
+
+            await this._assertSameLinkedAbhaIfReverify(patient, profile, Boolean(claimed.meta && claimed.meta.reverify), { claimedTxn: claimed });
             abha = await this.persist(patient, profile, {
                 patientModel,
                 tenantId,
@@ -1773,7 +1985,7 @@ class AbhaService {
         const normalizedLang = AbdmConsentAgreement.SUPPORTED_LANGUAGES.includes(String(language || '').toLowerCase())
             ? String(language).toLowerCase()
             : 'en';
-        const isHindi = normalizedLang === 'hi';
+        const copy = CONSENT_TRANSLATIONS[normalizedLang] || CONSENT_TRANSLATIONS.en;
         return {
             success: true,
             consentCode: 'abha-enrollment',
@@ -1781,54 +1993,16 @@ class AbhaService {
             entityType: 'PRIVATE',
             language: normalizedLang,
             supportedLanguages: AbdmConsentAgreement.SUPPORTED_LANGUAGES,
-            title: isHindi
-                ? 'ABDM आयुष्मान भारत स्वास्थ्य खाता (ABHA) सहमति पत्र v1.4'
-                : 'ABDM Ayushman Bharat Health Account (ABHA) Consent v1.4',
-            termsHeading: 'Terms and Conditions',
-            termsAndConditions: ABDM_M1_TERMS_AND_CONDITIONS_EN,
-            termsCheckboxLabel: 'I Agree',
-            declarationsHeading: isHindi ? 'मैं एतद्द्वारा घोषणा करता/करती हूँ कि:' : 'I hereby declare that:',
-            summary: isHindi
-                ? 'मैं स्वेच्छा से ABHA निर्माण/सत्यापन और स्वास्थ्य रिकॉर्ड साझा करने के लिए अपनी सहमति प्रदान करता/करती हूँ।'
-                : 'I voluntarily consent to use ABDM / Aadhaar authentication to create or verify my ABHA and link my health records with Medical365.',
-            declarations: isHindi
-                ? [
-                    {
-                        key: 'aadhaarAuthVoluntary',
-                        required: true,
-                        defaultValue: false,
-                        label: 'मैं स्वेच्छा से आधार / मोबाइल ओटीपी प्रमाणीकरण का उपयोग करने के लिए सहमत हूँ।',
-                    },
-                    {
-                        key: 'alternateDocumentOptIn',
-                        required: false,
-                        mustRemainFalseForAadhaarOtp: true,
-                        defaultValue: false,
-                        label: 'मैं आधार के बिना वैकल्पिक दस्तावेज़ द्वारा पंजीकरण चुनता/चुनती हूँ (Aadhaar OTP हेतु अचयनित रखें)।',
-                    },
-                    {
-                        key: 'legacyRecordLinking',
-                        required: true,
-                        defaultValue: false,
-                        label: 'मैं अपने पुराने और भविष्य के स्वास्थ्य रिकॉर्ड को ABHA से जोड़ने के लिए सहमत हूँ।',
-                    },
-                    {
-                        key: 'healthRecordSharing',
-                        required: true,
-                        defaultValue: false,
-                        label: 'मैं समझता/समझती हूँ कि मेरे स्वास्थ्य रिकॉर्ड केवल मेरी सहमति से ही साझा किए जाएंगे।',
-                    },
-                    {
-                        key: 'anonymizedPublicHealthUse',
-                        required: true,
-                        defaultValue: false,
-                        label: 'मैं ABDM नीति के अनुसार गुमनाम स्वास्थ्य डेटा के उपयोग के लिए सहमत हूँ।',
-                    },
-                ]
-                : ABDM_M1_PRIVATE_DECLARATIONS_EN,
+            title: copy.title,
+            termsHeading: copy.termsHeading,
+            termsAndConditions: copy.termsAndConditions,
+            termsCheckboxLabel: copy.termsCheckboxLabel,
+            declarationsHeading: copy.declarationsHeading,
+            summary: copy.summary,
+            declarations: copy.declarations.map((d) => ({ ...d })),
             confirmations: {
-                workerTemplate: 'I, {{workerName}}, confirm that I have duly informed and explained the beneficiary of the contents of consent for aforementioned purposes.',
-                beneficiaryTemplate: 'I, {{beneficiaryName}}, have been explained about the consent as stated above and hereby provide my consent for the aforementioned purposes.',
+                workerTemplate: copy.confirmations.workerTemplate,
+                beneficiaryTemplate: copy.confirmations.beneficiaryTemplate,
             },
         };
     }
@@ -2096,7 +2270,7 @@ class AbhaService {
             userId,
             flow: 'ENROL_MOBILE',
             allowAlreadyVerified: true,
-            meta: { parentTxnId: String(txnId).trim(), mobileMask: this.maskMobile(cleanMobile) },
+            meta: { parentTxnId: String(txnId).trim(), mobileMask: this.maskMobile(cleanMobile), targetMobile: cleanMobile },
             requestFn: async ({ tenantId, patient }) => {
                 const parentTxn = await AbdmTxn.findOne({ txnId: String(txnId).trim(), flow: 'ENROL', hospitalId: tenantId, patientId: patient._id }).lean();
                 if (!parentTxn) throw httpError(404, 'Parent enrolment transaction not found for this patient');
@@ -2105,10 +2279,26 @@ class AbhaService {
         });
     }
 
-    async verifyCreateSecondaryMobileOtp(hospitalId, patientId, userId, { txnId, otp }) {
+    async resendCreateSecondaryMobileOtp(hospitalId, patientId, userId, { txnId, mobile }) {
+        const cleanMobile = this._assertValidMobileInput(mobile);
+        return this._resendPatientOtpFlow({
+            hospitalId,
+            patientId,
+            userId,
+            flow: 'ENROL_MOBILE',
+            txnId,
+            allowAlreadyVerified: true,
+            resendFn: ({ tracked }) => {
+                const parentTxnId = (tracked.meta && tracked.meta.parentTxnId) || String(txnId).trim();
+                return client.requestEnrolMobileOtp({ txnId: String(parentTxnId).trim(), mobile: cleanMobile });
+            },
+        });
+    }
+
+    async verifyCreateSecondaryMobileOtp(hospitalId, patientId, userId, { txnId, otp, mobile = null }) {
         if (!client.isConfigured()) return notConfigured();
         if (!txnId || !otp) throw httpError(400, 'txnId and otp are required');
-        const { patient, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
+        const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
         const claimed = await this.claimTxnForVerify({ txnId, flow: 'ENROL_MOBILE', hospitalId: tenantId, patientId: patient._id, userId });
         const otpStr = String(otp).trim();
         if (!/^\d{6}$/.test(otpStr)) {
@@ -2117,9 +2307,35 @@ class AbhaService {
         }
         try {
             const res = await client.verifyEnrolMobileOtp({ txnId: String(txnId).trim(), otp: otpStr });
+            const verifiedMobile = String(
+                res.mobile || mobile || (claimed.meta && claimed.meta.targetMobile) || ''
+            ).replace(/\D/g, '').slice(-10) || null;
+            if (verifiedMobile && patient && typeof patient.save === 'function') {
+                const previousAbdm = this._clonePatientAbdmSnapshot(patient);
+                patient.abdm = {
+                    ...(patient.abdm || {}),
+                    abhaMobile: verifiedMobile,
+                    mobileVerified: true,
+                    lastSyncedAt: new Date(),
+                };
+                await patient.save();
+                try {
+                    await this._syncTenantUserAbdm(patient, patientModel, patient.abdm);
+                } catch (syncErr) {
+                    patient.abdm = previousAbdm;
+                    await patient.save().catch(() => {});
+                    throw syncErr;
+                }
+            }
             await this._markTxnVerified(claimed, {});
             await this._clearOtpQuotaScope({ hospitalId: tenantId, flow: 'ENROL_MOBILE', patientId: patient._id, txnId });
-            return { success: true, txnId: res.txnId, authResult: res.authResult, message: res.message || 'Mobile verified for ABHA enrolment' };
+            return {
+                success: true,
+                txnId: res.txnId,
+                authResult: res.authResult,
+                maskedMobile: verifiedMobile ? this.maskMobile(verifiedMobile) : null,
+                message: res.message || 'Mobile verified for ABHA enrolment',
+            };
         } catch (err) {
             const locked = await this._releaseFailedAttempt(claimed);
             if (locked) throw httpError(429, 'Too many failed OTP attempts. Transaction temporarily locked.');
@@ -2138,7 +2354,7 @@ class AbhaService {
             userId,
             flow: 'ENROL_EMAIL',
             allowAlreadyVerified: true,
-            meta: { parentTxnId: String(txnId).trim() },
+            meta: { parentTxnId: String(txnId).trim(), targetEmail: cleanEmail },
             requestFn: async ({ tenantId, patient }) => {
                 const parentTxn = await AbdmTxn.findOne({ txnId: String(txnId).trim(), flow: 'ENROL', hospitalId: tenantId, patientId: patient._id }).lean();
                 if (!parentTxn) throw httpError(404, 'Parent enrolment transaction not found for this patient');
@@ -2147,10 +2363,27 @@ class AbhaService {
         });
     }
 
-    async verifyCreateEmailOtp(hospitalId, patientId, userId, { txnId, otp }) {
+    async resendCreateEmailOtp(hospitalId, patientId, userId, { txnId, email }) {
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw httpError(400, 'A valid email address is required');
+        return this._resendPatientOtpFlow({
+            hospitalId,
+            patientId,
+            userId,
+            flow: 'ENROL_EMAIL',
+            txnId,
+            allowAlreadyVerified: true,
+            resendFn: ({ tracked }) => {
+                const parentTxnId = (tracked.meta && tracked.meta.parentTxnId) || String(txnId).trim();
+                return client.requestEnrolEmailOtp({ txnId: String(parentTxnId).trim(), email: cleanEmail });
+            },
+        });
+    }
+
+    async verifyCreateEmailOtp(hospitalId, patientId, userId, { txnId, otp, email = null }) {
         if (!client.isConfigured()) return notConfigured();
         if (!txnId || !otp) throw httpError(400, 'txnId and otp are required');
-        const { patient, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
+        const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
         const claimed = await this.claimTxnForVerify({ txnId, flow: 'ENROL_EMAIL', hospitalId: tenantId, patientId: patient._id, userId });
         const otpStr = String(otp).trim();
         if (!/^\d{6}$/.test(otpStr)) {
@@ -2159,9 +2392,35 @@ class AbhaService {
         }
         try {
             const res = await client.verifyEnrolEmailOtp({ txnId: String(txnId).trim(), otp: otpStr });
+            const verifiedEmail = String(
+                res.email || email || (claimed.meta && claimed.meta.targetEmail) || ''
+            ).trim().toLowerCase() || null;
+            if (verifiedEmail && patient && typeof patient.save === 'function') {
+                const previousAbdm = this._clonePatientAbdmSnapshot(patient);
+                patient.abdm = {
+                    ...(patient.abdm || {}),
+                    abhaEmail: verifiedEmail,
+                    emailVerified: true,
+                    lastSyncedAt: new Date(),
+                };
+                await patient.save();
+                try {
+                    await this._syncTenantUserAbdm(patient, patientModel, patient.abdm);
+                } catch (syncErr) {
+                    patient.abdm = previousAbdm;
+                    await patient.save().catch(() => {});
+                    throw syncErr;
+                }
+            }
             await this._markTxnVerified(claimed, {});
             await this._clearOtpQuotaScope({ hospitalId: tenantId, flow: 'ENROL_EMAIL', patientId: patient._id, txnId });
-            return { success: true, txnId: res.txnId, authResult: res.authResult, message: res.message || 'Email verified for ABHA profile' };
+            return {
+                success: true,
+                txnId: res.txnId,
+                authResult: res.authResult,
+                email: verifiedEmail,
+                message: res.message || 'Email verified for ABHA profile',
+            };
         } catch (err) {
             const locked = await this._releaseFailedAttempt(claimed);
             if (locked) throw httpError(429, 'Too many failed OTP attempts. Transaction temporarily locked.');
@@ -2272,34 +2531,98 @@ class AbhaService {
             : await User.findOne({ hospitalId: tenantId, ...dupQuery }).select('_id').lean();
         if (dup) throw httpError(409, 'ABHA address is already linked to another patient in this facility');
 
-        patient.abdm = { ...(patient.abdm || {}), abhaAddress: finalAddr };
+        const previousAbdm = this._clonePatientAbdmSnapshot(patient);
+        const existingList = Array.isArray(patient.abdm && patient.abdm.abhaAddressList)
+            ? patient.abdm.abhaAddressList
+            : [];
+        const nextList = Array.from(new Set([finalAddr, ...existingList.map((a) => String(a).trim().toLowerCase()).filter(Boolean)]));
+        const resolvedNumber = (patient.abdm && patient.abdm.abhaNumber) || res.healthIdNumber || null;
+        patient.abdm = {
+            ...(patient.abdm || {}),
+            abhaAddress: finalAddr,
+            preferredAbhaAddress: finalAddr,
+            abhaAddressList: nextList,
+            ...(resolvedNumber ? { abhaNumber: resolvedNumber } : {}),
+            lastSyncedAt: new Date(),
+        };
         await patient.save();
-        await this._syncTenantUserAbdm(patient, patientModel, patient.abdm);
+        try {
+            await this._syncTenantUserAbdm(patient, patientModel, patient.abdm);
+        } catch (syncErr) {
+            patient.abdm = previousAbdm;
+            await patient.save().catch(() => {});
+            throw syncErr;
+        }
 
         return {
             success: true,
             txnId: res.txnId,
             preferredAbhaAddress: finalAddr,
             maskedAbhaAddress: this.maskAbhaAddress(finalAddr),
+            abhaAddressList: nextList,
+            maskedAbhaNumber: resolvedNumber ? this.maskAbhaNumber(resolvedNumber) : null,
             message: 'Preferred ABHA address saved',
         };
     }
 
     // ── B1/B2/B3 Token-backed Media & Update Mobile ──────────────────────────
-    async _getLatestVerifiedTokenTxn(hospitalId, patientId) {
+    async _getLatestVerifiedTokenTxn(hospitalId, patientId, { now = new Date() } = {}) {
         this._assertEncryptionConfigBeforeVerify({ requireTokenArchival: true });
-        const txn = await AbdmTxn.findOne({
+        const checkNow = now instanceof Date ? now : new Date(now);
+        const reauthErr = () => {
+            const err = httpError(409, 'No active ABHA session token found for this patient. Please verify ABHA OTP first.');
+            err.code = 'ABHA_REAUTH_REQUIRED';
+            return err;
+        };
+
+        let sawExpiredToken = false;
+        const isDocTokenValid = (doc) => {
+            if (!doc) return false;
+            const nowMs = checkNow.getTime();
+            const hasValidX = Boolean(doc.encryptedXToken && (!doc.xTokenExpiresAt || new Date(doc.xTokenExpiresAt).getTime() > nowMs));
+            const hasValidR = Boolean(doc.encryptedRToken && (!doc.rTokenExpiresAt || new Date(doc.rTokenExpiresAt).getTime() > nowMs));
+            return hasValidX || hasValidR;
+        };
+
+        if (this._canUseModel(AbdmPatientTokenVault, 'findOne')) {
+            let vq = AbdmPatientTokenVault.findOne({ hospitalId, patientId });
+            if (vq && typeof vq.select === 'function') {
+                vq = vq.select('+encryptedXToken +encryptedRToken +encryptedTToken');
+            }
+            const vaultDoc = await vq;
+            if (vaultDoc) {
+                if (isDocTokenValid(vaultDoc)) {
+                    return vaultDoc;
+                }
+                if (vaultDoc.encryptedXToken || vaultDoc.encryptedRToken) {
+                    sawExpiredToken = true;
+                }
+            }
+        }
+
+        let tq = AbdmTxn.findOne({
             hospitalId,
             patientId,
             status: 'VERIFIED',
             $or: [{ encryptedXToken: { $ne: null } }, { encryptedRToken: { $ne: null } }],
-        }).sort({ verifiedAt: -1, createdAt: -1 });
-        if (!txn) {
-            const err = httpError(409, 'No active ABHA session token found for this patient. Please verify ABHA OTP first.');
+        });
+        if (tq && typeof tq.sort === 'function') {
+            tq = tq.sort({ verifiedAt: -1, createdAt: -1 });
+        }
+        const txn = await tq;
+        if (txn) {
+            if (isDocTokenValid(txn)) {
+                return txn;
+            }
+            sawExpiredToken = true;
+        }
+
+        if (sawExpiredToken) {
+            const err = httpError(409, 'ABHA session token and 15-day refresh token expired. Please re-verify ABHA OTP.');
             err.code = 'ABHA_REAUTH_REQUIRED';
             throw err;
         }
-        return txn;
+        throw reauthErr();
     }
 
     async _executeWithPatientXToken(hospitalId, patientId, operationFn) {
@@ -2335,7 +2658,7 @@ class AbhaService {
             if (!rToken) {
                 throw reauthError('ABHA session expired and no refresh token is available. Please re-verify ABHA OTP.');
             }
-            const refreshKey = String(txn._id || patientId);
+            const refreshKey = String((txn.patientId && `pat:${txn.patientId}`) || txn._id || patientId);
             if (this._tokenRefreshPromises.has(refreshKey)) {
                 return this._tokenRefreshPromises.get(refreshKey);
             }
@@ -2354,8 +2677,31 @@ class AbhaService {
                 if (!nextTokens || (!nextTokens.xToken && !nextTokens.token)) {
                     throw reauthError('Failed to refresh ABHA session token. Please re-verify ABHA OTP.');
                 }
-                txn.setTemporaryTokens({ ...nextTokens, rToken: nextTokens.rToken || rToken });
-                await txn.save();
+                const hasRotatedR = Boolean(nextTokens.rToken || nextTokens.refreshToken);
+                txn.setTemporaryTokens({
+                    ...nextTokens,
+                    rToken: nextTokens.rToken || nextTokens.refreshToken || rToken,
+                    preserveExistingRExpiry: !hasRotatedR,
+                });
+                if (typeof txn.save === 'function') {
+                    await txn.save();
+                }
+                await this._archiveVerifiedTokensToVault({
+                    hospitalId,
+                    patientId,
+                    patientModel: txn.patientModel || 'User',
+                    flow: txn.flow || 'LOGIN',
+                    txnId: txn.txnId || null,
+                    tokens: {
+                        ...nextTokens,
+                        rToken: nextTokens.rToken || nextTokens.refreshToken || rToken,
+                    },
+                    encryptedSnapshot: {
+                        rTokenExpiresAt: txn.rTokenExpiresAt || null,
+                    },
+                    preserveExistingRExpiry: !hasRotatedR,
+                    isRefresh: true,
+                }).catch(() => {});
                 return txn.getTemporaryToken('x');
             })();
 
@@ -2392,15 +2738,51 @@ class AbhaService {
         }
     }
 
-    async getPatientAbhaCard(hospitalId, patientId) {
-        return this._getPatientAbhaMedia(hospitalId, patientId, 'card');
+    _resolveMediaFileMeta(media, kind) {
+        const buf = Buffer.isBuffer(media && media.buffer) ? media.buffer : Buffer.from((media && media.buffer) || []);
+        const rawCt = String((media && media.contentType) || '').toLowerCase();
+        const headAscii = buf.slice(0, 16).toString('utf8');
+        if (rawCt.includes('application/pdf') || headAscii.startsWith('%PDF')) {
+            return {
+                buffer: buf,
+                contentType: 'application/pdf',
+                filename: kind === 'qr' ? 'abha-qr.pdf' : 'abha-card.pdf',
+                format: 'pdf',
+            };
+        }
+        if (rawCt.includes('image/jpeg') || rawCt.includes('image/jpg') || (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) {
+            return {
+                buffer: buf,
+                contentType: 'image/jpeg',
+                filename: kind === 'qr' ? 'abha-qr.jpg' : 'abha-card.jpg',
+                format: 'jpg',
+            };
+        }
+        if (rawCt.includes('image/svg') || headAscii.trim().startsWith('<svg')) {
+            return {
+                buffer: buf,
+                contentType: 'image/svg+xml',
+                filename: kind === 'qr' ? 'abha-qr.svg' : 'abha-card.svg',
+                format: 'svg',
+            };
+        }
+        return {
+            buffer: buf,
+            contentType: (rawCt && rawCt !== 'application/octet-stream') ? media.contentType : 'image/png',
+            filename: kind === 'qr' ? 'abha-qr.png' : 'abha-card.png',
+            format: 'png',
+        };
+    }
+
+    async getPatientAbhaCard(hospitalId, patientId, { format = 'auto' } = {}) {
+        return this._getPatientAbhaMedia(hospitalId, patientId, 'card', { format });
     }
 
     async getPatientAbhaQr(hospitalId, patientId) {
         return this._getPatientAbhaMedia(hospitalId, patientId, 'qr');
     }
 
-    async _getPatientAbhaMedia(hospitalId, patientId, kind) {
+    async _getPatientAbhaMedia(hospitalId, patientId, kind, { format = 'auto' } = {}) {
         if (!client.isConfigured()) return notConfigured();
         const { patient, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
         if (!patient.abdm || !patient.abdm.isVerified) {
@@ -2408,26 +2790,122 @@ class AbhaService {
         }
         const media = await this._executeWithPatientXToken(tenantId, patient._id, async (xToken, txn) => {
             if (txn.flow === 'LOGIN_PHR') {
-                return kind === 'qr' ? client.getPhrQrCode({ xToken }) : client.getPhrCard({ xToken });
+                return kind === 'qr' ? client.getPhrQrCode({ xToken }) : client.getPhrCard({ xToken, format });
             }
             if (kind === 'qr') return client.getQrCode({ xToken });
             try {
-                return await client.getAbhaCard({ xToken });
+                return await client.getAbhaCard({ xToken, format });
             } catch (cardErr) {
-                if (cardErr.status === 404 || cardErr.status === 405) {
+                if (cardErr.status === 404 || cardErr.status === 405 || cardErr.status === 406) {
                     return client.downloadAbhaCard({ xToken });
                 }
                 throw cardErr;
             }
         });
+        return this._resolveMediaFileMeta(media, kind);
+    }
+
+    async getLiveAbhaProfile(hospitalId, patientId) {
+        if (!client.isConfigured()) return notConfigured();
+        const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
+        if (!patient.abdm || !patient.abdm.isVerified) {
+            throw httpError(409, 'ABHA must be verified and linked before syncing ABHA profile');
+        }
+        const raw = await this._executeWithPatientXToken(tenantId, patient._id, async (xToken, txn) => {
+            if (txn.flow === 'LOGIN_PHR' && typeof client.getPhrProfile === 'function') {
+                try {
+                    const phrRes = await client.getPhrProfile({ xToken });
+                    if (phrRes && phrRes.profile && (phrRes.profile.name || phrRes.profile.ABHANumber || phrRes.profile.healthIdNumber)) {
+                        return phrRes;
+                    }
+                } catch (phrErr) {
+                    if (phrErr && (phrErr.isOutboundBlocked || phrErr.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED' || phrErr.status === 401)) {
+                        throw phrErr;
+                    }
+                }
+            }
+            if (typeof client.getProfileAccount === 'function') {
+                return client.getProfileAccount({ xToken });
+            }
+            return client.getPhrProfile({ xToken });
+        });
+        const profile = (raw && raw.profile) || raw || {};
+        const f = identityService.extractAbdmProfileFields(profile);
+        const now = new Date();
+        const previousAbdm = this._clonePatientAbdmSnapshot(patient);
+        const mergedList = Array.from(new Set([
+            ...(Array.isArray(f.abhaAddressList) ? f.abhaAddressList : []),
+            ...((patient.abdm && Array.isArray(patient.abdm.abhaAddressList)) ? patient.abdm.abhaAddressList : []),
+            f.abhaAddress,
+            patient.abdm && patient.abdm.abhaAddress,
+        ].filter(Boolean)));
+        const resolvedAbhaNumber = f.abhaNumber || (patient.abdm && patient.abdm.abhaNumber) || null;
+        const resolvedAbhaAddress = f.abhaAddress || (patient.abdm && patient.abdm.abhaAddress) || null;
+
+        patient.abdm = {
+            ...(patient.abdm || {}),
+            ...(resolvedAbhaNumber ? { abhaNumber: resolvedAbhaNumber } : {}),
+            ...(resolvedAbhaAddress ? { abhaAddress: resolvedAbhaAddress, preferredAbhaAddress: resolvedAbhaAddress } : {}),
+            ...(mergedList.length ? { abhaAddressList: mergedList } : {}),
+            ...(f.name ? { abhaName: f.name } : {}),
+            ...(f.gender ? { abhaGender: f.gender } : {}),
+            ...(f.yob ? { abhaYearOfBirth: f.yob } : {}),
+            ...(f.dayOfBirth ? { dayOfBirth: f.dayOfBirth } : {}),
+            ...(f.monthOfBirth ? { monthOfBirth: f.monthOfBirth } : {}),
+            ...(f.isoDob ? { fullDob: f.isoDob } : {}),
+            ...(f.mobile ? { abhaMobile: f.mobile, mobileVerified: true } : {}),
+            ...(f.email ? { abhaEmail: f.email, emailVerified: true } : {}),
+            ...(f.address ? { abhaAddressText: f.address } : {}),
+            ...(f.stateName ? { stateName: f.stateName } : {}),
+            ...(f.districtName ? { districtName: f.districtName } : {}),
+            ...(f.pincode ? { pincode: f.pincode } : {}),
+            ...(f.abhaStatus ? { abhaStatus: f.abhaStatus } : {}),
+            ...(typeof profile.kycVerified === 'boolean' ? { kycVerified: Boolean(profile.kycVerified) } : {}),
+            lastSyncedAt: now,
+        };
+        if (typeof patient.save === 'function') {
+            await patient.save();
+            try {
+                await this._syncTenantUserAbdm(patient, patientModel, patient.abdm);
+            } catch (syncErr) {
+                patient.abdm = previousAbdm;
+                await patient.save().catch(() => {});
+                throw syncErr;
+            }
+        }
+        const photoRaw = profile.profilePhoto || profile.photo || null;
         return {
-            buffer: media.buffer,
-            contentType: media.contentType || 'image/png',
-            filename: kind === 'qr' ? 'abha-qr.png' : 'abha-card.png',
+            success: true,
+            syncedAt: now.toISOString(),
+            profile: {
+                maskedAbhaNumber: resolvedAbhaNumber ? this.maskAbhaNumber(resolvedAbhaNumber) : null,
+                maskedAbhaAddress: resolvedAbhaAddress ? this.maskAbhaAddress(resolvedAbhaAddress) : null,
+                preferredAbhaAddress: resolvedAbhaAddress,
+                abhaAddressList: mergedList,
+                name: patient.abdm.abhaName || null,
+                gender: patient.abdm.abhaGender || null,
+                dob: patient.abdm.fullDob || null,
+                yearOfBirth: patient.abdm.abhaYearOfBirth || null,
+                dayOfBirth: patient.abdm.dayOfBirth || null,
+                monthOfBirth: patient.abdm.monthOfBirth || null,
+                maskedMobile: patient.abdm.abhaMobile ? this.maskMobile(patient.abdm.abhaMobile) : null,
+                email: patient.abdm.abhaEmail || null,
+                address: patient.abdm.abhaAddressText || null,
+                stateName: patient.abdm.stateName || null,
+                districtName: patient.abdm.districtName || null,
+                pincode: patient.abdm.pincode || null,
+                abhaStatus: patient.abdm.abhaStatus || 'ACTIVE',
+                kycVerified: Boolean(patient.abdm.kycVerified),
+                mobileVerified: Boolean(patient.abdm.mobileVerified),
+                emailVerified: Boolean(patient.abdm.emailVerified),
+                profilePhoto: (typeof photoRaw === 'string' && photoRaw.length > 20)
+                    ? (photoRaw.startsWith('data:image/') ? photoRaw : `data:image/jpeg;base64,${photoRaw}`)
+                    : null,
+            },
         };
     }
 
-    async startUpdateMobileOtp(hospitalId, patientId, userId, { mobile }) {
+    async startUpdateMobileOtp(hospitalId, patientId, userId, { mobile, consentAgreementId = null }) {
         const cleanMobile = this._assertValidMobileInput(mobile);
 
         return this._initiatePatientOtpFlow({
@@ -2436,16 +2914,31 @@ class AbhaService {
             userId,
             flow: 'UPDATE_MOBILE',
             allowAlreadyVerified: true,
-            meta: { mobileMask: this.maskMobile(cleanMobile) },
+            consentAgreementId,
+            meta: { mobileMask: this.maskMobile(cleanMobile), targetMobile: cleanMobile },
             requestFn: ({ tenantId, patient }) =>
                 this._executeWithPatientXToken(tenantId, patient._id, (xToken) => client.requestUpdateMobileOtp({ xToken, mobile: cleanMobile })),
         });
     }
 
-    async verifyUpdateMobileOtp(hospitalId, patientId, userId, { txnId, otp }) {
+    async resendUpdateMobileOtp(hospitalId, patientId, userId, { txnId, mobile }) {
+        const cleanMobile = this._assertValidMobileInput(mobile);
+        return this._resendPatientOtpFlow({
+            hospitalId,
+            patientId,
+            userId,
+            flow: 'UPDATE_MOBILE',
+            txnId,
+            allowAlreadyVerified: true,
+            resendFn: ({ tenantId, patient }) =>
+                this._executeWithPatientXToken(tenantId, patient._id, (xToken) => client.requestUpdateMobileOtp({ xToken, mobile: cleanMobile })),
+        });
+    }
+
+    async verifyUpdateMobileOtp(hospitalId, patientId, userId, { txnId, otp, mobile = null }) {
         if (!client.isConfigured()) return notConfigured();
         if (!txnId || !otp) throw httpError(400, 'txnId and otp are required');
-        const { patient, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
+        const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
         const claimed = await this.claimTxnForVerify({ txnId, flow: 'UPDATE_MOBILE', hospitalId: tenantId, patientId: patient._id, userId });
         const otpStr = String(otp).trim();
         if (!/^\d{6}$/.test(otpStr)) {
@@ -2456,9 +2949,35 @@ class AbhaService {
             const res = await this._executeWithPatientXToken(tenantId, patient._id, (xToken) =>
                 client.verifyUpdateMobileOtp({ xToken, txnId: String(txnId).trim(), otp: otpStr })
             );
+            const verifiedMobile = String(
+                res.mobile || mobile || (claimed.meta && claimed.meta.targetMobile) || ''
+            ).replace(/\D/g, '').slice(-10) || null;
+            if (verifiedMobile && patient && typeof patient.save === 'function') {
+                const previousAbdm = this._clonePatientAbdmSnapshot(patient);
+                patient.abdm = {
+                    ...(patient.abdm || {}),
+                    abhaMobile: verifiedMobile,
+                    mobileVerified: true,
+                    lastSyncedAt: new Date(),
+                };
+                await patient.save();
+                try {
+                    await this._syncTenantUserAbdm(patient, patientModel, patient.abdm);
+                } catch (syncErr) {
+                    patient.abdm = previousAbdm;
+                    await patient.save().catch(() => {});
+                    throw syncErr;
+                }
+            }
             await this._markTxnVerified(claimed, {});
             await this._clearOtpQuotaScope({ hospitalId: tenantId, flow: 'UPDATE_MOBILE', patientId: patient._id, txnId });
-            return { success: true, txnId: res.txnId, authResult: res.authResult, message: res.message || 'ABHA mobile number updated successfully' };
+            return {
+                success: true,
+                txnId: res.txnId,
+                authResult: res.authResult,
+                maskedMobile: verifiedMobile ? this.maskMobile(verifiedMobile) : null,
+                message: res.message || 'ABHA mobile number updated successfully',
+            };
         } catch (err) {
             const locked = await this._releaseFailedAttempt(claimed);
             if (locked) throw httpError(429, 'Too many failed OTP attempts. Transaction temporarily locked.');
@@ -2473,19 +2992,45 @@ class AbhaService {
         const cleanAddr = String(abhaAddress || '').trim().toLowerCase();
         if (!cleanAddr || !cleanAddr.includes('@')) throw httpError(400, 'Enter a valid ABHA Address (e.g. name@abdm or name@sbx)');
 
-        const res = await client.searchPhrAbhaAddress({ abhaAddress: cleanAddr });
+        let res;
+        try {
+            res = await client.searchPhrAbhaAddress({ abhaAddress: cleanAddr });
+        } catch (err) {
+            if (this._isAbhaNotFoundError(err)) {
+                return {
+                    success: true,
+                    configured: true,
+                    exists: false,
+                    abhaAddress: cleanAddr,
+                    maskedAbhaNumber: null,
+                    authMethods: [],
+                    status: 'NOT_FOUND',
+                    alreadyLinkedInFacility: false,
+                    existingPatient: null,
+                    message: 'No ABHA profile found for this ABHA Address.',
+                };
+            }
+            throw err;
+        }
         const dup = hospital.clinicType === 'clinic'
-            ? await ClinicPatient.findOne({ clinicId: hospital._id, 'abdm.abhaAddress': cleanAddr }).select('_id name').lean()
-            : await User.findOne({ hospitalId: hospital._id, 'abdm.abhaAddress': cleanAddr }).select('_id name').lean();
+            ? await ClinicPatient.findOne({ clinicId: hospital._id, isActive: { $ne: false }, 'abdm.abhaAddress': cleanAddr }).select('_id name patientUid abdm').lean()
+            : await User.findOne({ hospitalId: hospital._id, 'abdm.abhaAddress': cleanAddr }).select('_id name patientId mrn abdm').lean();
 
         return {
             success: true,
             configured: true,
+            exists: true,
             abhaAddress: res.abhaAddress || cleanAddr,
             maskedAbhaNumber: res.healthIdNumber ? this.maskAbhaNumber(res.healthIdNumber) : null,
-            authMethods: Array.isArray(res.authMethods) ? res.authMethods : ['MOBILE_OTP'],
+            authMethods: Array.isArray(res.authMethods) && res.authMethods.length > 0 ? res.authMethods : ['MOBILE_OTP'],
             status: res.status || 'ACTIVE',
             alreadyLinkedInFacility: Boolean(dup),
+            existingPatient: dup ? {
+                _id: dup._id,
+                name: dup.name,
+                mrn: dup.patientUid || dup.patientId || dup.mrn || 'N/A',
+                patientType: hospital.clinicType === 'clinic' ? 'clinic' : 'hospital',
+            } : null,
         };
     }
 
@@ -2807,6 +3352,9 @@ class AbhaService {
 
     async unlinkAbha(hospitalId, patientId, userId, { reason = 'Unlinked by authorized request', actorRole = '', ipAddress = '', userAgent = '' } = {}) {
         const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, patientId);
+        const prevAbhaAddress = patient && patient.abdm && patient.abdm.abhaAddress
+            ? String(patient.abdm.abhaAddress).trim().toLowerCase()
+            : '';
         const resetAbdm = {
             abhaNumber: null,
             abhaAddress: null,
@@ -2820,15 +3368,78 @@ class AbhaService {
             status: 'Not Linked',
         };
 
+        const previousAbdm = this._clonePatientAbdmSnapshot(patient);
         patient.abdm = resetAbdm;
         await patient.save();
-        await this._syncTenantUserAbdm(patient, patientModel, resetAbdm);
+        try {
+            await this._syncTenantUserAbdm(patient, patientModel, resetAbdm);
+        } catch (syncErr) {
+            patient.abdm = previousAbdm;
+            await patient.save().catch(() => {});
+            throw syncErr;
+        }
+
+        const canRunWrite = (Model, opName) => Boolean(
+            Model &&
+            typeof Model[opName] === 'function' &&
+            ((Model.db && Model.db.readyState === 1) || Object.prototype.hasOwnProperty.call(Model, opName))
+        );
 
         if (AbdmTxn.db && AbdmTxn.db.readyState === 1) {
             await AbdmTxn.updateMany(
                 { hospitalId: tenantId, patientId: patient._id },
                 { $set: { encryptedXToken: null, encryptedRToken: null, encryptedTToken: null } }
             ).catch(() => {});
+        }
+        if (canRunWrite(AbdmPatientTokenVault, 'deleteMany')) {
+            await AbdmPatientTokenVault.deleteMany({ hospitalId: tenantId, patientId: patient._id }).catch(() => {});
+        }
+
+        // Cascade ABHA unlink cleanly to both legacy M1 and M2 HIP linking/care-context/discovery records
+        const now = new Date();
+        const m2Or = [{ patientId: patient._id, patientModel }];
+        if (prevAbhaAddress) m2Or.push({ abhaAddress: prevAbhaAddress });
+
+        if (canRunWrite(AbdmLinkToken, 'deleteMany')) {
+            await AbdmLinkToken.deleteMany({ hospitalId: tenantId, patientId: patient._id }).catch(() => {});
+        }
+        if (canRunWrite(AbdmCareContext, 'updateMany')) {
+            await AbdmCareContext.updateMany(
+                { hospitalId: tenantId, patientId: patient._id },
+                { $set: { status: 'CREATED', linkedAt: null, abhaAddress: null } }
+            ).catch(() => {});
+        }
+        if (canRunWrite(HipLinkToken, 'updateMany')) {
+            await HipLinkToken.updateMany(
+                { hospitalId: tenantId, $or: m2Or, status: { $ne: 'REVOKED' } },
+                {
+                    $set: {
+                        status: 'REVOKED',
+                        revokedAt: now,
+                        tokenEncrypted: null,
+                        tokenHash: null,
+                        error: { code: 'ABHA_UNLINKED', message: 'ABHA unlinked from patient record' },
+                    },
+                }
+            ).catch((err) => console.warn('[ABHA] M2 HipLinkToken cascade warning on unlink:', err.message));
+        }
+        if (canRunWrite(HipCareContext, 'updateMany')) {
+            await HipCareContext.updateMany(
+                { hospitalId: tenantId, $or: m2Or },
+                { $set: { linkStatus: 'CREATED', linkedAt: null, abhaAddress: null, linkMethod: null, linkTokenId: null } }
+            ).catch((err) => console.warn('[ABHA] M2 HipCareContext cascade warning on unlink:', err.message));
+        }
+        if (canRunWrite(HipDiscoverySession, 'updateMany')) {
+            await HipDiscoverySession.updateMany(
+                { hospitalId: tenantId, $or: m2Or, status: { $in: ['DISCOVERED', 'INIT_SENT', 'LOCKED'] } },
+                { $set: { status: 'EXPIRED', otpHash: null, otpSalt: null } }
+            ).catch((err) => console.warn('[ABHA] M2 HipDiscoverySession cascade warning on unlink:', err.message));
+        }
+        if (prevAbhaAddress && canRunWrite(HipConsentArtefact, 'updateMany')) {
+            await HipConsentArtefact.updateMany(
+                { hospitalId: tenantId, patientAbhaAddress: prevAbhaAddress, status: 'GRANTED' },
+                { $set: { status: 'REVOKED', revokedAt: now } }
+            ).catch((err) => console.warn('[ABHA] M2 HipConsentArtefact cascade warning on unlink:', err.message));
         }
 
         if (AbdmConsentAgreement.db && AbdmConsentAgreement.db.readyState === 1) {
@@ -3040,51 +3651,113 @@ class AbhaService {
         }
 
         const { patient, patientModel, tenantId } = await this._resolvePatientForTenant(hospitalId, review.patientId);
-        const claimedReview = await AbdmReviewAudit.findOneAndUpdate(
+        const claimedLock = await AbdmReviewAudit.findOneAndUpdate(
             { _id: review._id, hospitalId, reviewStatus: 'PENDING_REVIEW' },
             {
                 $set: {
-                    reviewStatus: 'APPROVED_LINK',
+                    reviewStatus: 'PROCESSING',
+                    processingStartedAt: new Date(),
                     reviewedBy: reviewerUserId || null,
                     reviewerRole: String(actorRole || ''),
-                    reviewedAt: new Date(),
-                    reviewDecision: 'APPROVED',
-                    reviewReason: cleanReason.slice(0, 500),
                 },
             },
             { new: true }
         );
-        if (!claimedReview) throw httpError(409, 'Review was already processed by another staff member');
+        if (!claimedLock) throw httpError(409, 'Review was already processed by another staff member');
 
-        const abha = await this.persist(
-            patient,
-            {
-                ABHANumber: cand.abhaNumber,
-                preferredAbhaAddress: cand.abhaAddress,
-                name: cand.abhaName,
-                gender: cand.abhaGender,
-                yearOfBirth: cand.abhaYearOfBirth,
-                fullDob: cand.fullDob,
-                kycVerified: cand.kycVerified,
-            },
-            {
-                patientModel,
-                tenantId,
-                flow: review.flow || 'MANUAL_REVIEW',
-                txnId: review.txnId,
-                userId: reviewerUserId,
-                skipIdentityCheck: true,
-                manualReviewId: review._id,
-                reviewedBy: reviewerUserId,
-                reviewedAt: claimedReview.reviewedAt,
-                matchReasons: [...(review.reasons || []), `Manual Review Approved: ${cleanReason}`],
+        const approvalAt = new Date();
+        const previousAbdm = this._clonePatientAbdmSnapshot(patient);
+        let abha;
+        try {
+            abha = await this.persist(
+                patient,
+                {
+                    ABHANumber: cand.abhaNumber,
+                    preferredAbhaAddress: cand.abhaAddress,
+                    name: cand.abhaName,
+                    gender: cand.abhaGender,
+                    yearOfBirth: cand.abhaYearOfBirth,
+                    fullDob: cand.fullDob,
+                    kycVerified: cand.kycVerified,
+                },
+                {
+                    patientModel,
+                    tenantId,
+                    flow: review.flow || 'MANUAL_REVIEW',
+                    txnId: review.txnId,
+                    userId: reviewerUserId,
+                    skipIdentityCheck: true,
+                    manualReviewId: review._id,
+                    reviewedBy: reviewerUserId,
+                    reviewedAt: approvalAt,
+                    matchReasons: [...(review.reasons || []), `Manual Review Approved: ${cleanReason}`],
+                }
+            );
+        } catch (persistErr) {
+            await AbdmReviewAudit.updateOne(
+                { _id: review._id, hospitalId, reviewStatus: { $in: ['PROCESSING', 'PENDING_REVIEW'] } },
+                {
+                    $set: {
+                        reviewStatus: 'PENDING_REVIEW',
+                        processingStartedAt: null,
+                        reviewedBy: null,
+                        reviewerRole: '',
+                        reviewedAt: null,
+                        reviewDecision: null,
+                        reviewReason: '',
+                    },
+                }
+            ).catch(() => {});
+            throw persistErr;
+        }
+
+        let approvedReview;
+        try {
+            approvedReview = await AbdmReviewAudit.findOneAndUpdate(
+                { _id: review._id, hospitalId, reviewStatus: 'PROCESSING' },
+                {
+                    $set: {
+                        reviewStatus: 'APPROVED_LINK',
+                        processingStartedAt: null,
+                        reviewedBy: reviewerUserId || null,
+                        reviewerRole: String(actorRole || ''),
+                        reviewedAt: approvalAt,
+                        reviewDecision: 'APPROVED',
+                        reviewReason: cleanReason.slice(0, 500),
+                    },
+                },
+                { new: true }
+            );
+            if (!approvedReview) {
+                throw httpError(409, 'Review status changed unexpectedly while finalizing approval');
             }
-        );
+        } catch (finalErr) {
+            patient.abdm = previousAbdm;
+            await patient.save().catch(() => {});
+            if (previousAbdm !== undefined) {
+                await this._syncTenantUserAbdm(patient, patientModel, previousAbdm).catch(() => {});
+            }
+            await AbdmReviewAudit.updateOne(
+                { _id: review._id, hospitalId, reviewStatus: { $in: ['PROCESSING', 'PENDING_REVIEW'] } },
+                {
+                    $set: {
+                        reviewStatus: 'PENDING_REVIEW',
+                        processingStartedAt: null,
+                        reviewedBy: null,
+                        reviewerRole: '',
+                        reviewedAt: null,
+                        reviewDecision: null,
+                        reviewReason: '',
+                    },
+                }
+            ).catch(() => {});
+            throw finalErr;
+        }
 
         return {
             success: true,
             message: 'Manual review approved and ABHA safely linked to patient',
-            review: claimedReview.toJSON(),
+            review: typeof approvedReview.toJSON === 'function' ? approvedReview.toJSON() : approvedReview,
             abha,
         };
     }
@@ -3414,12 +4087,21 @@ class AbhaService {
             verifiedAbha: {
                 maskedAbhaNumber: this.maskAbhaNumber(f.abhaNumber || ''),
                 maskedAbhaAddress: this.maskAbhaAddress(f.abhaAddress || ''),
+                preferredAbhaAddress: f.abhaAddress || null,
+                abhaAddressList: f.abhaAddressList || [],
                 abhaName: f.name,
                 gender: f.gender === 'F' ? 'Female' : (f.gender === 'M' ? 'Male' : (f.gender === 'O' ? 'Other' : '')),
                 dob: f.isoDob || '',
                 yearOfBirth: f.yob,
+                dayOfBirth: f.dayOfBirth || null,
+                monthOfBirth: f.monthOfBirth || null,
                 age: computedAge,
                 maskedMobile: this.maskMobile(f.mobile),
+                email: f.email || '',
+                address: f.address || '',
+                stateName: f.stateName || '',
+                districtName: f.districtName || '',
+                pincode: f.pincode || '',
                 kycVerified: f.kycVerified,
                 suggestedFormFill: {
                     firstName: parts[0] || '',
@@ -3429,9 +4111,328 @@ class AbhaService {
                     dob: f.isoDob || '',
                     age: computedAge ? String(computedAge) : '',
                     mobile: f.mobile || '',
+                    email: f.email || '',
+                    address: [f.address, f.districtName, f.stateName, f.pincode].filter(Boolean).join(', '),
+                    stateName: f.stateName || '',
+                    districtName: f.districtName || '',
+                    pincode: f.pincode || '',
                 },
             },
         };
+    }
+
+    async _resolveVerifiedPreRegTxn(hospitalId, sessionId, { flow = null, txnId = null } = {}) {
+        const hospital = await this._resolveHospitalOnly(hospitalId);
+        const cleanSessionId = String(sessionId || '').trim();
+        if (!cleanSessionId) throw httpError(400, 'Valid pre-registration sessionId is required');
+        const q = {
+            hospitalId: hospital._id,
+            sessionId: cleanSessionId,
+            status: 'VERIFIED',
+            'meta.preRegFinalized': { $ne: true },
+        };
+        if (flow) q.flow = flow;
+        if (txnId) q.txnId = String(txnId).trim();
+        const txn = await AbdmTxn.findOne(q).sort({ verifiedAt: -1, createdAt: -1 });
+        if (!txn) throw httpError(404, 'Verified pre-registration ABHA transaction not found or expired');
+        return { hospital, txn, cleanSessionId };
+    }
+
+    async getPreRegAddressSuggestions(hospitalId, { sessionId, txnId = null } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        const { txn } = await this._resolveVerifiedPreRegTxn(hospitalId, sessionId, { flow: 'ENROL', txnId });
+        const res = await client.getEnrolAddressSuggestions({ txnId: txn.txnId });
+        return {
+            success: true,
+            txnId: res.txnId || txn.txnId,
+            abhaAddressList: res.abhaAddressList || [],
+        };
+    }
+
+    async createPreRegAbhaAddress(hospitalId, { sessionId, txnId = null, abhaAddress, preferred = 1 } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        const addrCheck = this.validateAbhaAddressFormat(abhaAddress);
+        if (!addrCheck.valid) throw httpError(400, addrCheck.error);
+        const cleanAddr = addrCheck.value;
+        const { hospital, txn } = await this._resolveVerifiedPreRegTxn(hospitalId, sessionId, { flow: 'ENROL', txnId });
+
+        let res;
+        try {
+            res = await client.createAbhaAddress({ txnId: txn.txnId, abhaAddress: cleanAddr, preferred });
+        } catch (err) {
+            const code = String((err && (err.abdmCode || err.code)) || '').toUpperCase();
+            const msg = String((err && err.message) || '');
+            if (code === 'ABDM-1040' || code === 'ABDM-1102' || /already\s*(exist|exists|taken|in\s*use|registered)|not\s*available/i.test(msg)) {
+                throw Object.assign(new Error('ABHA address already exists.'), {
+                    status: 409,
+                    code: 'ABHA_ADDRESS_ALREADY_EXISTS',
+                    abdmCode: err.abdmCode || code || 'ABHA_ADDRESS_ALREADY_EXISTS',
+                });
+            }
+            throw err;
+        }
+        const finalAddr = String((res && res.preferredAbhaAddress) || cleanAddr).toLowerCase();
+        const dup = hospital.clinicType === 'clinic'
+            ? await ClinicPatient.findOne({ clinicId: hospital._id, isActive: { $ne: false }, 'abdm.abhaAddress': finalAddr }).select('_id').lean()
+            : await User.findOne({ hospitalId: hospital._id, 'abdm.abhaAddress': finalAddr }).select('_id').lean();
+        if (dup) throw httpError(409, 'ABHA address is already linked to another patient in this facility');
+
+        const profile = { ...((txn.meta && txn.meta.verifiedAbdmProfile) || {}) };
+        const existingPhr = Array.isArray(profile.phrAddress) ? profile.phrAddress : [];
+        profile.preferredAbhaAddress = finalAddr;
+        profile.phrAddress = Array.from(new Set([finalAddr, ...existingPhr]));
+        if (res && res.healthIdNumber && !profile.ABHANumber && !profile.healthIdNumber) {
+            profile.healthIdNumber = res.healthIdNumber;
+        }
+        await AbdmTxn.updateOne({ _id: txn._id }, { $set: { 'meta.verifiedAbdmProfile': profile } });
+
+        return {
+            success: true,
+            txnId: (res && res.txnId) || txn.txnId,
+            preferredAbhaAddress: finalAddr,
+            maskedAbhaAddress: this.maskAbhaAddress(finalAddr),
+            maskedAbhaNumber: (profile.ABHANumber || profile.healthIdNumber) ? this.maskAbhaNumber(profile.ABHANumber || profile.healthIdNumber) : null,
+            abhaAddressList: profile.phrAddress,
+            message: 'Preferred ABHA address created for pre-registration session',
+        };
+    }
+
+    async startPreRegSecondaryMobileOtp(hospitalId, userId, { sessionId, txnId = null, mobile } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        const cleanMobile = this._assertValidMobileInput(mobile);
+        const { hospital, txn, cleanSessionId } = await this._resolveVerifiedPreRegTxn(hospitalId, sessionId, { flow: 'ENROL', txnId });
+        const latestTxn = await this._assertCanSendOtp({ hospitalId: hospital._id, sessionId: cleanSessionId, flow: 'ENROL_MOBILE' });
+        const reservation = await this._acquireOtpSendSlot({
+            hospitalId: hospital._id,
+            flow: 'ENROL_MOBILE',
+            sessionId: cleanSessionId,
+            syncTxnLastSentAt: (latestTxn && latestTxn.status !== 'VERIFIED' && latestTxn.status !== 'CONSUMED') ? latestTxn.lastOtpSentAt : null,
+        });
+        let r;
+        try {
+            r = await client.requestEnrolMobileOtp({ txnId: txn.txnId, mobile: cleanMobile });
+        } catch (err) {
+            await this._rollbackOtpSendSlot(reservation);
+            throw err;
+        }
+        try {
+            await this.bindTxn({
+                txnId: r.txnId,
+                flow: 'ENROL_MOBILE',
+                hospitalId: hospital._id,
+                patientId: null,
+                patientModel: hospital.clinicType === 'clinic' ? 'ClinicPatient' : 'User',
+                clinicType: hospital.clinicType || 'hospital',
+                sessionId: cleanSessionId,
+                userId,
+                meta: { preReg: true, parentTxnId: txn.txnId, targetMobile: cleanMobile, mobileMask: this.maskMobile(cleanMobile) },
+                resendCount: reservation.newResendCount,
+            });
+            await this._finalizeOtpSendSlot(reservation, r.txnId);
+        } catch (err) {
+            await this._rollbackOtpSendSlot(reservation);
+            throw err;
+        }
+        return { success: true, configured: true, txnId: r.txnId, message: (r && r.message) || 'Secondary mobile OTP sent' };
+    }
+
+    async verifyPreRegSecondaryMobileOtp(hospitalId, userId, { sessionId, txnId, otp, mobile = null } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        if (!sessionId || !txnId || !otp) throw httpError(400, 'sessionId, txnId and otp are required');
+        const hospital = await this._resolveHospitalOnly(hospitalId);
+        const cleanSessionId = String(sessionId).trim();
+        const claimed = await this.claimTxnForVerify({ txnId, flow: 'ENROL_MOBILE', hospitalId: hospital._id, patientId: null, sessionId: cleanSessionId, userId });
+        const otpStr = String(otp).trim();
+        if (!/^\d{6}$/.test(otpStr)) {
+            const locked = await this._releaseFailedAttempt(claimed);
+            throw httpError(locked ? 429 : 400, locked ? 'Maximum OTP attempts exceeded. Transaction locked.' : 'A valid 6-digit OTP is required');
+        }
+        try {
+            const res = await client.verifyEnrolMobileOtp({ txnId: String(txnId).trim(), otp: otpStr });
+            const verifiedMobile = String(res.mobile || mobile || (claimed.meta && claimed.meta.targetMobile) || '').replace(/\D/g, '').slice(-10) || null;
+            if (verifiedMobile && claimed.meta && claimed.meta.parentTxnId) {
+                await AbdmTxn.updateOne(
+                    { hospitalId: hospital._id, sessionId: cleanSessionId, txnId: claimed.meta.parentTxnId, flow: 'ENROL' },
+                    { $set: { 'meta.verifiedAbdmProfile.mobile': verifiedMobile } }
+                ).catch(() => {});
+            }
+            await this._markTxnVerified(claimed, {});
+            await this._clearOtpQuotaScope({ hospitalId: hospital._id, flow: 'ENROL_MOBILE', sessionId: cleanSessionId, txnId });
+            return { success: true, txnId: res.txnId, maskedMobile: verifiedMobile ? this.maskMobile(verifiedMobile) : null, message: res.message || 'Mobile verified for ABHA enrolment' };
+        } catch (err) {
+            const locked = await this._releaseFailedAttempt(claimed);
+            if (locked) throw httpError(429, 'Too many failed OTP attempts. Transaction temporarily locked.');
+            throw err;
+        }
+    }
+
+    async startPreRegEmailOtp(hospitalId, userId, { sessionId, txnId = null, email } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw httpError(400, 'A valid email address is required');
+        const { hospital, txn, cleanSessionId } = await this._resolveVerifiedPreRegTxn(hospitalId, sessionId, { flow: 'ENROL', txnId });
+        const latestTxn = await this._assertCanSendOtp({ hospitalId: hospital._id, sessionId: cleanSessionId, flow: 'ENROL_EMAIL' });
+        const reservation = await this._acquireOtpSendSlot({
+            hospitalId: hospital._id,
+            flow: 'ENROL_EMAIL',
+            sessionId: cleanSessionId,
+            syncTxnLastSentAt: (latestTxn && latestTxn.status !== 'VERIFIED' && latestTxn.status !== 'CONSUMED') ? latestTxn.lastOtpSentAt : null,
+        });
+        let r;
+        try {
+            r = await client.requestEnrolEmailOtp({ txnId: txn.txnId, email: cleanEmail });
+        } catch (err) {
+            await this._rollbackOtpSendSlot(reservation);
+            throw err;
+        }
+        try {
+            await this.bindTxn({
+                txnId: r.txnId,
+                flow: 'ENROL_EMAIL',
+                hospitalId: hospital._id,
+                patientId: null,
+                patientModel: hospital.clinicType === 'clinic' ? 'ClinicPatient' : 'User',
+                clinicType: hospital.clinicType || 'hospital',
+                sessionId: cleanSessionId,
+                userId,
+                meta: { preReg: true, parentTxnId: txn.txnId, targetEmail: cleanEmail },
+                resendCount: reservation.newResendCount,
+            });
+            await this._finalizeOtpSendSlot(reservation, r.txnId);
+        } catch (err) {
+            await this._rollbackOtpSendSlot(reservation);
+            throw err;
+        }
+        return { success: true, configured: true, txnId: r.txnId, message: (r && r.message) || 'Email verification OTP sent' };
+    }
+
+    async verifyPreRegEmailOtp(hospitalId, userId, { sessionId, txnId, otp, email = null } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        if (!sessionId || !txnId || !otp) throw httpError(400, 'sessionId, txnId and otp are required');
+        const hospital = await this._resolveHospitalOnly(hospitalId);
+        const cleanSessionId = String(sessionId).trim();
+        const claimed = await this.claimTxnForVerify({ txnId, flow: 'ENROL_EMAIL', hospitalId: hospital._id, patientId: null, sessionId: cleanSessionId, userId });
+        const otpStr = String(otp).trim();
+        if (!/^\d{6}$/.test(otpStr)) {
+            const locked = await this._releaseFailedAttempt(claimed);
+            throw httpError(locked ? 429 : 400, locked ? 'Maximum OTP attempts exceeded. Transaction locked.' : 'A valid 6-digit OTP is required');
+        }
+        try {
+            const res = await client.verifyEnrolEmailOtp({ txnId: String(txnId).trim(), otp: otpStr });
+            const verifiedEmail = String(res.email || email || (claimed.meta && claimed.meta.targetEmail) || '').trim().toLowerCase() || null;
+            if (verifiedEmail && claimed.meta && claimed.meta.parentTxnId) {
+                await AbdmTxn.updateOne(
+                    { hospitalId: hospital._id, sessionId: cleanSessionId, txnId: claimed.meta.parentTxnId, flow: 'ENROL' },
+                    { $set: { 'meta.verifiedAbdmProfile.email': verifiedEmail } }
+                ).catch(() => {});
+            }
+            await this._markTxnVerified(claimed, {});
+            await this._clearOtpQuotaScope({ hospitalId: hospital._id, flow: 'ENROL_EMAIL', sessionId: cleanSessionId, txnId });
+            return { success: true, txnId: res.txnId, email: verifiedEmail, message: res.message || 'Email verified for ABHA profile' };
+        } catch (err) {
+            const locked = await this._releaseFailedAttempt(claimed);
+            if (locked) throw httpError(429, 'Too many failed OTP attempts. Transaction temporarily locked.');
+            throw err;
+        }
+    }
+
+    async _executeWithPreRegXToken(hospitalId, sessionId, operationFn) {
+        this._assertEncryptionConfigBeforeVerify({ requireTokenArchival: true });
+        const { txn } = await this._resolveVerifiedPreRegTxn(hospitalId, sessionId);
+        let xToken = null;
+        try {
+            xToken = txn.getTemporaryToken('x');
+        } catch (xErr) {
+            if (!xErr || (xErr.code !== 'ABDM_X_TOKEN_EXPIRED' && xErr.status !== 401)) throw xErr;
+        }
+        if (!xToken) {
+            let rToken = null;
+            try {
+                rToken = txn.getTemporaryToken('r');
+            } catch (rErr) {
+                if (!rErr || (rErr.code !== 'ABDM_R_TOKEN_EXPIRED' && rErr.status !== 401)) throw rErr;
+            }
+            if (!rToken) {
+                const err = httpError(409, 'Pre-registration ABHA session token unavailable. Please re-verify ABHA OTP.');
+                err.code = 'ABHA_REAUTH_REQUIRED';
+                throw err;
+            }
+            const refreshed = await client.refreshProfileToken({ rToken });
+            const nextTokens = refreshed && refreshed.tokens;
+            if (!nextTokens || (!nextTokens.xToken && !nextTokens.token)) {
+                const err = httpError(409, 'Failed to refresh ABHA token. Please re-verify OTP.');
+                err.code = 'ABHA_REAUTH_REQUIRED';
+                throw err;
+            }
+            txn.setTemporaryTokens({
+                ...nextTokens,
+                rToken: nextTokens.rToken || nextTokens.refreshToken || rToken,
+                preserveExistingRExpiry: !(nextTokens.rToken || nextTokens.refreshToken),
+            });
+            await txn.save().catch(() => {});
+            xToken = txn.getTemporaryToken('x');
+        }
+        return operationFn(xToken, txn);
+    }
+
+    async getPreRegAbhaCard(hospitalId, sessionId, { format = 'auto' } = {}) {
+        if (!client.isConfigured()) return notConfigured();
+        const media = await this._executeWithPreRegXToken(hospitalId, sessionId, async (xToken, txn) => {
+            if (txn.flow === 'LOGIN_PHR') return client.getPhrCard({ xToken, format });
+            try {
+                return await client.getAbhaCard({ xToken, format });
+            } catch (cardErr) {
+                if (cardErr.status === 404 || cardErr.status === 405 || cardErr.status === 406) {
+                    return client.downloadAbhaCard({ xToken });
+                }
+                throw cardErr;
+            }
+        });
+        return this._resolveMediaFileMeta(media, 'card');
+    }
+
+    async getPreRegAbhaQr(hospitalId, sessionId) {
+        if (!client.isConfigured()) return notConfigured();
+        const media = await this._executeWithPreRegXToken(hospitalId, sessionId, (xToken, txn) =>
+            txn.flow === 'LOGIN_PHR' ? client.getPhrQrCode({ xToken }) : client.getQrCode({ xToken })
+        );
+        return this._resolveMediaFileMeta(media, 'qr');
+    }
+
+    async validatePreRegSessionBeforeRegistration({ hospitalId, sessionId, existingPatientId = null }) {
+        const cleanSessionId = String(sessionId || '').trim();
+        if (!cleanSessionId || !hospitalId) return { valid: true, skipped: true };
+        const txn = await AbdmTxn.findOne({
+            hospitalId,
+            sessionId: cleanSessionId,
+            status: 'VERIFIED',
+            'meta.preRegFinalized': { $ne: true },
+        }).sort({ verifiedAt: -1, createdAt: -1 }).lean();
+        if (!txn || !txn.meta || !txn.meta.verifiedAbdmProfile) return { valid: true, notFound: true };
+
+        const f = identityService.extractAbdmProfileFields(txn.meta.verifiedAbdmProfile);
+        const dupOr = [];
+        if (f.abhaNumber) dupOr.push({ 'abdm.abhaNumber': f.abhaNumber });
+        if (f.abhaAddress) dupOr.push({ 'abdm.abhaAddress': f.abhaAddress });
+        if (!dupOr.length) return { valid: true };
+
+        const hospital = await Hospital.findById(hospitalId).select('clinicType').lean().catch(() => null);
+        const dupFilter = existingPatientId ? { _id: { $ne: existingPatientId }, $or: dupOr } : { $or: dupOr };
+        const existingDoc = hospital && hospital.clinicType === 'clinic'
+            ? await ClinicPatient.findOne({ clinicId: hospitalId, isActive: { $ne: false }, ...dupFilter }).select('_id name patientUid abdm').lean()
+            : await User.findOne({ hospitalId, ...dupFilter }).select('_id name patientId mrn abdm').lean();
+        if (existingDoc) {
+            const err = httpError(409, `This ABHA is already linked in this facility to patient ${existingDoc.name} (${existingDoc.patientUid || existingDoc.patientId || existingDoc.mrn || existingDoc._id}). Please select the existing patient instead of creating a duplicate.`);
+            err.code = 'ABHA_ALREADY_LINKED_IN_FACILITY';
+            err.existingPatient = {
+                _id: existingDoc._id,
+                name: existingDoc.name,
+                mrn: existingDoc.patientUid || existingDoc.patientId || existingDoc.mrn || 'N/A',
+                patientType: hospital && hospital.clinicType === 'clinic' ? 'clinic' : 'hospital',
+            };
+            throw err;
+        }
+        return { valid: true, abhaFields: f };
     }
 
     async finalizePreRegAbhaLink({ hospitalId, patient, patientModel, sessionId, userId = null }) {
@@ -3490,6 +4491,21 @@ class AbhaService {
                     },
                 }
             );
+            await this._archiveVerifiedTokensToVault({
+                hospitalId,
+                patientId: patient._id,
+                patientModel: patientModel || 'User',
+                flow: txn.flow,
+                txnId: txn.txnId,
+                encryptedSnapshot: {
+                    encryptedXToken: txn.encryptedXToken,
+                    xTokenExpiresAt: txn.xTokenExpiresAt,
+                    encryptedRToken: txn.encryptedRToken,
+                    rTokenExpiresAt: txn.rTokenExpiresAt,
+                    encryptedTToken: txn.encryptedTToken,
+                    tokenScope: txn.tokenScope,
+                },
+            }).catch(() => {});
 
             return { linked: true, status: 'MATCHED', abha };
         } catch (err) {
@@ -3578,20 +4594,32 @@ class AbhaService {
             identityDecision = 'MANUAL_REVIEW';
         }
 
+        const now = new Date();
         const f = identityService.extractAbdmProfileFields(profile);
         const name = f.name || profile.name || [profile.firstName, profile.middleName, profile.lastName].filter(Boolean).join(' ') || null;
         const yobMatch = String(profile.yearOfBirth || profile.dob || '').match(/(19|20)\d{2}/);
         const g = f.gender || (profile.gender ? String(profile.gender).trim()[0].toUpperCase() : null);
 
-        const now = new Date();
         const update = {
             abhaNumber,
             abhaAddress,
+            preferredAbhaAddress: abhaAddress,
+            ...(Array.isArray(f.abhaAddressList) && f.abhaAddressList.length ? { abhaAddressList: f.abhaAddressList } : {}),
             abhaName: name,
             abhaGender: g,
             abhaYearOfBirth: f.yob || (yobMatch ? Number(yobMatch[0]) : null),
+            dayOfBirth: f.dayOfBirth || null,
+            monthOfBirth: f.monthOfBirth || null,
             fullDob: f.isoDob || null,
             abhaMobile: f.mobile || null,
+            abhaEmail: f.email || null,
+            abhaAddressText: f.address || null,
+            stateName: f.stateName || null,
+            districtName: f.districtName || null,
+            pincode: f.pincode || null,
+            abhaStatus: f.abhaStatus || 'ACTIVE',
+            mobileVerified: Boolean(f.mobile || isEnrolmentNew),
+            emailVerified: Boolean(f.email),
             kycVerified: Boolean(profile.kycVerified),
             isVerified: true,
             verifiedAt: now,
@@ -3606,12 +4634,19 @@ class AbhaService {
             reviewedBy: reviewedBy || null,
             reviewedAt: reviewedAt || null,
         };
+        const previousAbdm = this._clonePatientAbdmSnapshot(patient);
         patient.abdm = update;
         await patient.save();
 
         // Sync tenant DB copy only for multi-tenant Hospital patients (User model), never ClinicPatient
         // and only when MongoDB is actually connected (avoids 15s Atlas timeout during disconnected unit tests).
-        await this._syncTenantUserAbdm(patient, resolvedModel, update);
+        try {
+            await this._syncTenantUserAbdm(patient, resolvedModel, update);
+        } catch (syncErr) {
+            patient.abdm = previousAbdm;
+            await patient.save().catch(() => {});
+            throw syncErr;
+        }
 
         return {
             status: 'Verified',

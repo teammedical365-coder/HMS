@@ -56,8 +56,24 @@ const AbdmConsentBlock = ({
                         onChange={(e) => onLanguageChange(e.target.value)}
                         aria-label="Consent language"
                     >
-                        <option value="en">English</option>
-                        <option value="hi">हिन्दी (Hindi)</option>
+                        {[
+                            { code: 'en', label: 'English' },
+                            { code: 'hi', label: 'हिन्दी (Hindi)' },
+                            { code: 'bn', label: 'বাংলা (Bengali)' },
+                            { code: 'ta', label: 'தமிழ் (Tamil)' },
+                            { code: 'te', label: 'తెలుగు (Telugu)' },
+                            { code: 'mr', label: 'मराठी (Marathi)' },
+                            { code: 'gu', label: 'ગુજરાતી (Gujarati)' },
+                            { code: 'kn', label: 'ಕನ್ನಡ (Kannada)' },
+                            { code: 'ml', label: 'മലയാളം (Malayalam)' },
+                            { code: 'pa', label: 'ਪੰਜਾਬੀ (Punjabi)' },
+                            { code: 'or', label: 'ଓଡ଼ିଆ (Odia)' },
+                            { code: 'as', label: 'অসমীয়া (Assamese)' },
+                        ]
+                            .filter((item) => !Array.isArray(consentTemplate?.supportedLanguages) || consentTemplate.supportedLanguages.includes(item.code))
+                            .map((item) => (
+                                <option key={item.code} value={item.code}>{item.label}</option>
+                            ))}
                     </select>
                 )}
             </div>

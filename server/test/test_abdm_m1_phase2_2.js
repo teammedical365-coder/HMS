@@ -555,11 +555,13 @@ async function main() {
             { role: 'doctor', hospitalId: 'h1' },
             { role: 'clinic doctor', hospitalId: 'c1' },
             { role: 'hospitaladmin', hospitalId: 'h1' },
+            { role: 'clinicadmin', hospitalId: 'c1' },
             { role: 'receptionist', hospitalId: 'h1' },
             { role: 'nurse', hospitalId: 'h1' },
             { role: 'patient', hospitalId: 'h1' },
             { role: 'admin', permissions: ['admin_manage_roles'], hospitalId: 'h1' },
             { _roleData: { name: 'Custom Triage', permissions: ['visit_intake'] }, hospitalId: 'h1' },
+            { _roleData: { name: 'Clinical Officer', permissions: ['clinical_manage'] }, hospitalId: 'h1' },
             { role: 'superadmin' },
         ];
         for (const u of authorizedUsers) {
@@ -622,14 +624,15 @@ async function main() {
         };
 
         let activeRoleName = 'doctor';
+        let activeRolePerms = [];
         let activeHospId = hospId;
         try {
             TokenBlacklist.exists = async () => null;
             Session.findOne = () => ({ lean: async () => ({ isActive: true }) });
             User.updateOne = () => Promise.resolve({ modifiedCount: 0 });
             Role.findById = () => ({
-                select: () => ({ lean: async () => ({ _id: roleDocId, name: activeRoleName, permissions: [], hospitalId: null }) }),
-                lean: async () => ({ _id: roleDocId, name: activeRoleName, permissions: [], hospitalId: null }),
+                select: () => ({ lean: async () => ({ _id: roleDocId, name: activeRoleName, permissions: activeRolePerms, hospitalId: null }) }),
+                lean: async () => ({ _id: roleDocId, name: activeRoleName, permissions: activeRolePerms, hospitalId: null }),
             });
             Role.findOne = () => ({ select: () => ({ lean: async () => null }), lean: async () => null });
             User.findById = () => ({
@@ -689,6 +692,21 @@ async function main() {
                 const clinLabTok = jwt.sign({ userId: String(actorId), role: roleDocId, hospitalId: String(clinicId), tv: 0, jti: 'rbac-clin-lab' }, EPHEMERAL_JWT_SECRET);
                 const rClinDeny = await axios.get(`${base}/api/abdm/abha/status/${clinicPatId}`, { headers: { Authorization: `Bearer ${clinLabTok}` }, validateStatus: () => true });
                 assert.strictEqual(rClinDeny.status, 403);
+
+                // Authorized clinicadmin & clinical_manage custom permission -> 200
+                activeHospId = clinicId;
+                activeRoleName = 'clinicadmin';
+                activeRolePerms = [];
+                const clinAdminTok = jwt.sign({ userId: String(actorId), role: roleDocId, hospitalId: String(clinicId), tv: 0, jti: 'rbac-clin-admin' }, EPHEMERAL_JWT_SECRET);
+                const rClinAdmin = await axios.get(`${base}/api/abdm/abha/status/${clinicPatId}`, { headers: { Authorization: `Bearer ${clinAdminTok}` }, validateStatus: () => true });
+                assert.strictEqual(rClinAdmin.status, 200);
+
+                activeHospId = hospId;
+                activeRoleName = 'custom clinical';
+                activeRolePerms = ['clinical_manage'];
+                const customClinTok = jwt.sign({ userId: String(actorId), role: roleDocId, hospitalId: String(hospId), tv: 0, jti: 'rbac-custom-clin' }, EPHEMERAL_JWT_SECRET);
+                const rCustomClin = await axios.get(`${base}/api/abdm/abha/status/${hospPatId}`, { headers: { Authorization: `Bearer ${customClinTok}` }, validateStatus: () => true });
+                assert.strictEqual(rCustomClin.status, 200);
             } finally {
                 await new Promise((resolve) => srv.close(resolve));
             }

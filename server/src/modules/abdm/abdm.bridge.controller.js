@@ -5,11 +5,40 @@ const fail = (res, err) => {
     const body = { success: false, message: err.message || 'ABDM bridge request failed' };
     if (err && err.code) body.code = err.code;
     if (err && err.abdmCode) body.abdmCode = err.abdmCode;
+    if (err && err.gatewayStatus !== undefined) body.gatewayStatus = err.gatewayStatus;
+    if (err && err.gatewayResponse !== undefined) body.gatewayResponse = err.gatewayResponse;
+    if (err && err.hipId !== undefined) body.hipId = err.hipId;
+    if (err && err.hiuId !== undefined) body.hiuId = err.hiuId;
+    if (err && err.mappingPreserved) body.mappingPreserved = true;
     return res.status(err.status || 500).json(body);
 };
 
-exports.getConfig = async (req, res) => { try { res.json(await svc.getBridgeConfig()); } catch (e) { fail(res, e); } };
-exports.getReadiness = async (req, res) => { try { res.json(await svc.getPlatformReadiness()); } catch (e) { fail(res, e); } };
+function buildActorMeta(user) {
+    if (!user) return { actorRole: 'superadmin', actorName: null, actorEmail: null };
+    const actorRole = ((user._roleData && user._roleData.name) || user.role) || 'superadmin';
+    const actorName = String(user.name || user.fullName || user.email || '').trim() || null;
+    const actorEmail = String(user.email || '').trim() || null;
+    return { actorRole, actorName, actorEmail };
+}
+
+exports.getConfig = async (req, res) => { try { res.json(await svc.getBridgeConfig({ hospitalId: req.query?.hospitalId || null })); } catch (e) { fail(res, e); } };
+exports.getReadiness = async (req, res) => { try { res.json(await svc.getPlatformReadiness({ hospitalId: req.query?.hospitalId || null })); } catch (e) { fail(res, e); } };
+exports.listFacilities = async (req, res) => {
+    try {
+        res.json(await svc.listBridgeFacilities({
+            search: req.query?.search,
+            clinicType: req.query?.clinicType,
+            registrationStatus: req.query?.registrationStatus,
+            includeInactive: req.query?.includeInactive === 'true',
+            limit: req.query?.limit,
+        }));
+    } catch (e) { fail(res, e); }
+};
+exports.getHospitalStatusForPlatform = async (req, res) => {
+    try {
+        res.json(await svc.getHospitalStatus(req.params.hospitalId));
+    } catch (e) { fail(res, e); }
+};
 
 // The URL is taken ONLY from ABDM_BRIDGE_URL. Any body value is ignored on purpose.
 exports.registerUrl = async (req, res) => {
@@ -27,9 +56,35 @@ exports.probe = async (req, res) => {
     } catch (e) { fail(res, e); }
 };
 
+exports.saveHospitalMapping = async (req, res) => {
+    try {
+        res.json(await svc.saveHospitalHipMapping(
+            req.params.hospitalId,
+            req.body || {},
+            req.user && req.user._id,
+            buildActorMeta(req.user)
+        ));
+    } catch (e) { fail(res, e); }
+};
+
 exports.registerHospital = async (req, res) => {
     try {
-        res.json(await svc.registerHospitalHip(req.params.hospitalId, req.body || {}, req.user && req.user._id));
+        res.json(await svc.registerHospitalHip(
+            req.params.hospitalId,
+            req.body || {},
+            req.user && req.user._id,
+            buildActorMeta(req.user)
+        ));
+    } catch (e) { fail(res, e); }
+};
+
+exports.verifyHospital = async (req, res) => {
+    try {
+        res.json(await svc.verifyHospitalHip(
+            req.params.hospitalId,
+            req.user && req.user._id,
+            buildActorMeta(req.user)
+        ));
     } catch (e) { fail(res, e); }
 };
 

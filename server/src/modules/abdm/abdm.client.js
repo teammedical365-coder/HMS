@@ -559,9 +559,20 @@ class AbdmClient {
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
     }
 
-    async getAbhaCard({ xToken }) {
+    async getAbhaCard({ xToken, format = 'auto' }) {
+        const fmt = String(format || 'auto').toLowerCase();
+        if (fmt === 'pdf') {
+            try {
+                return await this.downloadAbhaCard({ xToken });
+            } catch (err) {
+                if (![404, 405, 406, 415].includes(err && err.status)) throw err;
+            }
+        }
+        const acceptHeader = fmt === 'png'
+            ? 'image/png, application/pdf, application/json, */*'
+            : 'application/pdf, image/png, application/json, */*';
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/abha-card`, {
-            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: acceptHeader },
             responseType: 'arraybuffer',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
@@ -569,10 +580,10 @@ class AbdmClient {
 
     async downloadAbhaCard({ xToken }) {
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/download-abha-card`, {
-            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/pdf, application/json, */*' },
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'application/pdf, image/png, application/json, */*' },
             responseType: 'arraybuffer',
         });
-        return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
+        return { buffer: Buffer.from(data), contentType: contentType || 'application/pdf', requestId };
     }
 
     async refreshProfileToken({ rToken }) {
@@ -660,9 +671,13 @@ class AbdmClient {
         return { profile: data || null, requestId };
     }
 
-    async getPhrCard({ xToken }) {
+    async getPhrCard({ xToken, format = 'auto' }) {
+        const fmt = String(format || 'auto').toLowerCase();
+        const acceptHeader = fmt === 'png'
+            ? 'image/png, application/pdf, application/json, */*'
+            : 'application/pdf, image/png, application/json, */*';
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha/phr-card`, {
-            extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
+            extraHeaders: { 'X-token': formatBearer(xToken), Accept: acceptHeader },
             responseType: 'arraybuffer',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
@@ -696,22 +711,102 @@ class AbdmClient {
         return { status: res.status, data: res.data || null };
     }
 
-    /** Sandbox facility (HIP) registration. In production, link the facility via HFR instead. */
+    /** Sandbox facility (HIP/HIU) registration. In production, link the facility via HFR instead. */
     async addUpdateServices(services) {
-        const body = (Array.isArray(services) ? services : [services]).map((s) => ({
-            id: String(s.id).trim(),
-            name: String(s.name).trim(),
-            type: String(s.type || 'HIP').toUpperCase(),
-            active: s.active !== false,
-            alias: Array.isArray(s.alias) ? s.alias : [String(s.alias || s.name)],
-        }));
+        if (!config.servicesUrl || typeof config.servicesUrl !== 'string') {
+            const err = new Error('ABDM_SERVICES_URL is not configured');
+            err.status = 400;
+            err.abdmCode = 'ABDM_SERVICES_URL_MISSING';
+            throw err;
+        }
+        const isLocalTestEndpoint = process.env.NODE_ENV === 'test' && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(config.servicesUrl);
+        if (!/^https:\/\//i.test(config.servicesUrl) && !isLocalTestEndpoint) {
+            const err = new Error('ABDM_SERVICES_URL must be a valid HTTPS URL');
+            err.status = 400;
+            err.abdmCode = 'ABDM_SERVICES_URL_INVALID';
+            throw err;
+        }
+        if (config.env === 'production' && /\/devservice\//i.test(config.servicesUrl)) {
+            const err = new Error('Sandbox /devservice/v1/bridges/addUpdateServices cannot be used in production; link facility HIP/HIU via official ABDM HFR portal.');
+            err.status = 400;
+            err.abdmCode = 'ABDM_PRODUCTION_HFR_REQUIRED';
+            throw err;
+        }
+
+        const rawList = Array.isArray(services) ? services : [services];
+        if (!rawList.length) {
+            const err = new Error('At least one facility service entry is required for ABDM Bridge registration');
+            err.status = 400;
+            err.abdmCode = 'ABDM_BRIDGE_INVALID_PAYLOAD';
+            throw err;
+        }
+
+        const body = rawList.map((s, idx) => {
+            if (!s || typeof s !== 'object') {
+                const err = new Error(`Invalid bridge service payload at index ${idx}`);
+                err.status = 400;
+                err.abdmCode = 'ABDM_BRIDGE_INVALID_PAYLOAD';
+                throw err;
+            }
+            const id = s.id !== undefined && s.id !== null ? String(s.id).trim() : '';
+            const name = s.name !== undefined && s.name !== null ? String(s.name).trim() : '';
+            const type = String(s.type || 'HIP').trim().toUpperCase();
+            if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
+                const err = new Error(`Invalid ABDM service ID "${id}" at index ${idx}; expected 3-64 alphanumeric/underscore/hyphen characters`);
+                err.status = 400;
+                err.abdmCode = 'ABDM_BRIDGE_INVALID_SERVICE_ID';
+                throw err;
+            }
+            if (!name || name.length < 2 || name.length > 200) {
+                const err = new Error(`Facility name (2-200 characters) is required for ABDM service ${id}`);
+                err.status = 400;
+                err.abdmCode = 'ABDM_BRIDGE_INVALID_SERVICE_NAME';
+                throw err;
+            }
+            if (!['HIP', 'HIU'].includes(type)) {
+                const err = new Error(`Unsupported ABDM service type "${type}" for ${id}; expected HIP or HIU`);
+                err.status = 400;
+                err.abdmCode = 'ABDM_BRIDGE_INVALID_SERVICE_TYPE';
+                throw err;
+            }
+            let aliasList = [];
+            if (Array.isArray(s.alias)) {
+                aliasList = s.alias.map((a) => String(a || '').trim()).filter(Boolean).slice(0, 10);
+            } else if (typeof s.alias === 'string' && s.alias.trim()) {
+                aliasList = [s.alias.trim()];
+            }
+            if (!aliasList.length) {
+                aliasList = [name];
+            }
+            return {
+                id,
+                name,
+                type,
+                active: s.active !== false,
+                alias: aliasList,
+            };
+        });
+
+        let usedMethod = 'PUT';
         try {
             const res = await this.call('put', config.servicesUrl, { body });
-            return { status: res.status, services: body };
+            if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+                const embeddedErr = res.data.error || (String(res.data.status || '').toUpperCase() === 'FAILED' ? res.data : null);
+                if (embeddedErr) {
+                    const msg = (embeddedErr.message || res.data.message || 'ABDM Bridge service update rejected by Gateway');
+                    const err = new Error(String(msg));
+                    err.status = 400;
+                    err.abdmCode = embeddedErr.code ? String(embeddedErr.code) : 'ABDM_BRIDGE_REJECTED';
+                    err.responseData = res.data;
+                    throw err;
+                }
+            }
+            return { status: res.status, method: usedMethod, services: body, data: res.data || null };
         } catch (err) {
             if (err.status === 405) {
+                usedMethod = 'POST';
                 const res = await this.call('post', config.servicesUrl, { body });
-                return { status: res.status, services: body };
+                return { status: res.status, method: usedMethod, services: body, data: res.data || null };
             }
             throw err;
         }

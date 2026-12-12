@@ -13,9 +13,9 @@
  *   - Old caches are automatically purged upon activation.
  */
 
-const CACHE_NAME = 'hms-shell-v4';
-const STATIC_CACHE = 'hms-static-v4';
-const FONT_CACHE = 'hms-fonts-v4';
+const CACHE_NAME = 'hms-shell-v5';
+const STATIC_CACHE = 'hms-static-v5';
+const FONT_CACHE = 'hms-fonts-v5';
 
 const hostname = self.location.hostname;
 const port = self.location.port;
@@ -116,8 +116,8 @@ if (isLocalDev) {
       return;
     }
 
-    // ── API calls: Bypass SW completely (Axios + IndexedDB handles offline queueing) ──
-    if (url.pathname.startsWith('/api/')) {
+    // ── API & Socket.IO calls: Bypass SW completely (Axios + IndexedDB / socket handles transport) ──
+    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/socket.io/')) {
       return;
     }
 
@@ -161,7 +161,7 @@ if (isLocalDev) {
                 }
                 return response;
               })
-              .catch(() => cached);
+              .catch(() => cached || new Response('', { status: 408, statusText: 'Offline' }));
             return cached || fetched;
           });
         })
@@ -181,7 +181,7 @@ if (isLocalDev) {
                 }
                 return response;
               })
-              .catch(() => cached);
+              .catch(() => cached || new Response('', { status: 408, statusText: 'Offline' }));
             return cached || fetched;
           });
         })
@@ -189,7 +189,10 @@ if (isLocalDev) {
       return;
     }
 
-    // ── Static assets (/assets/*.js, /assets/*.css, images, manifest): Cache-First ──
+    // ── Static assets (/assets/*.js, /assets/*.css, images, manifest): Same-origin Cache-First only ──
+    if (url.origin !== self.location.origin) {
+      return;
+    }
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) {

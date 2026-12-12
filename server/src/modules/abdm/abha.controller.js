@@ -11,12 +11,12 @@ const DENIED_ROLE_COMPACTS = new Set([
 ]);
 
 const ALLOWED_STAFF_ROLE_COMPACTS = new Set([
-    'hospitaladmin', 'doctor', 'clinicdoctor', 'resident', 'residentdoctor',
+    'hospitaladmin', 'clinicadmin', 'doctor', 'clinicdoctor', 'resident', 'residentdoctor',
     'reception', 'receptionist', 'nurse', 'staffnurse', 'headnurse'
 ]);
 
 const CUSTOM_ABHA_PERMISSIONS = [
-    'abdm_manage', 'abha_manage', 'visit_intake', 'visit_diagnose', 'appointment_manage'
+    'abdm_manage', 'abha_manage', 'clinical_manage', 'visit_intake', 'visit_diagnose', 'appointment_manage'
 ];
 
 function resolveNormalizedRole(user) {
@@ -73,7 +73,7 @@ async function runAbhaAccessCheck(
     req,
     res,
     next,
-    { requirePatientId = true, allowPatientWithoutTarget = false, allowPlatformAdminWithoutHospital = false } = {}
+    { requirePatientId = true, allowPatientWithoutTarget = false, allowPlatformAdminWithoutHospital = false, denyPatient = false } = {}
 ) {
     try {
         if (!req.user) {
@@ -111,6 +111,14 @@ async function runAbhaAccessCheck(
         // Reject platform-admin impersonation via hospital-scoped custom role names
         if (role === 'superadmin' || role === 'centraladmin') {
             return res.status(403).json({ success: false, message: 'Invalid tenant role configuration' });
+        }
+
+        // Reject patient self-portal role on facility staff-only routes (lookup, searches, reviews, audit mappings)
+        if (roleCompact === 'patient' && denyPatient) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied: Facility staff authorization required for this ABHA operation'
+            });
         }
 
         // 2. Authorized patient self-access only
@@ -188,6 +196,9 @@ exports.authorizeAbhaAccess = (req, res, next) =>
 exports.authorizeAbhaFacilityAccess = (req, res, next) =>
     runAbhaAccessCheck(req, res, next, { requirePatientId: false });
 
+exports.authorizeAbhaFacilityStaffOnly = (req, res, next) =>
+    runAbhaAccessCheck(req, res, next, { requirePatientId: false, denyPatient: true });
+
 exports.authorizeAbhaTemplateAccess = (req, res, next) =>
     runAbhaAccessCheck(req, res, next, { requirePatientId: false, allowPatientWithoutTarget: true });
 
@@ -249,6 +260,7 @@ const send = (_unused, fn) => async (req, res2) => {
         if (err.reasons) payload.reasons = err.reasons;
         if (err.reviewId) payload.reviewId = err.reviewId;
         if (err.comparison) payload.comparison = err.comparison;
+        if (err.existingPatient) payload.existingPatient = err.existingPatient;
         return res2.status(status).json(payload);
     }
 };
@@ -278,6 +290,7 @@ const hId = (req) => req.effectiveHospitalId || effectiveHospitalId(req);
 const uId = (req) => (req.user && (req.user._id || req.user.id || req.user.userId)) || null;
 
 exports.getStatus = send(null, (req) => abhaService.getStatus(hId(req), req.params.patientId));
+exports.getProfile = send(null, (req) => abhaService.getLiveAbhaProfile(hId(req), req.params.patientId));
 
 exports.getConsentTemplate = send(null, (req) => abhaService.getConsentTemplate({ language: req.query.language }));
 
@@ -351,17 +364,25 @@ exports.startCreateMobile = send(null, (req) => abhaService.startCreateSecondary
     hId(req), req.body.patientId, uId(req),
     { txnId: req.body.txnId, mobile: req.body.mobile }));
 
+exports.resendCreateMobile = send(null, (req) => abhaService.resendCreateSecondaryMobileOtp(
+    hId(req), req.body.patientId, uId(req),
+    { txnId: req.body.txnId, mobile: req.body.mobile }));
+
 exports.verifyCreateMobile = send(null, (req) => abhaService.verifyCreateSecondaryMobileOtp(
     hId(req), req.body.patientId, uId(req),
-    { txnId: req.body.txnId, otp: req.body.otp }));
+    { txnId: req.body.txnId, otp: req.body.otp, mobile: req.body.mobile }));
 
 exports.startCreateEmail = send(null, (req) => abhaService.startCreateEmailOtp(
     hId(req), req.body.patientId, uId(req),
     { txnId: req.body.txnId, email: req.body.email }));
 
+exports.resendCreateEmail = send(null, (req) => abhaService.resendCreateEmailOtp(
+    hId(req), req.body.patientId, uId(req),
+    { txnId: req.body.txnId, email: req.body.email }));
+
 exports.verifyCreateEmail = send(null, (req) => abhaService.verifyCreateEmailOtp(
     hId(req), req.body.patientId, uId(req),
-    { txnId: req.body.txnId, otp: req.body.otp }));
+    { txnId: req.body.txnId, otp: req.body.otp, email: req.body.email }));
 
 exports.getCreateSuggestions = send(null, (req) => abhaService.getCreateAddressSuggestions(
     hId(req), req.params.patientId, { txnId: req.query.txnId }));
@@ -400,7 +421,7 @@ exports.searchMobile = send(null, (req) => abhaService.searchMobileAccounts(
 
 exports.startFindMobile = send(null, (req) => abhaService.startFindMobileOtp(
     hId(req), req.body.patientId, uId(req),
-    { txnId: req.body.txnId, index: req.body.index }));
+    { txnId: req.body.txnId, index: req.body.index, consentAgreementId: req.body.consentRecordId }));
 
 exports.resendFindMobile = send(null, (req) => abhaService.resendFindMobileOtp(
     hId(req), req.body.patientId, uId(req),
@@ -432,13 +453,17 @@ exports.verifyAadhaarLogin = send(null, (req) => abhaService.verifyAadhaarLogin(
 
 exports.startUpdateMobile = send(null, (req) => abhaService.startUpdateMobileOtp(
     hId(req), req.body.patientId, uId(req),
-    { mobile: req.body.mobile }));
+    { mobile: req.body.mobile, consentAgreementId: req.body.consentRecordId }));
+
+exports.resendUpdateMobile = send(null, (req) => abhaService.resendUpdateMobileOtp(
+    hId(req), req.body.patientId, uId(req),
+    { txnId: req.body.txnId, mobile: req.body.mobile }));
 
 exports.verifyUpdateMobile = send(null, (req) => abhaService.verifyUpdateMobileOtp(
     hId(req), req.body.patientId, uId(req),
-    { txnId: req.body.txnId, otp: req.body.otp }));
+    { txnId: req.body.txnId, otp: req.body.otp, mobile: req.body.mobile }));
 
-exports.getAbhaCard = sendMedia((req) => abhaService.getPatientAbhaCard(hId(req), req.params.patientId));
+exports.getAbhaCard = sendMedia((req) => abhaService.getPatientAbhaCard(hId(req), req.params.patientId, { format: req.query.format || 'auto' }));
 exports.getAbhaQr = sendMedia((req) => abhaService.getPatientAbhaQr(hId(req), req.params.patientId));
 
 exports.lookupPatient = send(null, (req) => abhaService.lookupPatientByAbha(
@@ -456,6 +481,16 @@ exports.unlinkAbha = send(null, (req) => abhaService.unlinkAbha(
 exports.startPreReg = send(null, (req) => abhaService.initiatePreRegAbha(hId(req), uId(req), req.body));
 exports.resendPreReg = send(null, (req) => abhaService.resendPreRegAbha(hId(req), uId(req), req.body));
 exports.verifyPreReg = send(null, (req) => abhaService.verifyPreRegAbha(hId(req), uId(req), req.body));
+exports.getPreRegSuggestions = send(null, (req) => abhaService.getPreRegAddressSuggestions(
+    hId(req), { sessionId: req.query.sessionId, txnId: req.query.txnId }));
+exports.createPreRegAbhaAddress = send(null, (req) => abhaService.createPreRegAbhaAddress(
+    hId(req), { sessionId: req.body.sessionId, txnId: req.body.txnId, abhaAddress: req.body.abhaAddress, preferred: req.body.preferred }));
+exports.startPreRegMobile = send(null, (req) => abhaService.startPreRegSecondaryMobileOtp(hId(req), uId(req), req.body));
+exports.verifyPreRegMobile = send(null, (req) => abhaService.verifyPreRegSecondaryMobileOtp(hId(req), uId(req), req.body));
+exports.startPreRegEmail = send(null, (req) => abhaService.startPreRegEmailOtp(hId(req), uId(req), req.body));
+exports.verifyPreRegEmail = send(null, (req) => abhaService.verifyPreRegEmailOtp(hId(req), uId(req), req.body));
+exports.getPreRegCard = sendMedia((req) => abhaService.getPreRegAbhaCard(hId(req), req.params.sessionId || req.query.sessionId, { format: req.query.format || 'auto' }));
+exports.getPreRegQr = sendMedia((req) => abhaService.getPreRegAbhaQr(hId(req), req.params.sessionId || req.query.sessionId));
 
 exports.auditMappings = send(null, (req) => abhaService.auditExistingMappings(hId(req)));
 exports.listReviews = send(null, (req) => abhaService.listManualReviews(hId(req), { status: req.query.status }));

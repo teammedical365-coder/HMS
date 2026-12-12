@@ -57,6 +57,13 @@ async function processInbox(id) {
         // 1. M3 HIU callback processing
         const hiuRoute = HIU_ROUTES.find(([re]) => re.test(doc.path));
         if (hiuRoute) {
+            if (!m3Config.isM3Enabled()) {
+                await AbdmInbox.updateOne(
+                    { _id: doc._id },
+                    { $set: { status: 'FAILED', error: 'ABDM M3 HIU workflows are disabled (ABDM_M3_ENABLED=false)', lockedAt: null } }
+                );
+                return;
+            }
             const hiuHandler = hiuRoute[1];
             const meta = await m3Callbacks[hiuHandler]({
                 hiuId: doc.hiuId || null,
@@ -158,6 +165,20 @@ async function processInbox(id) {
                 payload: doc.payload || {},
             });
 
+            if (m2Meta && m2Meta.handled === false) {
+                const isDeferred = m2Meta.reason === 'PHASE_3_PENDING';
+                await AbdmInbox.updateOne({ _id: doc._id }, {
+                    $set: {
+                        status: isDeferred ? 'FAILED' : 'UNHANDLED',
+                        lockedAt: null,
+                        error: String(m2Meta.reason || 'M2 callback handler declined payload').slice(0, 500),
+                        hospitalId: resolvedHospitalId,
+                        meta: m2Meta,
+                    },
+                });
+                return;
+            }
+
             await AbdmInbox.updateOne({ _id: doc._id }, {
                 $set: {
                     status: 'PROCESSED',
@@ -216,6 +237,43 @@ async function processInbox(id) {
     }
 }
 
+/**
+ * Recover stale PROCESSING locks (including attempt-#5 crash interruptions) and process due inbox callbacks.
+ */
+async function runInboxSweep({ nowMs = Date.now(), staleLockMs = 5 * 60 * 1000, retryDelayMs = 60 * 1000, batchLimit = 25 } = {}) {
+    const staleCutoff = new Date(nowMs - staleLockMs);
+    const retryCutoff = new Date(nowMs - retryDelayMs);
+
+    // 1. Recover interrupted active rows (attempts <= MAX_ATTEMPTS): release lock AND roll back the crashed attempt count
+    await AbdmInbox.updateMany(
+        { status: 'PROCESSING', lockedAt: { $lt: staleCutoff }, attempts: { $gt: 0, $lte: MAX_ATTEMPTS } },
+        {
+            $set: {
+                status: 'FAILED',
+                lockedAt: null,
+                error: 'Recovered stale PROCESSING lock after worker interruption',
+            },
+            $inc: { attempts: -1 },
+        }
+    );
+    // 2. Release locks for any remaining stale PROCESSING rows (0 or > MAX_ATTEMPTS)
+    await AbdmInbox.updateMany(
+        { status: 'PROCESSING', lockedAt: { $lt: staleCutoff } },
+        { $set: { status: 'FAILED', lockedAt: null } }
+    );
+
+    const due = await AbdmInbox.find({
+        attempts: { $lt: MAX_ATTEMPTS },
+        $or: [
+            { status: 'RECEIVED', receivedAt: { $lt: retryCutoff } },
+            { status: 'FAILED', $or: [{ lastAttemptAt: { $lt: retryCutoff } }, { lastAttemptAt: null }] },
+        ],
+    }).select('_id').limit(batchLimit).lean();
+
+    for (const d of due) await processInbox(d._id);
+    return { recoveredAndDueCount: due.length };
+}
+
 /** Call once from server.js after the DB connects. */
 function startInboxWorker({ intervalMs = 30000 } = {}) {
     let running = false;
@@ -223,20 +281,7 @@ function startInboxWorker({ intervalMs = 30000 } = {}) {
         if (running || mongoose.connection.readyState !== 1) return;
         running = true;
         try {
-            const now = Date.now();
-            // free callbacks stuck in PROCESSING (crash mid-flight)
-            await AbdmInbox.updateMany(
-                { status: 'PROCESSING', lockedAt: { $lt: new Date(now - 5 * 60 * 1000) } },
-                { $set: { status: 'FAILED' } }
-            );
-            const due = await AbdmInbox.find({
-                attempts: { $lt: MAX_ATTEMPTS },
-                $or: [
-                    { status: 'RECEIVED', receivedAt: { $lt: new Date(now - 60 * 1000) } },
-                    { status: 'FAILED', lastAttemptAt: { $lt: new Date(now - 60 * 1000) } },
-                ],
-            }).select('_id').limit(25).lean();
-            for (const d of due) await processInbox(d._id);
+            await runInboxSweep({ nowMs: Date.now() });
         } catch (err) {
             console.error('[ABDM] inbox worker error:', err.message);
         } finally {
@@ -247,4 +292,4 @@ function startInboxWorker({ intervalMs = 30000 } = {}) {
     return timer;
 }
 
-module.exports = { processInbox, startInboxWorker, ROUTES, HIU_ROUTES };
+module.exports = { processInbox, runInboxSweep, startInboxWorker, ROUTES, HIU_ROUTES };

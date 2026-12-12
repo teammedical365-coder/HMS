@@ -394,6 +394,24 @@ router.post('/patients', verifyClinicStaff, async (req, res) => {
             }
         }
 
+        // Validate pre-reg ABHA uniqueness BEFORE inserting a brand-new ClinicPatient row
+        if (req.body.abdmPreRegSessionId) {
+            try {
+                const abhaService = require('../modules/abdm/abha.service');
+                await abhaService.validatePreRegSessionBeforeRegistration({
+                    hospitalId: clinicId,
+                    sessionId: req.body.abdmPreRegSessionId,
+                });
+            } catch (preErr) {
+                return res.status(preErr.status || 409).json({
+                    success: false,
+                    code: preErr.code || 'ABHA_ALREADY_LINKED_IN_FACILITY',
+                    existingPatient: preErr.existingPatient || null,
+                    message: preErr.message,
+                });
+            }
+        }
+
         // Clinic-scoped patient UID: e.g. "RAM-001"
         const code  = await getClinicCode(clinicId);
         const count = await ClinicPatient.countDocuments({ clinicId });

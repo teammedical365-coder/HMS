@@ -1,7 +1,7 @@
 'use strict';
 const mongoose = require('mongoose');
 
-const SMS_NOTIFICATION_STATUSES = ['REQUESTED', 'ACKNOWLEDGED', 'FAILED'];
+const SMS_NOTIFICATION_STATUSES = ['REQUESTED', 'ACKNOWLEDGED', 'MOCKED', 'FAILED'];
 
 const hipSmsNotificationSchema = new mongoose.Schema({
     hospitalId: {

@@ -69,8 +69,10 @@ const verifyReceptionAccess = (req, res, next) => {
         return res.status(403).json({ success: false, message: 'Access denied: Lab reception permissions required' });
     }
 
-    // Resolve tenant hospital
-    req.hospitalId = req.user.hospitalId || req.headers['x-hospital-id'] || null;
+    // Resolve tenant hospital (only verified platform admins without hospital scoping may supply x-hospital-id)
+    const compactRole = roleName.replace(/[\s_]+/g, '');
+    const isPlatformAdmin = !user.hospitalId && !(roleData && roleData.hospitalId) && (compactRole === 'superadmin' || compactRole === 'centraladmin');
+    req.hospitalId = user.hospitalId || (isPlatformAdmin ? req.headers['x-hospital-id'] : null) || null;
     next();
 };
 
@@ -232,6 +234,15 @@ router.post('/patients', verifyToken, verifyReceptionAccess, async (req, res) =>
             return res.status(400).json({ success: false, message: 'Mobile number must be exactly 10 digits' });
         }
 
+        const hasPreRegSession = req.body.abdmPreRegSessionId !== undefined && req.body.abdmPreRegSessionId !== null && String(req.body.abdmPreRegSessionId).trim() !== '';
+        let cleanPreRegSessionId = null;
+        if (hasPreRegSession) {
+            if (typeof req.body.abdmPreRegSessionId !== 'string' || !/^[A-Za-z0-9_-]{4,128}$/.test(req.body.abdmPreRegSessionId.trim())) {
+                return res.status(400).json({ success: false, message: 'Invalid pre-registration ABHA session ID format' });
+            }
+            cleanPreRegSessionId = req.body.abdmPreRegSessionId.trim();
+        }
+
         // Derive Age / DOB
         let parsedAge = Number(age);
         let parsedDob = dob ? new Date(dob) : null;
@@ -275,10 +286,28 @@ router.post('/patients', verifyToken, verifyReceptionAccess, async (req, res) =>
 
         await newPatient.save();
 
+        // Optional: Link pre-verified ABHA session cleanly with mandatory tenant & identity verification
+        let abdmLinkResult = null;
+        if (cleanPreRegSessionId && newPatient.hospitalId) {
+            try {
+                const abhaService = require('../modules/abdm/abha.service');
+                abdmLinkResult = await abhaService.finalizePreRegAbhaLink({
+                    hospitalId: newPatient.hospitalId,
+                    patient: newPatient,
+                    patientModel: 'User',
+                    sessionId: cleanPreRegSessionId,
+                    userId: (req.user && (req.user._id || req.user.id)) || null,
+                });
+            } catch (abdmErr) {
+                abdmLinkResult = { linked: false, status: 'FAILED', message: abdmErr.message };
+            }
+        }
+
         res.status(201).json({
             success: true,
             message: 'Patient registered successfully',
-            patient: newPatient
+            patient: newPatient,
+            abdmLinkResult,
         });
     } catch (err) {
         console.error('Patient registration error:', err);
@@ -356,10 +385,32 @@ router.put('/patients/:id', verifyToken, verifyReceptionAccess, async (req, res)
 
         await patient.save();
 
+        let abdmLinkResult = null;
+        const hasPreRegSession = req.body.abdmPreRegSessionId !== undefined && req.body.abdmPreRegSessionId !== null && String(req.body.abdmPreRegSessionId).trim() !== '';
+        if (hasPreRegSession) {
+            if (typeof req.body.abdmPreRegSessionId !== 'string' || !/^[A-Za-z0-9_-]{4,128}$/.test(req.body.abdmPreRegSessionId.trim())) {
+                return res.status(400).json({ success: false, message: 'Invalid pre-registration ABHA session ID format' });
+            }
+            const cleanPreRegSessionId = req.body.abdmPreRegSessionId.trim();
+            try {
+                const abhaService = require('../modules/abdm/abha.service');
+                abdmLinkResult = await abhaService.finalizePreRegAbhaLink({
+                    hospitalId: patient.hospitalId || hospitalId,
+                    patient,
+                    patientModel: 'User',
+                    sessionId: cleanPreRegSessionId,
+                    userId: (req.user && (req.user._id || req.user.id)) || null,
+                });
+            } catch (abdmErr) {
+                abdmLinkResult = { linked: false, status: 'FAILED', message: abdmErr.message };
+            }
+        }
+
         res.json({
             success: true,
             message: 'Patient updated successfully',
-            patient
+            patient,
+            ...(abdmLinkResult ? { abdmLinkResult } : {}),
         });
     } catch (err) {
         console.error('Error updating patient:', err);

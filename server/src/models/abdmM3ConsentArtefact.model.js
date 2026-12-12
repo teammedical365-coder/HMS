@@ -68,7 +68,23 @@ const schema = new mongoose.Schema({
     signaturePresent:            { type: Boolean, default: false },
     signatureVerificationStatus: { type: String, enum: ['NONE', 'UNVERIFIED_PENDING_SANDBOX_LOCK'], default: 'NONE' },
     fetchedAt:            { type: Date, default: null },
+    grantedAt:            { type: Date, default: null },
+    deniedAt:             { type: Date, default: null },
     revokedAt:            { type: Date, default: null },
+    expiredAt:            { type: Date, default: null },
+    lastModifiedAt:       { type: Date, default: null },
+    supersededByConsentId:{ type: String, default: null, trim: true },
+    version:              { type: Number, default: 1, min: 1 },
+    previousVersions: [{
+        _id:               false,
+        version:           { type: Number },
+        modifiedAt:        { type: Date },
+        status:            { type: String },
+        hiTypes:           [{ type: String }],
+        permission:        { type: mongoose.Schema.Types.Mixed },
+        careContextsCount: { type: Number },
+        reason:            { type: String, trim: true },
+    }],
     lastNotifiedAt:       { type: Date, default: Date.now },
     activeFetchCount:     { type: Number, default: 0, min: 0 },
     lastHiRequestAt:      { type: Date, default: null },
@@ -90,7 +106,7 @@ schema.index({ hospitalId: 1, 'permission.dataEraseAt': 1 });
 schema.methods.isUsableAt = function isUsableAt(now = new Date()) {
     const checkDate = now instanceof Date ? now : new Date(now);
     if (Number.isNaN(checkDate.getTime())) return false;
-    if (this.status !== 'GRANTED' || this.revokedAt) return false;
+    if (this.status !== 'GRANTED' || this.revokedAt || this.supersededByConsentId) return false;
     if (!this.permission || !this.permission.dataEraseAt || !this.permission.dateRange) return false;
     const eraseAt = new Date(this.permission.dataEraseAt);
     const from = new Date(this.permission.dateRange.from);

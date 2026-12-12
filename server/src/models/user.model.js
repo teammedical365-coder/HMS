@@ -82,17 +82,26 @@ const userSchema = new mongoose.Schema({
 
     // ABDM / ABHA Integration (Separate from MRN, non-mandatory)
     abdm: {
-        abhaNumber:      { type: String, sparse: true, trim: true, default: null },
-        abhaAddress:     { type: String, sparse: true, trim: true, lowercase: true, default: null },
-        abhaAddressList: { type: [String], default: undefined },
-        abhaName:        { type: String, default: null },   // exactly as ABDM returns it (needed for link tokens)
-        abhaGender:      { type: String, default: null },   // 'M' | 'F' | 'O'
-        abhaYearOfBirth: { type: Number, default: null },
-        dayOfBirth:      { type: String, default: null },
-        monthOfBirth:    { type: String, default: null },
-        fullDob:         { type: String, default: null },
-        abhaMobile:      { type: String, default: null },
-        kycVerified:     { type: Boolean, default: false },
+        abhaNumber:           { type: String, trim: true, default: null },
+        abhaAddress:          { type: String, trim: true, lowercase: true, default: null },
+        preferredAbhaAddress: { type: String, trim: true, lowercase: true, default: null },
+        abhaAddressList:      { type: [String], default: undefined },
+        abhaName:             { type: String, default: null },   // exactly as ABDM returns it (needed for link tokens)
+        abhaGender:           { type: String, default: null },   // 'M' | 'F' | 'O'
+        abhaYearOfBirth:      { type: Number, default: null },
+        dayOfBirth:           { type: String, default: null },
+        monthOfBirth:         { type: String, default: null },
+        fullDob:              { type: String, default: null },
+        abhaMobile:           { type: String, default: null },
+        abhaEmail:            { type: String, trim: true, lowercase: true, default: null },
+        abhaAddressText:      { type: String, trim: true, default: null },
+        stateName:            { type: String, trim: true, default: null },
+        districtName:         { type: String, trim: true, default: null },
+        pincode:              { type: String, trim: true, default: null },
+        abhaStatus:           { type: String, trim: true, default: null },
+        mobileVerified:       { type: Boolean, default: false },
+        emailVerified:        { type: Boolean, default: false },
+        kycVerified:          { type: Boolean, default: false },
         isVerified:      { type: Boolean, default: false },
         verifiedAt:      { type: Date, default: null },
         linkedAt:        { type: Date, default: null },
@@ -126,6 +135,35 @@ const userSchema = new mongoose.Schema({
         partnerMrn: String
     },
     fertilityProfile: { type: mongoose.Schema.Types.Mixed, default: {} },
+    immunizations: [{
+        vaccineName: { type: String, trim: true, required: true },
+        vaccineCode: { type: String, trim: true, default: '' },
+        doseNumber: { type: String, trim: true, default: '' },
+        administeredAt: { type: Date, default: Date.now },
+        lotNumber: { type: String, trim: true, default: '' },
+        site: { type: String, trim: true, default: '' },
+        practitionerName: { type: String, trim: true, default: '' },
+        notes: { type: String, trim: true, default: '' },
+        recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        createdAt: { type: Date, default: Date.now },
+    }],
+    wellnessRecords: [{
+        bloodPressure: { type: String, trim: true, default: '' },
+        systolicBP: { type: Number, default: null },
+        diastolicBP: { type: Number, default: null },
+        pulse: { type: Number, default: null },
+        temperature: { type: Number, default: null },
+        spo2: { type: Number, default: null },
+        weight: { type: Number, default: null },
+        height: { type: Number, default: null },
+        bmi: { type: Number, default: null },
+        respiratoryRate: { type: Number, default: null },
+        bloodGlucose: { type: Number, default: null },
+        notes: { type: String, trim: true, default: '' },
+        recordedAt: { type: Date, default: Date.now },
+        recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        createdAt: { type: Date, default: Date.now },
+    }],
 
     // Hospital Details
     department: { type: String },
@@ -168,11 +206,24 @@ userSchema.index({ hospitalId: 1, phone: 1 }, { unique: true, partialFilterExpre
 userSchema.index({ hospitalId: 1, email: 1 }, { unique: true, partialFilterExpression: { email: { $type: "string" } } });
 userSchema.index({ hospitalId: 1, aadhaarNumber: 1 }, { unique: true, partialFilterExpression: { aadhaarNumber: { $type: "string" } } });
 userSchema.index({ hospitalId: 1, patientId: 1 }, { unique: true, partialFilterExpression: { patientId: { $type: "string" } } });
-// NOTE: Legacy non-unique { sparse: true } ABDM indexes remain declared until scripts/migrate-abdm-unique-indexes.js --apply
-// audits for duplicates, drops legacy indexes safely (avoiding IndexOptionsConflict / startup E11000 crashes), and creates
-// compound unique partialFilterExpression indexes on live Atlas. Application-level 1:1 enforcement runs below via pre('save').
-userSchema.index({ hospitalId: 1, 'abdm.abhaNumber': 1 }, { sparse: true });
-userSchema.index({ hospitalId: 1, 'abdm.abhaAddress': 1 }, { sparse: true });
+// Tenant-scoped 1:1 partial unique indexes for non-empty ABHA identifiers
+// (Run scripts/migrate-abdm-unique-indexes.js --apply before first startup against legacy databases with sparse indexes)
+userSchema.index(
+    { hospitalId: 1, 'abdm.abhaNumber': 1 },
+    {
+        name: 'unique_hospital_abdm_abhaNumber',
+        unique: true,
+        partialFilterExpression: { 'abdm.abhaNumber': { $type: 'string', $gt: '' } },
+    }
+);
+userSchema.index(
+    { hospitalId: 1, 'abdm.abhaAddress': 1 },
+    {
+        name: 'unique_hospital_abdm_abhaAddress',
+        unique: true,
+        partialFilterExpression: { 'abdm.abhaAddress': { $type: 'string', $gt: '' } },
+    }
+);
 
 const { attachAbdmMappingGuards } = require('../utils/abdmMappingGuard');
 

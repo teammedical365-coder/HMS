@@ -174,19 +174,39 @@ function extractAbdmProfileFields(profile = {}) {
             gender: '',
             isoDob: null,
             yob: null,
+            dayOfBirth: null,
+            monthOfBirth: null,
             mobile: '',
+            email: '',
+            address: '',
+            stateName: '',
+            districtName: '',
+            pincode: '',
             abhaNumber: null,
             abhaAddress: null,
+            abhaAddressList: [],
+            abhaStatus: null,
             kycVerified: false,
         };
     }
 
     const abhaNumber = profile.ABHANumber || profile.healthIdNumber || profile.abhaNumber || null;
+    const rawAddrList = [
+        ...(Array.isArray(profile.phrAddress) ? profile.phrAddress : []),
+        ...(Array.isArray(profile.abhaAddressList) ? profile.abhaAddressList : []),
+        profile.preferredAbhaAddress,
+        profile.preferredAddress,
+        profile.abhaAddress,
+    ]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .map((v) => v.trim().toLowerCase());
+    const abhaAddressList = Array.from(new Set(rawAddrList));
     const abhaAddress = String(
-        (profile.phrAddress && profile.phrAddress[0]) ||
         profile.preferredAbhaAddress ||
         profile.preferredAddress ||
+        (profile.phrAddress && profile.phrAddress[0]) ||
         profile.abhaAddress ||
+        abhaAddressList[0] ||
         ''
     ).trim().toLowerCase() || null;
 
@@ -199,22 +219,44 @@ function extractAbdmProfileFields(profile = {}) {
     const gender = normalizeGender(profile.gender);
     let isoDob = parseFullIsoDate(profile.dob || profile.fullDob);
     const rawY = profile.yearOfBirth ? Number(profile.yearOfBirth) : null;
-    const rawM = profile.monthOfBirth ? String(profile.monthOfBirth).padStart(2, '0') : null;
-    const rawD = profile.dayOfBirth ? String(profile.dayOfBirth).padStart(2, '0') : null;
+    let rawM = profile.monthOfBirth ? String(profile.monthOfBirth).padStart(2, '0') : null;
+    let rawD = profile.dayOfBirth ? String(profile.dayOfBirth).padStart(2, '0') : null;
     if (!isoDob && rawY && rawM && rawD && /^\d{4}$/.test(String(rawY)) && /^\d{2}$/.test(rawM) && /^\d{2}$/.test(rawD)) {
         isoDob = `${rawY}-${rawM}-${rawD}`;
     }
+    if (isoDob && (!rawM || !rawD)) {
+        const isoParts = isoDob.split('-');
+        if (isoParts.length === 3) {
+            rawM = rawM || isoParts[1];
+            rawD = rawD || isoParts[2];
+        }
+    }
     const yob = (isoDob ? Number(isoDob.slice(0, 4)) : null) || (rawY && rawY > 1900 ? rawY : null);
     const mobile = String(profile.mobile || profile.phoneNumber || '').replace(/\D/g, '').slice(-10);
+    const email = String(profile.email || '').trim().toLowerCase();
+    const address = String(profile.address || profile.house || '').trim();
+    const stateName = String(profile.stateName || profile.state || '').trim();
+    const districtName = String(profile.districtName || profile.district || '').trim();
+    const pincode = String(profile.pincode || profile.pinCode || profile.postalCode || '').trim();
+    const abhaStatus = String(profile.status || profile.healthIdStatus || '').trim() || null;
 
     return {
         name,
         gender,
         isoDob,
         yob,
+        dayOfBirth: rawD,
+        monthOfBirth: rawM,
         mobile,
+        email,
+        address,
+        stateName,
+        districtName,
+        pincode,
         abhaNumber: abhaNumber ? String(abhaNumber).trim() : null,
         abhaAddress,
+        abhaAddressList,
+        abhaStatus,
         kycVerified: Boolean(profile.kycVerified),
     };
 }

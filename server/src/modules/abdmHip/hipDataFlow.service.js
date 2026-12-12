@@ -1,4 +1,5 @@
 'use strict';
+const { v4: uuidv4 } = require('uuid');
 const defaultConfig = require('../abdm/abdm.config');
 const defaultGateway = require('./hipGateway.adapter');
 const defaultPatientResolver = require('./hipPatientResolver.service');
@@ -121,6 +122,28 @@ function createHipDataFlowService({
                 },
             });
             return { accepted: false, status: 'REJECTED', errorCode: code, transactionId };
+        }
+
+        if (typeof defaultGateway.validateDataPushUrl === 'function') {
+            try {
+                defaultGateway.validateDataPushUrl(dataPushUrl, { allowTestLoopback: true });
+            } catch (urlErr) {
+                const code = 'ABDM-1101';
+                const message = sanitizeAbdmText(urlErr.message || 'Invalid or disallowed dataPushUrl', 200, 'Invalid dataPushUrl');
+                job.status = 'REJECTED';
+                job.error = { code, message };
+                await job.save();
+
+                await gateway.sendOnHealthInfoRequest({
+                    hipId: effectiveHipId,
+                    body: {
+                        hiRequest: { transactionId, sessionStatus: 'ERRORED' },
+                        error: { code, message },
+                        response: { requestId },
+                    },
+                });
+                return { accepted: false, status: 'REJECTED', errorCode: code, message, transactionId };
+            }
         }
 
         const validation = await consentService.validateConsentForDataRequest({
@@ -465,16 +488,44 @@ function createHipDataFlowService({
         const totalPages = builtEntries.length > 0 ? Math.ceil(builtEntries.length / normalizedPageSize) : 0;
         let pagesPushed = 0;
 
+        const pushAuthToken = (config && config.dataPushBearerToken) || process.env.ABDM_HIP_DATA_PUSH_BEARER_TOKEN || '';
         for (let p = 0; p < totalPages; p += 1) {
+            const liveArtCheck = await execOne(HipConsentArtefact, { hospitalId, consentId: job.consentId });
+            if (liveArtCheck && (liveArtCheck.status !== 'GRANTED' || liveArtCheck.revokedAt || (liveArtCheck.permission && liveArtCheck.permission.dataEraseAt && Date.now() > new Date(liveArtCheck.permission.dataEraseAt).getTime()))) {
+                const blockedCode = (liveArtCheck.status === 'REVOKED' || liveArtCheck.revokedAt) ? 'ABDM-1062' : 'ABDM-1063';
+                for (let rem = p; rem < totalPages; rem += 1) {
+                    const remSlice = builtEntries.slice(rem * normalizedPageSize, (rem + 1) * normalizedPageSize);
+                    for (const entry of remSlice) {
+                        statusMap.set(entry.careContextReference, {
+                            careContextReference: entry.careContextReference,
+                            hiStatus: 'ERRORED',
+                            description: `${blockedCode}: Consent no longer active mid-transfer (${liveArtCheck.revokedAt ? 'REVOKED' : liveArtCheck.status})`,
+                        });
+                    }
+                }
+                break;
+            }
             const slice = builtEntries.slice(p * normalizedPageSize, (p + 1) * normalizedPageSize);
             try {
-                await gateway.pushEncryptedHealthInfo(job.dataPushUrl, {
-                    pageNumber: p + 1,
-                    pageCount: totalPages,
-                    transactionId: job.transactionId,
-                    entries: slice,
-                    keyMaterial: senderKeys.keyMaterial,
-                });
+                const pushHeaders = {
+                    'REQUEST-ID': uuidv4(),
+                    TIMESTAMP: formatAbdmTimestamp(),
+                };
+                if (String(pushAuthToken).trim()) {
+                    const trimmedAuth = String(pushAuthToken).trim();
+                    pushHeaders.Authorization = /^Bearer\s+/i.test(trimmedAuth) ? trimmedAuth : `Bearer ${trimmedAuth}`;
+                }
+                await gateway.pushEncryptedHealthInfo(
+                    job.dataPushUrl,
+                    {
+                        pageNumber: p,
+                        pageCount: totalPages,
+                        transactionId: job.transactionId,
+                        entries: slice,
+                        keyMaterial: senderKeys.keyMaterial,
+                    },
+                    pushHeaders
+                );
                 pagesPushed += 1;
             } catch (pushErr) {
                 for (const entry of slice) {
@@ -487,6 +538,21 @@ function createHipDataFlowService({
             }
         }
 
+        if (targetContexts.length === 0) {
+            const requestedRefs = Array.isArray(artefact.careContexts) && artefact.careContexts.length > 0
+                ? artefact.careContexts.map((c) => c.careContextReference).filter(Boolean)
+                : [];
+            for (const ref of requestedRefs) {
+                if (!statusMap.has(ref)) {
+                    statusMap.set(ref, {
+                        careContextReference: ref,
+                        hiStatus: 'ERRORED',
+                        description: 'No matching linked care context found in requested consent or date range',
+                    });
+                }
+            }
+        }
+
         const careContextStatuses = Array.from(statusMap.values());
         const deliveredCount = careContextStatuses.filter((s) => s.hiStatus === 'DELIVERED').length;
         const erroredCount = careContextStatuses.filter((s) => s.hiStatus === 'ERRORED').length;
@@ -494,7 +560,7 @@ function createHipDataFlowService({
         let jobStatus = 'TRANSFERRED';
         let notifySessionStatus = 'TRANSFERRED';
 
-        if (careContextStatuses.length > 0 && deliveredCount === 0 && erroredCount > 0) {
+        if (deliveredCount === 0) {
             jobStatus = 'FAILED';
             notifySessionStatus = 'FAILED';
         } else if (deliveredCount > 0 && erroredCount > 0) {
@@ -525,7 +591,9 @@ function createHipDataFlowService({
         job.careContextStatuses = careContextStatuses;
         job.notifySentAt = new Date();
         if (jobStatus === 'FAILED') {
-            job.error = { code: 'ABDM-2402', message: 'One or more health information pushes failed' };
+            job.error = targetContexts.length === 0
+                ? { code: 'ABDM-1026', message: 'No matching linked care contexts found in requested consent or date range' }
+                : { code: 'ABDM-2402', message: 'One or more health information pushes failed' };
         } else {
             job.error = { code: null, message: null };
         }

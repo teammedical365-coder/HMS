@@ -180,21 +180,68 @@ async function scanCollectionDuplicates(collection, tenantField, fieldPath) {
     ]).toArray();
 }
 
-async function auditSingleTarget({ label, collection, tenantField, targets, apply, actionsTaken }) {
-    const [indexes, dupNum, dupAddr, emptyNum, emptyAddr] = await Promise.all([
-        collection.indexes().catch(() => []),
-        scanCollectionDuplicates(collection, tenantField, 'abdm.abhaNumber'),
-        scanCollectionDuplicates(collection, tenantField, 'abdm.abhaAddress'),
-        collection.countDocuments({ 'abdm.abhaNumber': '' }),
-        collection.countDocuments({ 'abdm.abhaAddress': '' }),
-    ]);
+async function auditSingleTarget({ label, collection, tenantField, targets, logger = console }) {
+    const inspectionErrors = [];
+    let indexes = [];
+    let dupNum = [];
+    let dupAddr = [];
+    let emptyNum = 0;
+    let emptyAddr = 0;
+
+    try {
+        indexes = await collection.indexes();
+    } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        logger.error(`[ABDM Index Inspection Error] ${label}.indexes(): ${msg}`);
+        inspectionErrors.push({ stage: 'indexes', target: label, error: msg });
+    }
+
+    try {
+        [dupNum, dupAddr, emptyNum, emptyAddr] = await Promise.all([
+            scanCollectionDuplicates(collection, tenantField, 'abdm.abhaNumber'),
+            scanCollectionDuplicates(collection, tenantField, 'abdm.abhaAddress'),
+            collection.countDocuments({ 'abdm.abhaNumber': '' }),
+            collection.countDocuments({ 'abdm.abhaAddress': '' }),
+        ]);
+    } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        logger.error(`[ABDM Duplicate Audit Error] ${label}: ${msg}`);
+        inspectionErrors.push({ stage: 'duplicates_and_empty_counts', target: label, error: msg });
+    }
 
     const analysis = analyzeCollectionIndexes(indexes, targets);
     const totalDuplicates = dupNum.length + dupAddr.length;
 
+    const plannedActions = inspectionErrors.length === 0
+        ? [
+            ...analysis.conflicting
+                .filter((c) => c && c.name)
+                .map((c) => ({
+                    target: label,
+                    action: 'DROP_INDEX',
+                    indexName: c.name,
+                    key: c.key,
+                    unique: Boolean(c.unique),
+                    sparse: Boolean(c.sparse),
+                    reason: c.reason || 'Conflicting ABHA index',
+                })),
+            ...analysis.missingTargets.map((t) => ({
+                target: label,
+                action: 'CREATE_INDEX',
+                indexName: t.name,
+                key: t.spec,
+                unique: Boolean(t.options && t.options.unique),
+                partialFilterExpression: (t.options && t.options.partialFilterExpression) || null,
+                reason: 'Missing compliant tenant-scoped ABHA partial unique index',
+            })),
+        ]
+        : [];
+
     return {
         target: label,
         tenantField,
+        inspectionComplete: inspectionErrors.length === 0,
+        inspectionErrors,
         duplicateGroups: totalDuplicates,
         duplicatesByField: {
             abhaNumberGroups: dupNum.length,
@@ -210,6 +257,7 @@ async function auditSingleTarget({ label, collection, tenantField, targets, appl
         conflictingIndexes: analysis.conflicting,
         missingTargetIndexes: analysis.missingTargets.map((t) => t.name),
         singleFieldUniqueGlobal: analysis.singleFieldUniqueGlobal,
+        plannedActions,
         _internal: { collection, analysis, targets },
     };
 }
@@ -233,25 +281,92 @@ async function applyTargetMigration(auditedTarget, actionsTaken) {
     }
 }
 
-async function discoverTenantDbTargets(dbAdapter) {
+async function discoverTenantDbTargets(dbAdapter, { logger = console } = {}) {
+    const discoveryErrors = [];
+
     if (dbAdapter && typeof dbAdapter.listTenantCollections === 'function') {
-        return dbAdapter.listTenantCollections();
+        try {
+            const rawTargets = await dbAdapter.listTenantCollections();
+            const targets = Array.isArray(rawTargets) ? rawTargets : [];
+            const dbNames = Array.from(new Set(
+                targets.map((t) => (t && t.dbName) || (t && t.label ? String(t.label).split('.')[0] : null)).filter(Boolean)
+            ));
+            return {
+                targets,
+                discovery: {
+                    complete: true,
+                    mode: 'adapter',
+                    candidateDbCount: dbNames.length,
+                    materializedTenantDbs: dbNames,
+                    materializedTenantDbCount: dbNames.length,
+                    inspectedTenantDbs: dbNames,
+                    inspectedTenantDbCount: dbNames.length,
+                    tenantTargetCollectionsCount: targets.length,
+                    errors: [],
+                },
+            };
+        } catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            logger.error(`[ABDM Tenant Discovery Error] listTenantCollections adapter: ${msg}`);
+            discoveryErrors.push({ stage: 'adapter', dbName: null, error: msg });
+            return {
+                targets: [],
+                discovery: {
+                    complete: false,
+                    mode: 'adapter',
+                    candidateDbCount: 0,
+                    materializedTenantDbs: [],
+                    materializedTenantDbCount: 0,
+                    inspectedTenantDbs: [],
+                    inspectedTenantDbCount: 0,
+                    tenantTargetCollectionsCount: 0,
+                    errors: discoveryErrors,
+                },
+            };
+        }
     }
 
-    const masterDb = mongoose.connection.db;
-    if (!masterDb) return [];
+    const masterDb = dbAdapter && dbAdapter.masterDb ? dbAdapter.masterDb : mongoose.connection.db;
+    const useDbFn = dbAdapter && typeof dbAdapter.useDb === 'function'
+        ? (name) => dbAdapter.useDb(name)
+        : (name) => mongoose.connection.useDb(name, { useCache: true });
+
+    if (!masterDb) {
+        return {
+            targets: [],
+            discovery: {
+                complete: true,
+                mode: 'no_master_db_handle',
+                candidateDbCount: 0,
+                materializedTenantDbs: [],
+                materializedTenantDbCount: 0,
+                inspectedTenantDbs: [],
+                inspectedTenantDbCount: 0,
+                tenantTargetCollectionsCount: 0,
+                errors: [],
+            },
+        };
+    }
 
     const candidateDbNames = new Set();
+    const materializedFromCluster = new Set();
+
     try {
-        const hospitalsCol = mongoose.connection.collection('hospitals');
-        const hospitals = await hospitalsCol.find({}).project({ _id: 1 }).toArray();
-        for (const h of hospitals) {
-            if (h && h._id) {
-                candidateDbNames.add(`hms_hospital_${String(h._id).replace(/[^a-zA-Z0-9_-]/g, '_')}`);
+        const hospitalsCol = dbAdapter && typeof dbAdapter.getMasterCollection === 'function'
+            ? dbAdapter.getMasterCollection('hospitals')
+            : mongoose.connection.collection('hospitals');
+        if (hospitalsCol && typeof hospitalsCol.find === 'function') {
+            const hospitals = await hospitalsCol.find({}).project({ _id: 1 }).toArray();
+            for (const h of hospitals) {
+                if (h && h._id) {
+                    candidateDbNames.add(`hms_hospital_${String(h._id).replace(/[^a-zA-Z0-9_-]/g, '_')}`);
+                }
             }
         }
-    } catch (_) {
-        // Master hospitals collection may not exist in empty/mocked DBs
+    } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        logger.error(`[ABDM Tenant Discovery Error] hospitals lookup failed: ${msg}`);
+        discoveryErrors.push({ stage: 'hospitals_collection', dbName: masterDb.databaseName || 'master', error: msg });
     }
 
     try {
@@ -260,22 +375,41 @@ async function discoverTenantDbTargets(dbAdapter) {
         for (const d of (res && res.databases) || []) {
             if (d && typeof d.name === 'string' && d.name.startsWith('hms_hospital_')) {
                 candidateDbNames.add(d.name);
+                materializedFromCluster.add(d.name);
             }
         }
-    } catch (_) {
-        // Atlas restricted clusters may disallow listDatabases; hospital doc discovery handles active tenants cleanly
+    } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        logger.error(`[ABDM Tenant Discovery Error] admin.listDatabases failed: ${msg}`);
+        discoveryErrors.push({ stage: 'listDatabases', dbName: 'admin', error: msg });
     }
 
     const targets = [];
-    for (const dbName of candidateDbNames) {
+    const materializedTenantDbs = [];
+    const inspectedTenantDbs = [];
+    const sortedCandidates = Array.from(candidateDbNames).sort();
+
+    for (const dbName of sortedCandidates) {
         try {
-            const tenantConn = mongoose.connection.useDb(dbName, { useCache: true });
-            const existingCols = await tenantConn.db.listCollections({ name: { $in: ['users', 'clinicpatients'] } }).toArray();
-            const colNames = new Set(existingCols.map((c) => c.name));
+            const tenantConn = useDbFn(dbName);
+            const tenantDatabase = tenantConn && tenantConn.db ? tenantConn.db : tenantConn;
+            if (!tenantDatabase || typeof tenantDatabase.listCollections !== 'function') {
+                throw new Error('Unable to obtain tenant database handle with listCollections()');
+            }
+            // MongoDB 8.0 compatibility: listCollections() rejects { name: { $in: [...] } };
+            // fetch full collection list and filter target collections in JavaScript.
+            const existingCols = await tenantDatabase.listCollections().toArray();
+            const colNames = new Set((existingCols || []).map((c) => c && c.name).filter(Boolean));
+            inspectedTenantDbs.push(dbName);
+            if (materializedFromCluster.has(dbName) || colNames.size > 0) {
+                materializedTenantDbs.push(dbName);
+            }
             if (colNames.has('users')) {
                 targets.push({
                     label: `${dbName}.users`,
-                    collection: tenantConn.db.collection('users'),
+                    dbName,
+                    collectionName: 'users',
+                    collection: tenantDatabase.collection('users'),
                     tenantField: 'hospitalId',
                     targets: TARGET_USER_INDEXES,
                 });
@@ -283,19 +417,37 @@ async function discoverTenantDbTargets(dbAdapter) {
             if (colNames.has('clinicpatients')) {
                 targets.push({
                     label: `${dbName}.clinicpatients`,
-                    collection: tenantConn.db.collection('clinicpatients'),
+                    dbName,
+                    collectionName: 'clinicpatients',
+                    collection: tenantDatabase.collection('clinicpatients'),
                     tenantField: 'clinicId',
                     targets: TARGET_CLINIC_PATIENT_INDEXES,
                 });
             }
-        } catch (_) {
-            // Skip unreadable tenant DB cleanly without failing overall read-only audit
+        } catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            logger.error(`[ABDM Tenant Discovery Error] ${dbName}: ${msg}`);
+            discoveryErrors.push({ stage: 'listCollections', dbName, error: msg });
         }
     }
-    return targets;
+
+    return {
+        targets,
+        discovery: {
+            complete: discoveryErrors.length === 0,
+            mode: 'mongodb_native',
+            candidateDbCount: sortedCandidates.length,
+            materializedTenantDbs,
+            materializedTenantDbCount: materializedTenantDbs.length,
+            inspectedTenantDbs,
+            inspectedTenantDbCount: inspectedTenantDbs.length,
+            tenantTargetCollectionsCount: targets.length,
+            errors: discoveryErrors,
+        },
+    };
 }
 
-async function runAuditAndMigration({ apply = false, includeTenants = true, dbAdapter = null } = {}) {
+async function runAuditAndMigration({ apply = false, includeTenants = true, dbAdapter = null, logger = console } = {}) {
     const getCol = (name) => (dbAdapter && typeof dbAdapter.getMasterCollection === 'function'
         ? dbAdapter.getMasterCollection(name)
         : mongoose.connection.collection(name));
@@ -311,23 +463,54 @@ async function runAuditAndMigration({ apply = false, includeTenants = true, dbAd
         { label: 'master.clinicpatients', collection: masterClinicsCol, tenantField: 'clinicId', targets: TARGET_CLINIC_PATIENT_INDEXES },
     ];
 
+    let tenantDiscovery = {
+        complete: true,
+        mode: includeTenants ? 'pending' : 'excluded',
+        candidateDbCount: 0,
+        materializedTenantDbs: [],
+        materializedTenantDbCount: 0,
+        inspectedTenantDbs: [],
+        inspectedTenantDbCount: 0,
+        tenantTargetCollectionsCount: 0,
+        errors: [],
+    };
+
     if (includeTenants) {
-        const tenantTargets = await discoverTenantDbTargets(dbAdapter);
-        targetsToAudit.push(...tenantTargets);
+        const tenantRes = await discoverTenantDbTargets(dbAdapter, { logger });
+        targetsToAudit.push(...tenantRes.targets);
+        tenantDiscovery = tenantRes.discovery;
     }
 
     const actionsTaken = [];
     const audited = [];
     for (const t of targetsToAudit) {
-        audited.push(await auditSingleTarget({ ...t, apply, actionsTaken }));
+        audited.push(await auditSingleTarget({ ...t, logger }));
     }
 
     const masterUsers = audited.find((a) => a.target === 'master.users');
     const masterClinics = audited.find((a) => a.target === 'master.clinicpatients');
     const totalDuplicates = audited.reduce((sum, a) => sum + a.duplicateGroups, 0);
     const totalConflicts = audited.reduce((sum, a) => sum + a.conflictingIndexes.length, 0);
+    const totalMissingTargets = audited.reduce((sum, a) => sum + a.missingTargetIndexes.length, 0);
+    const inspectionErrors = audited.flatMap((a) => a.inspectionErrors || []);
+    const plannedActions = audited.flatMap((a) => a.plannedActions || []);
+
+    const safeToApply =
+        totalDuplicates === 0 &&
+        tenantDiscovery.complete === true &&
+        inspectionErrors.length === 0;
 
     if (apply) {
+        if (!tenantDiscovery.complete) {
+            throw new Error(
+                `Refusing to apply unique ABDM indexes: tenant discovery is incomplete (${tenantDiscovery.errors.length} error(s)).`
+            );
+        }
+        if (inspectionErrors.length > 0) {
+            throw new Error(
+                `Refusing to apply unique ABDM indexes: required collection inspection failed (${inspectionErrors.map((e) => `${e.target}:${e.stage}`).join(', ')}).`
+            );
+        }
         if (totalDuplicates > 0) {
             throw new Error(`Refusing to apply unique ABDM indexes: ${totalDuplicates} duplicate conflict group(s) detected.`);
         }
@@ -343,7 +526,7 @@ async function runAuditAndMigration({ apply = false, includeTenants = true, dbAd
     for (const colName of ['abdmtxns', 'abdmotpquotas', 'abdmconsentagreements']) {
         try {
             const col = getCol(colName);
-            const idxs = col ? await col.indexes().catch(() => []) : [];
+            const idxs = col ? await col.indexes() : [];
             supportingCollections.push({
                 collection: colName,
                 indexCount: idxs.length,
@@ -377,10 +560,15 @@ async function runAuditAndMigration({ apply = false, includeTenants = true, dbAd
             },
         },
         tenantDatabasesAudited: cleanTargets.filter((t) => !t.target.startsWith('master.')).length,
+        tenantDiscovery,
         totalConflictingIndexes: totalConflicts,
+        totalMissingTargetIndexes: totalMissingTargets,
+        inspectionComplete: inspectionErrors.length === 0,
+        inspectionErrors,
+        plannedActions,
         targets: cleanTargets,
         supportingCollections,
-        safeToApplyUniqueIndexes: totalDuplicates === 0,
+        safeToApplyUniqueIndexes: safeToApply,
         actionsTaken,
     };
 }
@@ -404,9 +592,15 @@ if (require.main === module) {
 
 module.exports = {
     runAuditAndMigration,
+    discoverTenantDbTargets,
+    auditSingleTarget,
     scanCollectionDuplicates,
     analyzeCollectionIndexes,
     isCompliantPartialUniqueIndex,
     TARGET_USER_INDEXES,
     TARGET_CLINIC_PATIENT_INDEXES,
+    TARGET_INDEXES: {
+        User: TARGET_USER_INDEXES,
+        ClinicPatient: TARGET_CLINIC_PATIENT_INDEXES,
+    },
 };

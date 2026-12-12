@@ -1,4 +1,7 @@
 import apiClient from './api';
+import { formatHipApiError } from './abdmAccess';
+
+export { formatHipApiError };
 
 const BASE = '/api/abdm/hip';
 
@@ -74,6 +77,18 @@ export const sendPatientSmsDeepLink = async (
         body.phoneNo = String(phoneNo).trim();
     }
     const res = await apiClient.post(`${BASE}/patients/${patientId}/sms-notify`, body);
+    return res.data;
+};
+
+export const getPatientSmsNotifications = async (patientId, { patientModel = 'User', limit = 25 } = {}) => {
+    const res = await apiClient.get(`${BASE}/patients/${patientId}/sms-notifications`, {
+        params: { patientModel, limit },
+    });
+    return res.data;
+};
+
+export const addPatientClinicalRecord = async (patientId, payload = {}) => {
+    const res = await apiClient.post(`${BASE}/patients/${patientId}/clinical-records`, payload);
     return res.data;
 };
 

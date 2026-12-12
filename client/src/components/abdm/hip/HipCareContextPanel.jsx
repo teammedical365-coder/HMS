@@ -21,7 +21,10 @@ import {
     generatePatientLinkToken,
     linkPatientCareContexts,
     notifyCareContextUpdated,
+    getPatientSmsNotifications,
+    addPatientClinicalRecord,
     previewCareContextFhir,
+    formatHipApiError,
 } from '../../../utils/abdmHipApi';
 import HipSmsDeepLinkModal from './HipSmsDeepLinkModal';
 import './AbdmHip.css';
@@ -46,7 +49,10 @@ const SOURCE_MODEL_OPTIONS = [
     { value: 'Report', label: 'Uploaded Diagnostic Report', defaultHiType: 'HealthDocumentRecord', defaultDb: 'master' },
     { value: 'UserDocument', label: 'Patient Uploaded Document', defaultHiType: 'HealthDocumentRecord', defaultDb: 'master' },
     { value: 'ClinicPatientReport', label: 'Clinic Report File', defaultHiType: 'HealthDocumentRecord', defaultDb: 'master' },
-    { value: 'Invoice', label: 'Billing / Invoice', defaultHiType: 'Invoice', defaultDb: 'master' },
+    { value: 'ImmunizationEntry', label: 'Immunization Record', defaultHiType: 'ImmunizationRecord', defaultDb: 'master' },
+    { value: 'WellnessEntry', label: 'Wellness & Vitals Assessment', defaultHiType: 'WellnessRecord', defaultDb: 'master' },
+    { value: 'IPDVitals', label: 'IPD Vitals Chart', defaultHiType: 'WellnessRecord', defaultDb: 'tenant' },
+    { value: 'Invoice', label: 'Billing / Lab Invoice', defaultHiType: 'Invoice', defaultDb: 'master' },
 ];
 
 const formatRecordPickerOption = (rawDate, title, idStr, status = null) => {
@@ -291,6 +297,7 @@ const HipCareContextPanel = ({
     const resolvedPatientId = propPatientId || patient?._id || patient?.id || null;
 
     const [careContexts, setCareContexts] = useState([]);
+    const [smsNotifications, setSmsNotifications] = useState([]);
     const [tokenStatus, setTokenStatus] = useState(null);
     const [loading, setLoading] = useState(false);
     const [loadError, setLoadError] = useState('');
@@ -302,6 +309,22 @@ const HipCareContextPanel = ({
 
     // Modals
     const [smsModalOpen, setSmsModalOpen] = useState(false);
+    const [clinicalModalOpen, setClinicalModalOpen] = useState(false);
+    const [clinicalRecordType, setClinicalRecordType] = useState('ImmunizationRecord');
+    const [clinicalSaving, setClinicalSaving] = useState(false);
+    const [clinicalForm, setClinicalForm] = useState({
+        vaccineName: '',
+        doseNumber: '',
+        administeredAt: todayIsoDate(),
+        lotNumber: '',
+        bloodPressure: '',
+        pulse: '',
+        temperature: '',
+        spo2: '',
+        weight: '',
+        bloodGlucose: '',
+        notes: '',
+    });
     const [createModalOpen, setCreateModalOpen] = useState(false);
     const [creatingContext, setCreatingContext] = useState(false);
     const [createError, setCreateError] = useState('');
@@ -330,14 +353,16 @@ const HipCareContextPanel = ({
         if (!silent) setLoading(true);
         setLoadError('');
         try {
-            const [ccRes, tokRes] = await Promise.all([
+            const [ccRes, tokRes, smsRes] = await Promise.all([
                 getPatientCareContexts(resolvedPatientId, { patientModel }),
                 getPatientLinkTokenStatus(resolvedPatientId, { patientModel }),
+                getPatientSmsNotifications(resolvedPatientId, { patientModel }).catch(() => ({ data: [] })),
             ]);
             setCareContexts(Array.isArray(ccRes?.data) ? ccRes.data : []);
             setTokenStatus(tokRes?.data || { status: 'NOT_REQUESTED', isUsable: false, expiresAt: null });
+            setSmsNotifications(Array.isArray(smsRes?.data) ? smsRes.data : []);
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Unable to load HIP care contexts';
+            const msg = formatHipApiError(err, 'Unable to load HIP care contexts');
             setLoadError(msg);
         } finally {
             if (!silent) setLoading(false);
@@ -345,13 +370,24 @@ const HipCareContextPanel = ({
     }, [resolvedPatientId, patientModel]);
 
     useEffect(() => {
-        fetchAll();
-    }, [fetchAll]);
+        if (!resolvedPatientId) return undefined;
+        let cancelled = false;
+        const initTimer = setTimeout(() => {
+            if (!cancelled) fetchAll();
+        }, 0);
+        return () => {
+            cancelled = true;
+            clearTimeout(initTimer);
+        };
+    }, [resolvedPatientId, fetchAll]);
 
     const hasPendingAsyncWork = useMemo(() => {
         if (tokenStatus?.status === 'PENDING') return true;
-        return careContexts.some((cc) => cc.linkStatus === 'LINK_REQUESTED');
-    }, [tokenStatus, careContexts]);
+        if (careContexts.some((cc) => cc.linkStatus === 'LINK_REQUESTED')) return true;
+        if (careContexts.some((cc) => cc.metadata?.lastContextNotify?.status === 'PENDING')) return true;
+        if (smsNotifications.some((s) => s.status === 'REQUESTED')) return true;
+        return false;
+    }, [tokenStatus, careContexts, smsNotifications]);
 
     useEffect(() => {
         if (!hasPendingAsyncWork || !resolvedPatientId) return undefined;
@@ -385,16 +421,20 @@ const HipCareContextPanel = ({
     useEffect(() => {
         if (!createModalOpen || !resolvedPatientId) return undefined;
         let cancelled = false;
-        setLoadingRecords(true);
-        setRecordsError('');
-        setAvailableRecords(localProfileRecords);
 
-        getPatientSourceRecords(resolvedPatientId, {
-            patientModel,
-            sourceModel: createForm.sourceModel,
-            sourceDb: createForm.sourceDb,
-        })
-            .then((res) => {
+        const loadRecords = async () => {
+            await Promise.resolve();
+            if (cancelled) return;
+            setLoadingRecords(true);
+            setRecordsError('');
+            setAvailableRecords(localProfileRecords);
+
+            try {
+                const res = await getPatientSourceRecords(resolvedPatientId, {
+                    patientModel,
+                    sourceModel: createForm.sourceModel,
+                    sourceDb: createForm.sourceDb,
+                });
                 if (cancelled) return;
                 const serverItems = Array.isArray(res?.records)
                     ? res.records
@@ -410,17 +450,18 @@ const HipCareContextPanel = ({
                     merged.push(item);
                 }
                 setAvailableRecords(merged);
-            })
-            .catch((err) => {
+            } catch (err) {
                 if (cancelled) return;
                 setAvailableRecords(localProfileRecords);
                 if (localProfileRecords.length === 0) {
-                    setRecordsError(err?.response?.data?.message || err?.message || 'Unable to load patient records');
+                    setRecordsError(formatHipApiError(err, 'Unable to load patient records'));
                 }
-            })
-            .finally(() => {
+            } finally {
                 if (!cancelled) setLoadingRecords(false);
-            });
+            }
+        };
+
+        loadRecords();
 
         return () => {
             cancelled = true;
@@ -481,7 +522,7 @@ const HipCareContextPanel = ({
                     expiresAt: res?.expiresAt || prev?.expiresAt || null,
                     error: null,
                 }));
-                toast.success('6-month link token ready (Local Mock Mode)');
+                toast('Link token simulated locally (Local Mock Mode — not sent to ABDM Gateway)', { icon: '⚠️' });
             } else {
                 setTokenStatus((prev) => ({
                     ...(prev || {}),
@@ -497,8 +538,7 @@ const HipCareContextPanel = ({
             }
             await fetchAll({ silent: true });
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Failed to request link token';
-            toast.error(msg);
+            toast.error(formatHipApiError(err, 'Failed to request link token'));
         } finally {
             setGeneratingToken(false);
         }
@@ -515,7 +555,7 @@ const HipCareContextPanel = ({
             setSelectedRefs([]);
             if (res?.mocked) {
                 const count = res?.linked || res?.requested || 0;
-                toast.success(`Linked ${count} care context(s) (Local Mock Mode)`);
+                toast(`Care context link simulated for ${count} item(s) (Local Mock Mode — not sent to ABDM Gateway)`, { icon: '⚠️' });
             } else if (res?.requested > 0) {
                 toast.success(`Link request queued for ${res.requested} care context(s) — awaiting ABDM callback`);
             } else {
@@ -523,8 +563,7 @@ const HipCareContextPanel = ({
             }
             await fetchAll({ silent: true });
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Failed to link care contexts';
-            toast.error(msg);
+            toast.error(formatHipApiError(err, 'Failed to link care contexts'));
         } finally {
             setLinkingRefs(false);
         }
@@ -537,8 +576,7 @@ const HipCareContextPanel = ({
             toast.success('Context update notification queued — awaiting ABDM callback');
             await fetchAll({ silent: true });
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Failed to notify context update';
-            toast.error(msg);
+            toast.error(formatHipApiError(err, 'Failed to notify context update'));
         } finally {
             setNotifyingRef(null);
         }
@@ -554,8 +592,7 @@ const HipCareContextPanel = ({
             const res = await previewCareContextFhir(resolvedPatientId, referenceNumber, { patientModel });
             setFhirPreview(res);
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Failed to build FHIR R4 bundle preview';
-            setFhirError(msg);
+            setFhirError(formatHipApiError(err, 'Failed to build FHIR R4 bundle preview'));
         } finally {
             setFhirLoading(false);
         }
@@ -566,7 +603,7 @@ const HipCareContextPanel = ({
         try {
             await navigator.clipboard.writeText(JSON.stringify(fhirPreview.bundle, null, 2));
             toast.success('FHIR R4 JSON copied');
-        } catch (_) {
+        } catch {
             toast.error('Clipboard copy unavailable');
         }
     };
@@ -609,6 +646,51 @@ const HipCareContextPanel = ({
         }));
     };
 
+    const handleAddClinicalRecord = async (e) => {
+        e.preventDefault();
+        if (!resolvedPatientId) return;
+        setClinicalSaving(true);
+        try {
+            const res = await addPatientClinicalRecord(resolvedPatientId, {
+                patientModel,
+                recordType: clinicalRecordType,
+                ...clinicalForm,
+            });
+            if (res?.success) {
+                await createCareContext({
+                    patientId: resolvedPatientId,
+                    patientModel,
+                    hiType: res.recordType,
+                    sourceDb: 'master',
+                    sourceModel: res.sourceModel,
+                    sourceRecordId: res.sourceRecordId,
+                    recordDate: res.recordDate,
+                    display: res.display,
+                });
+                toast.success(`${res.recordType} saved and registered as Care Context`);
+                setClinicalModalOpen(false);
+                setClinicalForm({
+                    vaccineName: '',
+                    doseNumber: '',
+                    administeredAt: todayIsoDate(),
+                    lotNumber: '',
+                    bloodPressure: '',
+                    pulse: '',
+                    temperature: '',
+                    spo2: '',
+                    weight: '',
+                    bloodGlucose: '',
+                    notes: '',
+                });
+                await fetchAll({ silent: true });
+            }
+        } catch (err) {
+            toast.error(formatHipApiError(err, 'Failed to record clinical entry'));
+        } finally {
+            setClinicalSaving(false);
+        }
+    };
+
     const handleCreateSubmit = async (e) => {
         e.preventDefault();
         if (!resolvedPatientId) return;
@@ -642,7 +724,7 @@ const HipCareContextPanel = ({
             setCreateForm((prev) => ({ ...prev, sourceRecordId: '', display: '' }));
             await fetchAll({ silent: true });
         } catch (err) {
-            const msg = err?.response?.data?.message || err?.message || 'Unable to register care context right now';
+            const msg = formatHipApiError(err, 'Unable to register care context right now');
             setCreateError(msg);
             toast.error(msg);
         } finally {
@@ -697,6 +779,14 @@ const HipCareContextPanel = ({
                     >
                         <FiMessageSquare size={13} />
                         Send SMS Deep-Link
+                    </button>
+                    <button
+                        type="button"
+                        className="abdm-hip-btn abdm-hip-btn--secondary abdm-hip-btn--sm"
+                        onClick={() => setClinicalModalOpen(true)}
+                    >
+                        <FiPlus size={13} />
+                        Record Vitals / Immunization
                     </button>
                     <button
                         type="button"
@@ -833,6 +923,20 @@ const HipCareContextPanel = ({
                                                         {cc.linkMethod === 'USER_INITIATED' ? 'User Linked' : 'HIP Linked'} · {formatDateOnly(cc.linkedAt)}
                                                     </span>
                                                 )}
+                                                {cc.metadata?.lastContextNotify?.status && (
+                                                    <span
+                                                        className={`abdm-hip-pill ${
+                                                            cc.metadata.lastContextNotify.status === 'ACKNOWLEDGED'
+                                                                ? 'abdm-hip-pill--green'
+                                                                : cc.metadata.lastContextNotify.status === 'FAILED'
+                                                                    ? 'abdm-hip-pill--red'
+                                                                    : 'abdm-hip-pill--amber'
+                                                        }`}
+                                                        style={{ fontSize: 10.5 }}
+                                                    >
+                                                        Notify: {cc.metadata.lastContextNotify.status}
+                                                    </span>
+                                                )}
                                                 {cc.linkStatus === 'FAILED' && cc.error?.message && (
                                                     <span style={{ fontSize: 11.5, color: '#b91c1c' }}>
                                                         {cc.error.code ? `${cc.error.code}: ` : ''}{cc.error.message}
@@ -871,6 +975,39 @@ const HipCareContextPanel = ({
                 </div>
             )}
 
+            {/* SMS Deep-Link Notification History */}
+            {smsNotifications.length > 0 && (
+                <div style={{ marginTop: 12, border: '1px solid #e2e8f0', borderRadius: 10, padding: '12px 14px', background: '#f8fafc' }}>
+                    <div style={{ fontWeight: 700, fontSize: 13, color: '#0f172a', marginBottom: 8 }}>
+                        PHR SMS Deep-Link Delivery History ({smsNotifications.length})
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {smsNotifications.slice(0, 8).map((s) => (
+                            <div key={s._id || s.requestId} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px', fontSize: 12 }}>
+                                <div>
+                                    <strong>{s.phoneNoMasked || 'Masked Mobile'}</strong> · {s.careContextInfo || 'Medical Records'}
+                                    <div className="abdm-hip-muted">
+                                        Sent: {formatDateTime(s.createdAt)} {s.notifiedAt ? `· Callback: ${formatDateTime(s.notifiedAt)}` : ''}
+                                        {s.error?.message ? ` · Error: ${s.error.code || ''} ${s.error.message}` : ''}
+                                    </div>
+                                </div>
+                                <span
+                                    className={`abdm-hip-pill ${
+                                        s.status === 'ACKNOWLEDGED'
+                                            ? 'abdm-hip-pill--green'
+                                            : s.status === 'FAILED'
+                                                ? 'abdm-hip-pill--red'
+                                                : 'abdm-hip-pill--amber'
+                                    }`}
+                                >
+                                    {s.status}
+                                </span>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+
             {/* SMS Deep-Link Modal */}
             <HipSmsDeepLinkModal
                 isOpen={smsModalOpen}
@@ -879,7 +1016,90 @@ const HipCareContextPanel = ({
                 patientModel={patientModel}
                 patient={patient}
                 defaultCareContextInfo={defaultSmsSummary}
+                onSent={() => fetchAll({ silent: true })}
             />
+
+            {/* Record Immunization / Wellness Entry Modal */}
+            {clinicalModalOpen && (
+                <div className="abdm-hip-modal-backdrop" role="dialog" aria-modal="true">
+                    <div className="abdm-hip-modal">
+                        <div className="abdm-hip-modal-header">
+                            <h4 className="abdm-hip-modal-title">Record Clinical Immunization / Wellness Vitals</h4>
+                            <button type="button" className="abdm-hip-btn abdm-hip-btn--ghost abdm-hip-btn--sm" onClick={() => setClinicalModalOpen(false)}>
+                                <FiX size={16} />
+                            </button>
+                        </div>
+                        <form onSubmit={handleAddClinicalRecord}>
+                            <div className="abdm-hip-modal-body">
+                                <div className="abdm-hip-field">
+                                    <label className="abdm-hip-label">Record Type</label>
+                                    <select className="abdm-hip-select" value={clinicalRecordType} onChange={(e) => setClinicalRecordType(e.target.value)}>
+                                        <option value="ImmunizationRecord">Immunization Record (Vaccine)</option>
+                                        <option value="WellnessRecord">Wellness &amp; Vitals Record</option>
+                                    </select>
+                                </div>
+                                {clinicalRecordType === 'ImmunizationRecord' ? (
+                                    <div className="abdm-hip-grid-2">
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Vaccine Name *</label>
+                                            <input type="text" className="abdm-hip-input" required placeholder="e.g. Td / Influenza / COVID-19" value={clinicalForm.vaccineName} onChange={(e) => setClinicalForm((p) => ({ ...p, vaccineName: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Dose Number</label>
+                                            <input type="text" className="abdm-hip-input" placeholder="e.g. Dose 1" value={clinicalForm.doseNumber} onChange={(e) => setClinicalForm((p) => ({ ...p, doseNumber: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Date Administered</label>
+                                            <input type="date" className="abdm-hip-input" value={clinicalForm.administeredAt} onChange={(e) => setClinicalForm((p) => ({ ...p, administeredAt: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Batch / Lot Number</label>
+                                            <input type="text" className="abdm-hip-input" value={clinicalForm.lotNumber} onChange={(e) => setClinicalForm((p) => ({ ...p, lotNumber: e.target.value }))} />
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="abdm-hip-grid-2">
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Blood Pressure (mmHg)</label>
+                                            <input type="text" className="abdm-hip-input" placeholder="120/80" value={clinicalForm.bloodPressure} onChange={(e) => setClinicalForm((p) => ({ ...p, bloodPressure: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Pulse (/min)</label>
+                                            <input type="number" className="abdm-hip-input" placeholder="72" value={clinicalForm.pulse} onChange={(e) => setClinicalForm((p) => ({ ...p, pulse: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Temperature (degF)</label>
+                                            <input type="number" step="0.1" className="abdm-hip-input" placeholder="98.6" value={clinicalForm.temperature} onChange={(e) => setClinicalForm((p) => ({ ...p, temperature: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">SpO2 (%)</label>
+                                            <input type="number" className="abdm-hip-input" placeholder="98" value={clinicalForm.spo2} onChange={(e) => setClinicalForm((p) => ({ ...p, spo2: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Weight (kg)</label>
+                                            <input type="number" step="0.1" className="abdm-hip-input" value={clinicalForm.weight} onChange={(e) => setClinicalForm((p) => ({ ...p, weight: e.target.value }))} />
+                                        </div>
+                                        <div className="abdm-hip-field">
+                                            <label className="abdm-hip-label">Blood Glucose (mg/dL)</label>
+                                            <input type="number" className="abdm-hip-input" value={clinicalForm.bloodGlucose} onChange={(e) => setClinicalForm((p) => ({ ...p, bloodGlucose: e.target.value }))} />
+                                        </div>
+                                    </div>
+                                )}
+                                <div className="abdm-hip-field">
+                                    <label className="abdm-hip-label">Clinical Notes</label>
+                                    <input type="text" className="abdm-hip-input" value={clinicalForm.notes} onChange={(e) => setClinicalForm((p) => ({ ...p, notes: e.target.value }))} />
+                                </div>
+                            </div>
+                            <div className="abdm-hip-modal-footer">
+                                <button type="button" className="abdm-hip-btn abdm-hip-btn--secondary" onClick={() => setClinicalModalOpen(false)}>Cancel</button>
+                                <button type="submit" className="abdm-hip-btn abdm-hip-btn--primary" disabled={clinicalSaving}>
+                                    {clinicalSaving ? 'Saving...' : 'Save & Register Care Context'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
 
             {/* Manual Create Care Context Modal */}
             {createModalOpen && (

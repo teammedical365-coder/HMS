@@ -8,6 +8,7 @@ import DoctorDashboard from './doctors/DoctorDashboard';
 import './RoleDashboard.css';
 import './hospitaladmin/HospitalAdminDashboard.css';
 import { FiSearch, FiCalendar, FiUsers, FiActivity, FiTrash2, FiEdit2, FiLayers } from 'react-icons/fi';
+import { safeReadStorageJson } from '../utils/abdmAccess';
 
 // Icon mapping — maps common path keywords to emojis
 const getIconForPath = (path, label) => {
@@ -47,7 +48,7 @@ const operationLinks = [
 const RoleDashboard = () => {
     const navigate = useNavigate();
     const location = useLocation();
-    const user = JSON.parse(localStorage.getItem('user') || '{}');
+    const user = safeReadStorageJson('user', {});
 
     const userName = user.name || 'Staff';
     const roleName = user.role || 'Staff';
@@ -596,7 +597,7 @@ const RoleDashboard = () => {
                                                                     Profile
                                                                 </button>
                                                                 {(() => {
-                                                                    const u = JSON.parse(localStorage.getItem('user') || '{}');
+                                                                    const u = safeReadStorageJson('user', {});
                                                                     const r = String(u._roleData?.name || u.role || '').toLowerCase();
                                                                     const p = u._roleData?.permissions || [];
                                                                     return r.includes('nurse') || p.includes('nurse_access');

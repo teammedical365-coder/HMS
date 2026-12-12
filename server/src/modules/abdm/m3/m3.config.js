@@ -9,6 +9,7 @@
 const crypto = require('crypto');
 const net = require('net');
 const abdmConfig = require('../abdm.config');
+const abdmRedisStore = require('../abdm.redisStore');
 const AbdmLinkToken = require('../../../models/abdmLinkToken.model');
 
 const e = process.env;
@@ -50,7 +51,10 @@ const FORBIDDEN_EXACT_HOSTS = new Set([
 ]);
 
 const RESERVED_INTERNAL_ROUTE_PREFIXES = Object.freeze([
+    '/api/abdm/m3/status',
     '/api/abdm/m3/readiness',
+    '/api/abdm/m3/overview',
+    '/api/abdm/m3/patients',
     '/api/abdm/m3/consents',
     '/api/abdm/m3/health-info',
     '/api/abdm/m3/audit-events',
@@ -111,6 +115,7 @@ const m3Config = {
     maxPageCount: clampInt(e.ABDM_M3_MAX_PAGE_COUNT, 100, 1, 500),
     maxEntriesPerPage: clampInt(e.ABDM_M3_MAX_ENTRIES_PER_PAGE, 50, 1, 200),
     maxEntryCiphertextBytes: clampInt(e.ABDM_M3_MAX_ENTRY_CIPHERTEXT_BYTES, 2000000, 1024, 5000000),
+    dataPushMaxBodyBytes: clampInt(e.ABDM_M3_DATA_PUSH_MAX_BODY_BYTES, 15 * 1024 * 1024, 2 * 1024 * 1024, 100 * 1024 * 1024),
     transientTxnTtlHours: clampInt(e.ABDM_M3_TRANSIENT_TXN_TTL_HOURS, 72, 1, 720),
     callbackReplayDriftMs: clampInt(e.ABDM_M3_CALLBACK_DRIFT_MS, 15 * 60 * 1000, 60 * 1000, 30 * 60 * 1000),
 
@@ -128,11 +133,24 @@ const m3Config = {
     callbackSuffixPatterns: {
         onConsentInit: /\/(?:hiu\/)?consent\/(?:v3\/)?request\/(?:hiu\/)?on-init$/i,
         onConsentStatus: /\/(?:hiu\/)?consent\/(?:v3\/)?request\/(?:hiu\/)?on-status$/i,
-        onConsentHiuNotify: /\/consent\/(?:v3\/)?request\/hiu\/notify$|\/hiu\/consent\/(?:v3\/)?request\/notify$/i,
+        onConsentHiuNotify: /\/consent\/(?:v3\/)?(?:request\/)?hiu\/notify$|\/hiu\/consent\/(?:v3\/)?(?:request\/)?notify$/i,
         onConsentFetch: /\/(?:hiu\/)?consent\/(?:v3\/)?(?:hiu\/)?on-fetch$/i,
         onHealthInfoHiuRequest: /\/(?:hiu\/)?(?:data-flow\/(?:v3\/)?)?health-information\/hiu\/on-request$|\/hiu\/(?:data-flow\/(?:v3\/)?)?health-information\/on-request$/i,
     },
 };
+
+/**
+ * Runtime M3 HIU feature gate evaluated dynamically from process.env.
+ * - Whenever ABDM_M3_ENABLED is set, it strictly controls runtime enablement ('true' vs 'false').
+ * - When ABDM_M3_ENABLED is omitted: active only in offline NODE_ENV=test suites; fail-closed (false) in non-test environments.
+ */
+function isM3Enabled() {
+    const raw = t(process.env.ABDM_M3_ENABLED);
+    if (raw !== '') {
+        return raw.toLowerCase() === 'true';
+    }
+    return t(process.env.NODE_ENV).toLowerCase() === 'test';
+}
 
 /**
  * Resolve tenant HIU facility ID cleanly without accepting untrusted client input.
@@ -426,9 +444,14 @@ function getM3ReadinessReport({ hospital = null } = {}) {
         blockers.push(encStatus.reason || 'ABDM_TOKEN_ENCRYPTION_KEY (required for ephemeral private key and PHI bundle encryption)');
     }
 
-    const enabled = e.ABDM_M3_ENABLED !== undefined
-        ? t(e.ABDM_M3_ENABLED, '').toLowerCase() === 'true'
-        : m3Config.enabled;
+    const rawEnabled = t(process.env.ABDM_M3_ENABLED);
+    const enabled = rawEnabled !== ''
+        ? rawEnabled.toLowerCase() === 'true'
+        : false;
+    const runtimeActive = isM3Enabled();
+    if (!enabled && !pendingExternal.some((p) => p.includes('ABDM_M3_ENABLED'))) {
+        pendingExternal.push('ABDM_M3_ENABLED=true (required to enable M3 HIU workflows in non-test environments)');
+    }
     const m3Crypto = require('./m3.crypto.service');
     const fideliusEnabledFlag = t(e.ABDM_M3_FIDELIUS_ENABLED, 'true').toLowerCase() !== 'false';
     const fideliusInteropVerified = Boolean(
@@ -440,8 +463,108 @@ function getM3ReadinessReport({ hospital = null } = {}) {
         blockers.push('ABDM_M3_FIDELIUS_ENABLED is explicitly disabled (M3-E crypto fail-closed)');
     }
 
+    const isCluster = abdmRedisStore.isMultiInstanceCluster();
+    const redisConfigured = abdmRedisStore.isRedisConfigured();
+    let redisConfigValid = false;
+    if (redisConfigured) {
+        try {
+            const rv = abdmRedisStore.validateRedisConfig({ requireConfigured: false });
+            redisConfigValid = Boolean(rv && rv.ok === true);
+        } catch (redisErr) {
+            redisConfigValid = false;
+            if (dataPushAuth.enforceSingleUseJti) {
+                blockers.push(redisErr.message || 'Invalid ABDM Redis configuration for cluster JTI replay protection');
+            }
+        }
+    }
+    const jtiClusterSafe = Boolean(!isCluster || (redisConfigured && redisConfigValid));
+    if (dataPushAuth.enforceSingleUseJti && isCluster && !redisConfigured) {
+        blockers.push('Shared Redis store (ABDM_REDIS_URL) is required for cluster-safe single-use JTI replay protection in multi-instance mode');
+    }
+    const jtiReplayMode = !dataPushAuth.enforceSingleUseJti
+        ? 'OAUTH_SESSION_BOUND_REQUEST_ID_REPLAY'
+        : (redisConfigured && redisConfigValid
+            ? 'STRICT_SINGLE_USE_JTI_REDIS_CLUSTER'
+            : (isCluster
+                ? 'STRICT_SINGLE_USE_JTI_UNSAFE_CLUSTER_FAIL_CLOSED'
+                : 'STRICT_SINGLE_USE_JTI_SINGLE_INSTANCE_MEMORY'));
+
+    const dbConnected = Boolean(require('mongoose')?.connection?.readyState === 1);
+    const prerequisiteChecks = {
+        featureFlag: {
+            key: 'featureFlag',
+            label: 'M3 Feature Flag (ABDM_M3_ENABLED)',
+            ready: runtimeActive,
+            status: runtimeActive ? 'PASS' : 'FAIL',
+            detail: runtimeActive
+                ? (enabled ? 'ABDM_M3_ENABLED=true configured' : 'Active in test runtime environment')
+                : 'ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)',
+            remediation: runtimeActive ? null : 'Set ABDM_M3_ENABLED=true in server environment config and verify M3 prerequisites.',
+        },
+        database: {
+            key: 'database',
+            label: 'MongoDB Database Connectivity',
+            ready: dbConnected,
+            status: dbConnected ? 'PASS' : 'FAIL',
+            detail: dbConnected ? 'MongoDB connected' : 'MongoDB connection inactive',
+            remediation: dbConnected ? null : 'Ensure MongoDB database is running and connected.',
+        },
+        tokenEncryption: {
+            key: 'tokenEncryption',
+            label: 'Encryption Key (ABDM_TOKEN_ENCRYPTION_KEY)',
+            ready: Boolean(encStatus.configured),
+            status: encStatus.configured ? 'PASS' : 'FAIL',
+            detail: encStatus.configured ? 'AES-256 token & PHI encryption key configured' : (encStatus.reason || 'Encryption key missing/invalid'),
+            remediation: encStatus.configured ? null : 'Configure a valid 64-hex (32-byte) ABDM_TOKEN_ENCRYPTION_KEY on the server.',
+        },
+        fideliusCrypto: {
+            key: 'fideliusCrypto',
+            label: 'Fidelius M3-E Cryptography',
+            ready: fideliusInteropVerified,
+            status: fideliusInteropVerified ? 'PASS' : 'FAIL',
+            detail: fideliusInteropVerified ? 'Fidelius Wei25519 interoperability verified' : 'Fidelius M3-E disabled or crypto self-test failed',
+            remediation: fideliusInteropVerified ? null : 'Ensure ABDM_M3_FIDELIUS_ENABLED is not false and crypto self-check succeeds.',
+        },
+        tenantContext: {
+            key: 'tenantContext',
+            label: 'Tenant & HIU Facility Context',
+            ready: Boolean(hospital),
+            status: hospital ? 'PASS' : 'WARN',
+            detail: hospital
+                ? `Scoped to facility ${hospital.name || String(hospital._id || '')}`
+                : 'No facility selected yet (platform context only)',
+            remediation: hospital ? null : 'Select a hospital or clinic facility before initiating HIU consent or record requests.',
+        },
+        hiuIdentity: {
+            key: 'hiuIdentity',
+            label: 'HIU Identifier',
+            ready: Boolean(hiuDetail.hiuId),
+            status: hiuDetail.hiuId ? 'PASS' : 'FAIL',
+            detail: hiuDetail.hiuId
+                ? `HIU ID configured via ${hiuDetail.source}`
+                : 'No HIU ID configured (facility abdm.hiuId and platform ABDM_HIU_ID both missing)',
+            remediation: hiuDetail.hiuId ? null : 'Configure ABDM_HIU_ID or facility abdm.hiuId registered on ABDM Gateway.',
+        },
+        peerDataPushTrust: {
+            key: 'peerDataPushTrust',
+            label: 'Peer Data-Push Auth & URL',
+            ready: Boolean(dataPushAuth.valid && dataPushCheck.valid),
+            status: (dataPushAuth.valid && dataPushCheck.valid) ? 'PASS' : 'WARN',
+            detail: (dataPushAuth.valid && dataPushCheck.valid)
+                ? 'Peer data-push JWT/JWKS trust and HTTPS URL configured'
+                : 'Peer data-push JWKS/URL or strict claims need configuration before live HIP pushes',
+            remediation: (dataPushAuth.valid && dataPushCheck.valid)
+                ? null
+                : 'Configure ABDM_M3_DATA_PUSH_JWKS_URL / PUBLIC_KEY, ISSUER, AUDIENCE, ALLOWED_CLIENTS, and HTTPS callback URL.',
+        },
+    };
+    const remediation = Object.values(prerequisiteChecks)
+        .filter((c) => !c.ready && c.remediation)
+        .map((c) => c.remediation);
+
     return {
         enabled,
+        runtimeActive,
         env: base.env,
         xCmId: base.xCmId,
         gatewayBase: base.gatewayBase,
@@ -450,10 +573,12 @@ function getM3ReadinessReport({ hospital = null } = {}) {
         dataPushUrlConfigured: Boolean(dataPushCheck.configured),
         dataPushUrlValid: Boolean(dataPushCheck.valid),
         dataPushPathValid: Boolean(dataPushPathCheck.valid),
+        dataPushMaxBodyBytes: m3Config.dataPushMaxBodyBytes,
         dataPushAuthConfigured: Boolean(dataPushAuth.valid),
         dataPushAuthStrictValid: Boolean(dataPushAuth.strictValid),
         dataPushAuthMissingFields: [...dataPushAuth.missingStrictFields],
-        jtiReplayMode: dataPushAuth.enforceSingleUseJti ? 'STRICT_SINGLE_USE_JTI' : 'OAUTH_SESSION_BOUND_REQUEST_ID_REPLAY',
+        jtiReplayMode,
+        jtiClusterSafe,
         tokenEncryptionReady: Boolean(encStatus.configured),
         callbackVerificationReady: Boolean(base.callbackVerificationReady),
         outboundGuardBlocked: Boolean(base.outboundGuardBlocked),
@@ -463,6 +588,8 @@ function getM3ReadinessReport({ hospital = null } = {}) {
         paths: { ...m3Config.paths },
         blockers,
         pendingExternal,
+        prerequisiteChecks,
+        remediation,
         readyForSchemaAndValidation: true,
         readyForM3EGatewayCrypto: fideliusInteropVerified,
         readyForLiveHiuTraffic: Boolean(
@@ -472,11 +599,19 @@ function getM3ReadinessReport({ hospital = null } = {}) {
             dataPushPathCheck.valid &&
             dataPushCheck.valid &&
             dataPushAuth.valid &&
+            (!dataPushAuth.enforceSingleUseJti || jtiClusterSafe) &&
             base.readyForLiveTraffic
         ),
     };
 }
 
+Object.defineProperty(m3Config, 'enabled', {
+    enumerable: true,
+    get() {
+        return t(process.env.ABDM_M3_ENABLED, 'false').toLowerCase() === 'true';
+    },
+});
+m3Config.isM3Enabled = isM3Enabled;
 m3Config.validateDataPushPath = validateDataPushPath;
 m3Config.resolveDataPushAuthConfig = resolveDataPushAuthConfig;
 m3Config.resolveHiuIdDetail = resolveHiuIdDetail;

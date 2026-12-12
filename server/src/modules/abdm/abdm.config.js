@@ -317,6 +317,15 @@ config.validateSecurityStartup = () => {
     if (!config.jwksUrl && !config.callbackPublicKey) {
         warnings.push('ABDM_JWKS_URL is not set; inbound ABDM callbacks will fail closed unless explicitly isolated in sandbox.');
     }
+    const activeIssuers = process.env.ABDM_JWT_ISSUER !== undefined
+        ? t(process.env.ABDM_JWT_ISSUER).split(',').map((s) => s.trim()).filter(Boolean)
+        : config.jwtIssuers;
+    const activeAudience = process.env.ABDM_JWT_AUDIENCE !== undefined
+        ? t(process.env.ABDM_JWT_AUDIENCE)
+        : config.jwtAudience;
+    if (isProdOrStaging && config.isConfigured() && (!activeIssuers.length || !activeAudience)) {
+        warnings.push('ABDM_JWT_ISSUER and ABDM_JWT_AUDIENCE should be configured in production/staging so callback JWT issuer/audience claims are enforced.');
+    }
 
     // 4. Enforce strict sandbox vs production configuration separation (all base URLs + xCmId + clientId)
     if (!['sandbox', 'production'].includes(env)) {
@@ -378,7 +387,37 @@ config.validateSecurityStartup = () => {
     const { validateAbdmRateLimiterConfig } = require('../../middleware/rateLimiter');
     const rateLimiterCheck = validateAbdmRateLimiterConfig();
 
-    return { ok: true, isProdOrStaging, env: config.env, entityType: config.entityType, encryption: encCheck, jwks: jwksCheck, rateLimiter: rateLimiterCheck, warnings };
+    let m3Readiness = null;
+    try {
+        const m3Config = require('./m3/m3.config');
+        const m3RuntimeActive = m3Config.isM3Enabled();
+        if (!m3RuntimeActive) {
+            warnings.push('ABDM M3 HIU workflows are disabled (ABDM_M3_ENABLED=false); HIU endpoints and data-push will fail closed with 503.');
+        } else {
+            const pushAuth = m3Config.resolveDataPushAuthConfig();
+            const pushUrlCheck = m3Config.inspectDataPushUrl();
+            m3Readiness = m3Config.getM3ReadinessReport();
+            if (isProdOrStaging && !pushAuth.strictValid) {
+                throw new Error(`[ABDM M3 Config Error] ABDM_M3_ENABLED=true requires peer data-push auth configuration: ${pushAuth.missingStrictFields.join(', ')}`);
+            }
+            if (isProdOrStaging && (!m3Readiness.tokenEncryptionReady || !m3Readiness.fideliusInteropVerified)) {
+                throw new Error('[ABDM M3 Config Error] ABDM_M3_ENABLED=true requires valid ABDM_TOKEN_ENCRYPTION_KEY and verified M3-E Fidelius cryptography.');
+            }
+            if (pushUrlCheck.configured && !pushUrlCheck.valid) {
+                throw new Error(`[ABDM M3 Config Error] ${pushUrlCheck.reason}`);
+            }
+            if (!isProdOrStaging && Array.isArray(m3Readiness.blockers) && m3Readiness.blockers.length > 0) {
+                warnings.push(`ABDM M3 readiness blockers detected: ${m3Readiness.blockers.join('; ')}`);
+            }
+        }
+    } catch (m3Err) {
+        if (m3Err && /ABDM M3 Config Error/i.test(m3Err.message)) {
+            throw m3Err;
+        }
+        warnings.push(`ABDM M3 startup readiness check warning: ${m3Err.message}`);
+    }
+
+    return { ok: true, isProdOrStaging, env: config.env, entityType: config.entityType, encryption: encCheck, jwks: jwksCheck, rateLimiter: rateLimiterCheck, m3Readiness, warnings };
 };
 
 /** Safe non-secret infrastructure readiness status report for admins & diagnostics. */

@@ -522,12 +522,43 @@ async function main() {
         );
     });
 
-    await runTest('Migration Script', 'migrate-abdm-unique-indexes validates non-destructive dry-run, duplicate refusal, and safe apply', async () => {
-        const { TARGET_USER_INDEXES } = require('../scripts/migrate-abdm-unique-indexes');
+    await runTest('Migration Script', 'migrate-abdm-unique-indexes validates non-destructive dry-run, duplicate refusal, schema alignment, and safe apply', async () => {
+        const { TARGET_USER_INDEXES, TARGET_INDEXES, analyzeCollectionIndexes } = require('../scripts/migrate-abdm-unique-indexes');
+        const UserModel = require('../src/models/user.model');
+        const ClinicPatientModel = require('../src/models/clinicPatient.model');
+        const { getTenantModels } = require('../src/db/tenantModels');
         assert.strictEqual(TARGET_USER_INDEXES.length, 2);
         assert.strictEqual(TARGET_USER_INDEXES[0].options.unique, true);
         assert.deepStrictEqual(TARGET_USER_INDEXES[0].options.partialFilterExpression, { 'abdm.abhaNumber': { $type: 'string', $gt: '' } });
         assert.deepStrictEqual(TARGET_USER_INDEXES[1].options.partialFilterExpression, { 'abdm.abhaAddress': { $type: 'string', $gt: '' } });
+
+        // P0-6: Master User, ClinicPatient & Tenant User schemas declare partial unique compound indexes and NO inline sparse ABHA indexes
+        assert.ok(TARGET_INDEXES && Array.isArray(TARGET_INDEXES.User) && Array.isArray(TARGET_INDEXES.ClinicPatient));
+        assert.strictEqual(UserModel.schema.path('abdm.abhaNumber').options.sparse, undefined);
+        assert.strictEqual(UserModel.schema.path('abdm.abhaAddress').options.sparse, undefined);
+        assert.strictEqual(ClinicPatientModel.schema.path('abdm.abhaNumber').options.sparse, undefined);
+        assert.strictEqual(ClinicPatientModel.schema.path('abdm.abhaAddress').options.sparse, undefined);
+
+        const toPseudoDbIndexes = (schemaIndexes) => schemaIndexes.map(([key, opts]) => ({
+            name: (opts && opts.name) || Object.entries(key).map(([k, v]) => `${k}_${v}`).join('_'),
+            key,
+            unique: Boolean(opts && opts.unique),
+            sparse: Boolean(opts && opts.sparse),
+            partialFilterExpression: (opts && opts.partialFilterExpression) || undefined,
+        }));
+        const userSchemaCheck = analyzeCollectionIndexes(toPseudoDbIndexes(UserModel.schema.indexes()), TARGET_INDEXES.User);
+        assert.strictEqual(userSchemaCheck.missingTargets.length, 0, 'User.schema must declare all partial unique ABHA indexes');
+        assert.strictEqual(userSchemaCheck.conflicting.length, 0, 'User.schema must have zero sparse/conflicting ABHA indexes');
+
+        const clinicSchemaCheck = analyzeCollectionIndexes(toPseudoDbIndexes(ClinicPatientModel.schema.indexes()), TARGET_INDEXES.ClinicPatient);
+        assert.strictEqual(clinicSchemaCheck.missingTargets.length, 0);
+        assert.strictEqual(clinicSchemaCheck.conflicting.length, 0);
+
+        const tenantFakeConn = { models: {}, model(n, s) { if (!s) throw new Error('missing'); this.models[n] = { schema: s }; return this.models[n]; } };
+        const tModels = getTenantModels(tenantFakeConn);
+        const tenantUserCheck = analyzeCollectionIndexes(toPseudoDbIndexes(tModels.User.schema.indexes()), TARGET_INDEXES.User);
+        assert.strictEqual(tenantUserCheck.missingTargets.length, 0);
+        assert.strictEqual(tenantUserCheck.conflicting.length, 0);
 
         const origConnCol = mongoose.connection.collection;
         let dropped = [];

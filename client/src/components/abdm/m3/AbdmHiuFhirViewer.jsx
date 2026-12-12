@@ -1,7 +1,8 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
     FiX,
     FiDownload,
+    FiEye,
     FiAlertTriangle,
     FiLock,
     FiShield,
@@ -11,10 +12,14 @@ import {
     FiFileText,
     FiPackage,
     FiCheckCircle,
+    FiClock,
 } from 'react-icons/fi';
 import {
     canDownloadRecord,
     parseFhirBundleForViewer,
+    buildClinicalTimeline,
+    stripForbiddenUiFields,
+    buildSafeAttachmentHref,
 } from '../../../utils/m3FhirViewer';
 
 const AbdmHiuFhirViewer = ({
@@ -33,6 +38,11 @@ const AbdmHiuFhirViewer = ({
     const record = detail?.record || null;
     const accessType = detail?.accessType || 'VIEW';
     const rawBundle = detail?.fhirBundle || null;
+    const currentViewKey = `${record?._id || record?.id || ''}|${open ? '1' : '0'}`;
+    const [viewModeState, setViewModeState] = useState({ key: '', mode: 'summary' });
+    const [previewDocKey, setPreviewDocKey] = useState(null);
+    const viewMode = viewModeState.key === currentViewKey ? viewModeState.mode : 'summary';
+    const setViewMode = (mode) => setViewModeState({ key: currentViewKey, mode });
 
     const recordInaccessible = Boolean(
         !record ||
@@ -50,6 +60,12 @@ const AbdmHiuFhirViewer = ({
             consentedHiTypes: Array.isArray(governingArtefact?.hiTypes) ? governingArtefact.hiTypes : null,
         });
     }, [open, canDecrypt, recordInaccessible, rawBundle, record, governingArtefact]);
+
+    const timeline = useMemo(
+        () => buildClinicalTimeline(parsedFhir),
+        [parsedFhir]
+    );
+    const { events: timelineEvents, undatedCount: undatedTimelineCount } = timeline;
 
     if (!open) return null;
 
@@ -100,21 +116,32 @@ const AbdmHiuFhirViewer = ({
                         )}
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         {canDecrypt && !recordInaccessible && rawBundle && (
-                            <button
-                                type="button"
-                                className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
-                                disabled={!downloadCheck.allowed || downloading}
-                                title={downloadCheck.allowed ? 'Download verified FHIR R4 JSON via authorized DOWNLOAD endpoint' : downloadCheck.reason}
-                                onClick={() => onDownloadJson && onDownloadJson(record._id || record.id)}
-                            >
-                                <FiDownload /> {downloading ? 'Preparing...' : 'Download FHIR JSON'}
-                            </button>
+                            <>
+                                <button
+                                    type="button"
+                                    className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm abdm-m3-no-print"
+                                    disabled={!downloadCheck.allowed}
+                                    title={downloadCheck.allowed ? 'Print clinical record summary' : downloadCheck.reason}
+                                    onClick={() => typeof window !== 'undefined' && window.print?.()}
+                                >
+                                    Print
+                                </button>
+                                <button
+                                    type="button"
+                                    className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm abdm-m3-no-print"
+                                    disabled={!downloadCheck.allowed || downloading}
+                                    title={downloadCheck.allowed ? 'Download verified FHIR R4 JSON via authorized DOWNLOAD endpoint' : downloadCheck.reason}
+                                    onClick={() => onDownloadJson && onDownloadJson(record._id || record.id)}
+                                >
+                                    <FiDownload /> {downloading ? 'Preparing...' : 'Download FHIR JSON'}
+                                </button>
+                            </>
                         )}
                         <button
                             type="button"
-                            className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm"
+                            className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm abdm-m3-no-print"
                             onClick={onClose}
                             aria-label="Close Viewer"
                         >
@@ -178,6 +205,82 @@ const AbdmHiuFhirViewer = ({
                                     </span>
                                 </div>
                             )}
+
+                            <div className="abdm-m3-filter-pills abdm-m3-no-print" role="tablist" aria-label="FHIR record view mode">
+                                {[
+                                    { id: 'summary', label: 'Clinical Summary' },
+                                    { id: 'timeline', label: 'Chronological Timeline' },
+                                    { id: 'json', label: 'Verified FHIR JSON' },
+                                ].map((mode) => (
+                                    <button
+                                        key={mode.id}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={viewMode === mode.id}
+                                        className={`abdm-m3-pill-btn ${viewMode === mode.id ? 'active' : ''}`}
+                                        onClick={() => setViewMode(mode.id)}
+                                    >
+                                        {mode.label}
+                                    </button>
+                                ))}
+                            </div>
+
+                            {viewMode === 'timeline' && (
+                                <div className="abdm-m3-card" data-testid="fhir-viewer-timeline">
+                                    <div className="abdm-m3-row-between" style={{ marginBottom: 8 }}>
+                                        <h4 className="abdm-m3-viewer-section-title" style={{ marginBottom: 0 }}>
+                                            <FiClock /> Chronological Clinical Timeline ({timelineEvents.length})
+                                        </h4>
+                                        {undatedTimelineCount > 0 && (
+                                            <span style={{ fontSize: '0.73rem', color: '#64748b' }}>
+                                                {undatedTimelineCount} undated item(s) omitted
+                                            </span>
+                                        )}
+                                    </div>
+                                    {timelineEvents.length === 0 ? (
+                                        <div className="abdm-m3-empty">
+                                            No dated clinical events found in this FHIR R4 bundle.
+                                        </div>
+                                    ) : (
+                                        <div className="abdm-m3-timeline">
+                                            {timelineEvents.map((ev, idx) => (
+                                                <div key={ev.id || idx} className="abdm-m3-timeline-item">
+                                                    <span className="abdm-m3-timeline-dot" />
+                                                    <div className="abdm-m3-row-between">
+                                                        <strong>{ev.title}</strong>
+                                                        <span className="abdm-m3-chip">{ev.category}</span>
+                                                    </div>
+                                                    {ev.subtitle && (
+                                                        <div style={{ color: '#475569', marginTop: 3 }}>{ev.subtitle}</div>
+                                                    )}
+                                                    <div style={{ color: '#64748b', fontSize: '0.72rem', marginTop: 3 }}>
+                                                        {formatDateTime(ev.timestamp)}{ev.status ? ` • ${ev.status}` : ''}
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {viewMode === 'json' && (
+                                <div className="abdm-m3-card" data-testid="fhir-viewer-json">
+                                    <div className="abdm-m3-row-between" style={{ marginBottom: 8 }}>
+                                        <h4 className="abdm-m3-viewer-section-title" style={{ marginBottom: 0 }}>
+                                            Verified Decrypted FHIR R4 JSON (Sanitized)
+                                        </h4>
+                                        <span className="abdm-m3-badge abdm-m3-badge-granted">
+                                            Secrets &amp; Staging Scrubbed
+                                        </span>
+                                    </div>
+                                    <pre className="abdm-m3-json-pre">
+                                        {JSON.stringify(stripForbiddenUiFields(rawBundle), null, 2)}
+                                    </pre>
+                                </div>
+                            )}
+
+                            {viewMode === 'summary' && (
+                                <>
 
                             {/* Patient & Encounter Context */}
                             <div className="abdm-m3-card abdm-m3-card-muted">
@@ -344,6 +447,36 @@ const AbdmHiuFhirViewer = ({
                                                         </table>
                                                     </div>
                                                 )}
+                                                {Array.isArray(dr.presentedForm) && dr.presentedForm.length > 0 && (
+                                                    <div className="abdm-m3-chips" style={{ marginTop: 8 }}>
+                                                        {dr.presentedForm.map((pf, pfIdx) => {
+                                                            const safeLink = buildSafeAttachmentHref(pf);
+                                                            if (!safeLink) {
+                                                                return (
+                                                                    <span key={pfIdx} className="abdm-m3-chip">
+                                                                        {pf.title} ({pf.contentType})
+                                                                    </span>
+                                                                );
+                                                            }
+                                                            return downloadCheck.allowed ? (
+                                                                <a
+                                                                    key={pfIdx}
+                                                                    href={safeLink.href}
+                                                                    download={safeLink.external ? undefined : `${pf.title || 'report'}.${safeLink.contentType.includes('pdf') ? 'pdf' : 'bin'}`}
+                                                                    target={safeLink.external ? '_blank' : undefined}
+                                                                    rel={safeLink.external ? 'noopener noreferrer' : undefined}
+                                                                    className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
+                                                                >
+                                                                    <FiDownload /> {pf.title || 'Download Attachment'}
+                                                                </a>
+                                                            ) : (
+                                                                <span key={pfIdx} className="abdm-m3-chip" title={downloadCheck.reason}>
+                                                                    {pf.title} (VIEW-only: download blocked)
+                                                                </span>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                )}
                                             </div>
                                         ))}
                                         {parsedFhir.imagingStudies.map((img, idx) => (
@@ -429,8 +562,8 @@ const AbdmHiuFhirViewer = ({
                                 </div>
                             )}
 
-                            {/* Conditions, Observations, Allergies, Immunizations, Documents & Invoices */}
-                            {(parsedFhir.conditions.length > 0 || parsedFhir.allergies.length > 0 || parsedFhir.immunizations.length > 0 || parsedFhir.observations.length > 0 || parsedFhir.documents.length > 0 || parsedFhir.invoices.length > 0) && (
+                            {/* Conditions, Observations, CarePlans, Allergies, Immunizations, Documents & Invoices */}
+                            {(parsedFhir.conditions.length > 0 || parsedFhir.allergies.length > 0 || parsedFhir.immunizations.length > 0 || (parsedFhir.carePlans || []).length > 0 || parsedFhir.observations.length > 0 || parsedFhir.documents.length > 0 || parsedFhir.invoices.length > 0) && (
                                 <div className="abdm-m3-card">
                                     <h4 className="abdm-m3-viewer-section-title">
                                         Additional Verified Clinical Resources
@@ -534,15 +667,99 @@ const AbdmHiuFhirViewer = ({
                                                 <div className="abdm-m3-table-wrap" style={{ marginTop: 4 }}>
                                                     <table className="abdm-m3-table">
                                                         <thead>
-                                                            <tr><th>Title</th><th>Type</th><th>Content Type</th><th>Date</th></tr>
+                                                            <tr><th>Title</th><th>Type</th><th>Content Type</th><th>Date</th><th>Attachment</th></tr>
                                                         </thead>
                                                         <tbody>
-                                                            {parsedFhir.documents.map((doc, idx) => (
-                                                                <tr key={doc.id || idx}>
-                                                                    <td><strong>{doc.title}</strong></td>
-                                                                    <td className="abdm-m3-mono">{doc.resourceType}</td>
-                                                                    <td className="abdm-m3-mono">{doc.contentType || '—'}</td>
-                                                                    <td>{formatDateTime(doc.date)}</td>
+                                                            {parsedFhir.documents.map((doc, idx) => {
+                                                                const docKey = doc.id || `doc-${idx}`;
+                                                                const safeLink = buildSafeAttachmentHref(doc);
+                                                                const canInlinePreview = Boolean(
+                                                                    safeLink && !safeLink.external &&
+                                                                    (safeLink.contentType.startsWith('image/') ||
+                                                                     safeLink.contentType === 'application/pdf' ||
+                                                                     safeLink.contentType === 'text/plain')
+                                                                );
+                                                                const isPreviewOpen = previewDocKey === docKey;
+                                                                return (
+                                                                    <React.Fragment key={docKey}>
+                                                                    <tr>
+                                                                        <td><strong>{doc.title}</strong></td>
+                                                                        <td className="abdm-m3-mono">{doc.resourceType}</td>
+                                                                        <td className="abdm-m3-mono">{doc.contentType || '—'}</td>
+                                                                        <td>{formatDateTime(doc.date)}</td>
+                                                                        <td>
+                                                                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                                                                                {canInlinePreview && (
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
+                                                                                        onClick={() => setPreviewDocKey(isPreviewOpen ? null : docKey)}
+                                                                                    >
+                                                                                        <FiEye /> {isPreviewOpen ? 'Hide Preview' : 'Preview'}
+                                                                                    </button>
+                                                                                )}
+                                                                                {safeLink ? (
+                                                                                    downloadCheck.allowed ? (
+                                                                                        <a
+                                                                                            href={safeLink.href}
+                                                                                            download={safeLink.external ? undefined : `${doc.title || 'attachment'}.${safeLink.contentType.includes('pdf') ? 'pdf' : safeLink.contentType.startsWith('image/') ? safeLink.contentType.split('/')[1] : 'bin'}`}
+                                                                                            target={safeLink.external ? '_blank' : undefined}
+                                                                                            rel={safeLink.external ? 'noopener noreferrer' : undefined}
+                                                                                            className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
+                                                                                        >
+                                                                                            <FiDownload /> Download
+                                                                                        </a>
+                                                                                    ) : (
+                                                                                        <span style={{ fontSize: '0.73rem', color: '#64748b' }}>VIEW-only (download locked)</span>
+                                                                                    )
+                                                                                ) : '—'}
+                                                                            </div>
+                                                                        </td>
+                                                                    </tr>
+                                                                    {isPreviewOpen && canInlinePreview && (
+                                                                        <tr>
+                                                                            <td colSpan={5} style={{ background: '#f8fafc', padding: 10 }}>
+                                                                                {safeLink.contentType.startsWith('image/') ? (
+                                                                                    <img
+                                                                                        src={safeLink.href}
+                                                                                        alt={doc.title || 'Clinical attachment'}
+                                                                                        style={{ maxWidth: '100%', maxHeight: 360, borderRadius: 6, border: '1px solid #cbd5e1' }}
+                                                                                    />
+                                                                                ) : (
+                                                                                    <iframe
+                                                                                        title={doc.title || 'Clinical PDF/Text Attachment'}
+                                                                                        src={safeLink.href}
+                                                                                        sandbox=""
+                                                                                        style={{ width: '100%', height: 340, border: '1px solid #cbd5e1', borderRadius: 6, background: '#fff' }}
+                                                                                    />
+                                                                                )}
+                                                                            </td>
+                                                                        </tr>
+                                                                    )}
+                                                                    </React.Fragment>
+                                                                );
+                                                            })}
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {(parsedFhir.carePlans || []).length > 0 && (
+                                            <div>
+                                                <strong style={{ fontSize: '0.8rem', color: '#334155' }}>Care Plans &amp; Follow-Up ({parsedFhir.carePlans.length})</strong>
+                                                <div className="abdm-m3-table-wrap" style={{ marginTop: 4 }}>
+                                                    <table className="abdm-m3-table">
+                                                        <thead>
+                                                            <tr><th>Title</th><th>Status / Intent</th><th>Description / Activities</th><th>Period</th></tr>
+                                                        </thead>
+                                                        <tbody>
+                                                            {parsedFhir.carePlans.map((cp, idx) => (
+                                                                <tr key={cp.id || idx}>
+                                                                    <td><strong>{cp.title}</strong></td>
+                                                                    <td>{[cp.status, cp.intent].filter(Boolean).join(' • ') || '—'}</td>
+                                                                    <td>{[cp.description, ...(cp.activities || [])].filter(Boolean).join(' • ') || '—'}</td>
+                                                                    <td>{[cp.periodStart ? formatDateTime(cp.periodStart) : null, cp.periodEnd ? formatDateTime(cp.periodEnd) : null].filter(Boolean).join(' → ') || '—'}</td>
                                                                 </tr>
                                                             ))}
                                                         </tbody>
@@ -557,14 +774,15 @@ const AbdmHiuFhirViewer = ({
                                                 <div className="abdm-m3-table-wrap" style={{ marginTop: 4 }}>
                                                     <table className="abdm-m3-table">
                                                         <thead>
-                                                            <tr><th>Resource</th><th>Code</th><th>Total Gross</th><th>Status</th><th>Date</th></tr>
+                                                            <tr><th>Resource</th><th>Code</th><th>Net / Gross Total</th><th>Line Items</th><th>Status</th><th>Date</th></tr>
                                                         </thead>
                                                         <tbody>
                                                             {parsedFhir.invoices.map((inv, idx) => (
                                                                 <tr key={inv.id || idx}>
                                                                     <td className="abdm-m3-mono">{inv.resourceType}</td>
                                                                     <td>{inv.code || '—'}</td>
-                                                                    <td><strong>{inv.totalGross || '—'}</strong></td>
+                                                                    <td><strong>{[inv.totalNet ? `Net: ${inv.totalNet}` : null, inv.totalGross ? `Gross: ${inv.totalGross}` : null].filter(Boolean).join(' • ') || '—'}</strong></td>
+                                                                    <td>{Array.isArray(inv.lineItems) && inv.lineItems.length > 0 ? inv.lineItems.map((li) => `${li.description}${li.amount ? ` (${li.amount})` : ''}`).join(', ') : '—'}</td>
                                                                     <td>{inv.status || '—'}</td>
                                                                     <td>{formatDateTime(inv.date)}</td>
                                                                 </tr>
@@ -595,6 +813,8 @@ const AbdmHiuFhirViewer = ({
                                         </ul>
                                     </div>
                                 </div>
+                            )}
+                                </>
                             )}
                         </div>
                     )}

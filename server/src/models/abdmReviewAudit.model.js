@@ -11,6 +11,7 @@ const IDENTITY_DECISIONS = [
 const REVIEW_STATUSES = [
     'NOT_REQUIRED',
     'PENDING_REVIEW',
+    'PROCESSING',
     'APPROVED_LINK',
     'REJECTED_LINK',
     'RESOLVED',
@@ -122,6 +123,10 @@ const schema = new mongoose.Schema({
         enum: REVIEW_STATUSES,
         default: 'NOT_REQUIRED',
         index: true,
+    },
+    processingStartedAt: {
+        type: Date,
+        default: null,
     },
     reviewedBy: {
         type: mongoose.Schema.Types.ObjectId,

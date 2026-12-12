@@ -48,14 +48,14 @@ import DoctorIPDOrdersPanel from '../../components/ipd/DoctorIPDOrdersPanel';
 import AbdmSection from '../../components/abdm/AbdmSection';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { HipCareContextPanel } from '../../components/abdm/hip';
-import { canAccessAbhaForUser, canAccessM3HiuSummary } from '../../utils/abdmAccess';
+import { canAccessAbhaForUser, canAccessHipForUser, canAccessM3HiuSummary, safeReadStorageJson } from '../../utils/abdmAccess';
 
 const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const { id: patientId, department: deptParam } = useParams();
     const departmentParam = deptParam && deptParam !== 'undefined' ? deptParam : 'Unassigned';
     const navigate = useNavigate();
 
-    const currentUser = JSON.parse(localStorage.getItem('user') || '{}');
+    const currentUser = safeReadStorageJson('user', {});
 
     // Role check for Edit access (Only Reception/Admins can edit; Doctors see read-only + download)
     const userRole = String(currentUser.role || '').toLowerCase();
@@ -69,6 +69,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const isDoctor = dynRole.includes('doctor') || userRole.includes('doctor');
     const isNurse = dynRole.includes('nurse') || userRole.includes('nurse') || permissions.includes('nurse_access');
     const canAccessAbha = canAccessAbhaForUser(currentUser);
+    const canAccessHip = canAccessHipForUser(currentUser);
     const m3HiuVisible = canAccessM3HiuSummary(currentUser);
 
     const [searchParams] = useSearchParams();
@@ -85,7 +86,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const [abhaDeniedByServer, setAbhaDeniedByServer] = useState(false);
     const abhaVisible = canAccessAbha && !abhaDeniedByServer;
     const isPatientPortalUser = userRole === 'patient' || dynRole === 'patient';
-    const canManageHipCareContexts = abhaVisible && !isPatientPortalUser && Boolean(currentUser?.hospitalId);
+    const canManageHipCareContexts = canAccessHip && !isPatientPortalUser && Boolean(currentUser?.hospitalId);
 
     // Consent & Document States
     const [consentList, setConsentList] = useState([]);
@@ -210,6 +211,8 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     };
 
     useEffect(() => {
+        setAbhaDeniedByServer(false);
+        setAbhaError('');
         if (patientId) {
             fetchProfile();
             fetchConsentAndDocs();
@@ -946,6 +949,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
             {/* ====== ABDM / ABHA INTEGRATION SECTION ====== */}
             {abhaVisible && patientData?._id && (
                 <AbdmSection 
+                    key={`abdm-${patientData._id}`}
                     patient={patientData} 
                     loadingStatus={abhaLoading}
                     statusError={abhaError}
@@ -966,10 +970,11 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
             )}
 
             {m3HiuVisible && patientData?._id && (
-                <AbdmHiuDashboard patient={patientData} compact={true} />
+                <AbdmHiuDashboard key={`hiu-${patientData._id}`} patient={patientData} compact={true} />
             )}
             {canManageHipCareContexts && patientData?._id && (
                 <HipCareContextPanel
+                    key={`hip-${patientData._id}`}
                     patient={patientData}
                     patientId={patientData._id}
                     patientModel="User"
@@ -1641,7 +1646,7 @@ const UnifiedPatientProfile = () => {
 
     let currentUser = {};
     try {
-        currentUser = JSON.parse(localStorage.getItem('user') || '{}');
+        currentUser = safeReadStorageJson('user', {});
     } catch {
         currentUser = {};
     }

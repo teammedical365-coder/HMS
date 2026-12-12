@@ -2,6 +2,7 @@
  * Shared client-side validation & ABDM Consent v1.4 constants (PRIVATE entity).
  * Single source of truth for AbdmSection (Profile modal) and AbdmRegistrationWidget (Pre-Reg).
  */
+import { safeReadStorageJson } from './abdmAccess.js';
 
 export const AADHAAR_INVALID_MESSAGE = 'Aadhaar Number is not valid';
 export const MOBILE_INVALID_MESSAGE = 'Please enter a valid mobile number.';
@@ -100,23 +101,17 @@ export function formatMaskedAadhaarPreview(rawValue) {
 }
 
 export function getLoggedInWorkerName() {
-    if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+    const parsed = safeReadStorageJson('user', null);
+    if (!parsed || typeof parsed !== 'object') {
         return 'Authorized Healthcare Worker';
     }
-    try {
-        const raw = localStorage.getItem('user');
-        if (!raw) return 'Authorized Healthcare Worker';
-        const parsed = JSON.parse(raw);
-        return String(
-            parsed?.name ||
-            parsed?.fullName ||
-            parsed?.username ||
-            parsed?.email ||
-            'Authorized Healthcare Worker'
-        ).trim();
-    } catch {
-        return 'Authorized Healthcare Worker';
-    }
+    return String(
+        parsed?.name ||
+        parsed?.fullName ||
+        parsed?.username ||
+        parsed?.email ||
+        'Authorized Healthcare Worker'
+    ).trim() || 'Authorized Healthcare Worker';
 }
 
 export function isAbdmConsentComplete({

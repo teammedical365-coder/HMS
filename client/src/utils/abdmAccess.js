@@ -140,6 +140,40 @@ export function canAccessAbhaForUser(user) {
     return isAllowedCoreRole || isAllowedAdminRole || isAllowedCustomClinicalRole;
 }
 
+/**
+ * Shared client-side capability helper for M2 HIP care-context / linking management.
+ * Intentionally independent of M1 ABHA status calls so M1 denial never hides M2 HIP actions.
+ * Matches backend `authorizeHipAccess` in `server/src/modules/abdmHip/abdmHip.controller.js`.
+ */
+export function canAccessHipForUser(user) {
+    if (!user || typeof user !== 'object') return false;
+    if (isExplicitlyDeniedAbhaRole(user)) return false;
+
+    const normalizedRole = resolveNormalizedAbhaRole(user);
+    const roleCompact = normalizedRole.replace(/[\s_]+/g, '');
+    if (roleCompact === 'patient') return false;
+
+    // Platform superadmin/centraladmin escalation remains blocked for demo accounts via isPlatformAdminForAbha
+    if (isPlatformAdminForAbha(user)) return true;
+    if (roleCompact === 'superadmin' || roleCompact === 'centraladmin') return false;
+    if (!user.hospitalId) return false;
+
+    const hasRoleData = Boolean(user._roleData && typeof user._roleData === 'object');
+    const perms = hasRoleData
+        ? (Array.isArray(user._roleData.permissions) ? user._roleData.permissions : [])
+        : (Array.isArray(user.permissions) ? user.permissions : []);
+
+    const isAllowedCoreRole = ALLOWED_ABHA_STAFF_ROLE_COMPACTS.has(roleCompact);
+    const isAllowedAdminRole = roleCompact === 'admin' && (
+        perms.includes('*') ||
+        perms.includes('admin_manage_roles') ||
+        perms.includes('admin_view_stats')
+    );
+    const isAllowedCustom = CUSTOM_ABHA_PERMISSIONS.some((p) => perms.includes(p)) || perms.includes('hip_manage');
+
+    return isAllowedCoreRole || isAllowedAdminRole || isAllowedCustom;
+}
+
 const M3_CLINICAL_PRACTITIONER_COMPACTS = new Set([
     'doctor',
     'clinicdoctor',
@@ -194,17 +228,23 @@ const M3_CUSTOM_PERMISSIONS = {
     READINESS: ['abdm_hiu_manage', 'abdm_manage', 'admin_manage_roles', 'admin_view_stats'],
 };
 
-function readStorageAuthUser(key) {
-    if (typeof localStorage === 'undefined') return null;
+export function safeReadStorageJson(key, fallback = null) {
+    if (typeof localStorage === 'undefined') return fallback;
     try {
         const raw = localStorage.getItem(key);
-        if (!raw) return null;
+        if (!raw) return fallback;
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-            return parsed;
-        }
+        if (parsed === null || parsed === undefined) return fallback;
+        return parsed;
     } catch {
-        // ignore corrupted storage entry and fall back
+        return fallback;
+    }
+}
+
+function readStorageAuthUser(key) {
+    const parsed = safeReadStorageJson(key, null);
+    if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+        return parsed;
     }
     return null;
 }
@@ -391,4 +431,80 @@ export function canAccessM3HiuStaffRoute(user) {
     const profile = getM3UserRoleProfile(user);
     if (!profile.valid || profile.isPatient || profile.isDeniedRole) return false;
     return canAccessM3HiuAction(user, 'VIEW_SUMMARY');
+}
+
+const AXIOS_GENERIC_STATUS_RE = /^Request failed with status code \d+$/i;
+
+const pickNestedAbdmErrorMessage = (rawError) => {
+    if (!rawError) return { code: null, message: null };
+    if (typeof rawError === 'string') {
+        return { code: null, message: rawError.trim() || null };
+    }
+    if (typeof rawError === 'object') {
+        const primary = Array.isArray(rawError) ? rawError[0] : rawError;
+        if (!primary || typeof primary !== 'object') {
+            return { code: null, message: primary ? String(primary).trim() : null };
+        }
+        const inner = (Array.isArray(primary.errors) && primary.errors[0]) || primary.error || null;
+        const code = (inner && typeof inner === 'object' && (inner.code || inner.errorCode))
+            || primary.code
+            || primary.errorCode
+            || null;
+        const detailText = Array.isArray(primary.details)
+            ? primary.details
+                .map((d) => (typeof d === 'string'
+                    ? d.trim()
+                    : (d?.message || d?.errorMessage || d?.description || d?.detail || '')))
+                .filter(Boolean)
+                .join('; ')
+            : '';
+        const msg = (inner && typeof inner === 'object'
+            ? (inner.message || inner.errorMessage || inner.description)
+            : (typeof inner === 'string' ? inner : null))
+            || primary.message
+            || primary.errorMessage
+            || primary.description
+            || primary.title
+            || detailText
+            || null;
+        return {
+            code: code ? String(code).trim() : null,
+            message: msg ? String(msg).trim() : null,
+        };
+    }
+    return { code: null, message: null };
+};
+
+export function formatHipApiError(err, fallback = 'ABDM HIP request failed') {
+    const errData = err?.response?.data || {};
+    const serverMsg = typeof errData?.message === 'string' ? errData.message.trim() : '';
+    const errMsg = typeof err?.message === 'string' ? err.message.trim() : '';
+    const { code: nestedCode, message: nestedMsg } = pickNestedAbdmErrorMessage(errData?.abdmError);
+
+    let baseMsg = (!AXIOS_GENERIC_STATUS_RE.test(serverMsg) && serverMsg)
+        || nestedMsg
+        || (!AXIOS_GENERIC_STATUS_RE.test(errMsg) && errMsg)
+        || serverMsg
+        || errMsg
+        || fallback;
+
+    const abdmCode = errData?.abdmCode
+        || nestedCode
+        || (/^ABDM-/i.test(String(errData?.code || '')) ? errData.code : null);
+    if (abdmCode && !baseMsg.includes(abdmCode)) {
+        baseMsg = `[${abdmCode}] ${baseMsg}`;
+    }
+
+    const parts = [baseMsg];
+    if (errData?.hipId && !baseMsg.includes(errData.hipId)) {
+        parts.push(`HIP ID: ${errData.hipId}`);
+    }
+    if (errData?.hint && !baseMsg.includes(errData.hint)) {
+        parts.push(errData.hint);
+    }
+    if (Number.isFinite(errData?.retryAfterSeconds) && !/retry in/i.test(baseMsg)) {
+        parts.push(`Retry in ${errData.retryAfterSeconds}s.`);
+    }
+
+    return parts.join(' — ');
 }

@@ -26,6 +26,7 @@ import './ReceptionDashboard.css';
 import './PatientRegistration.css';
 import CustomSelect from '../../components/common/CustomSelect';
 import { getAbdmLockedFields } from '../../utils/abdmValidation';
+import { canAccessAbhaForUser, safeReadStorageJson } from '../../utils/abdmAccess';
 
 const timeSlots = [
     '09:00', '09:30', '10:00', '10:30', '11:00', '11:30',
@@ -1993,7 +1994,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             let userId = selectedPatientId;
 
             if (isPatientPortal && !userId) {
-                const pU = JSON.parse(localStorage.getItem('patientUser') || '{}');
+                const pU = safeReadStorageJson('patientUser', {});
                 userId = pU.linkedPatientProfileId;
             }
 
@@ -2023,7 +2024,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                     }
                     setAbdmPreReg(null);
                     if (isPatientPortal) {
-                        const pU = JSON.parse(localStorage.getItem('patientUser') || '{}');
+                        const pU = safeReadStorageJson('patientUser', {});
                         pU.linkedPatientProfileId = userId;
                         pU.mrn = regRes.user.patientId || regRes.user.mrn;
                         localStorage.setItem('patientUser', JSON.stringify(pU));
@@ -2071,7 +2072,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
 
             if (!canBook) {
                 if (isPatientPortal) {
-                    const localU = JSON.parse(localStorage.getItem('patientUser') || '{}');
+                    const localU = safeReadStorageJson('patientUser', {});
                     toast.success("Patient Profile Registered Successfully! Redirecting...");
                     localU.registrationStatus = 'Completed';
                     if (userId) localU.linkedPatientProfileId = userId;
@@ -2230,7 +2231,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                         ? ` Token #${bookingRes.appointment.tokenNumber} assigned.` : '';
 
                     if (isPatientPortal) {
-                        const localU = JSON.parse(localStorage.getItem('patientUser') || '{}');
+                        const localU = safeReadStorageJson('patientUser', {});
                         const isReBook = selectedPatientId || localU.linkedPatientProfileId;
                         if (isReBook) {
                             toast.success(`Appointment Booked Successfully!${tokenMsg}`);
@@ -2656,7 +2657,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
 
                         {/* MAIN FORM AREA */}
                         <section className="reg-form-area" data-lenis-prevent="true">
-                            {!selectedPatientId && !isEditingProfileOnly && (
+                            {!isPatientPortal && !selectedPatientId && !isEditingProfileOnly && canAccessAbhaForUser(currentUser) && (
                                 <AbdmRegistrationWidget
                                     formDemographics={{
                                         name: `${intakeForm.firstName || ''} ${intakeForm.lastName || ''}`.trim(),
@@ -2675,6 +2676,10 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                             dob: fill.dob || prev.dob,
                                             age: fill.age || prev.age,
                                             mobile: fill.mobile || prev.mobile,
+                                            email: fill.email || prev.email,
+                                            address: fill.address || prev.address,
+                                            state: fill.stateName || prev.state,
+                                            zipCode: fill.pincode || prev.zipCode,
                                         }));
                                     }}
                                     onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`)}
@@ -3023,7 +3028,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                 </div>
 
                                 {/* OPTIONAL INSURANCE, TPA & GOVERNMENT HEALTH POLICY SECTION */}
-                                {!isPatientPortal && (
+                                {!isPatientPortal && canAccessAbhaForUser(currentUser) && (
                                     <PatientPolicySection
                                         mode="form"
                                         value={policyDraft}
@@ -3322,7 +3327,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         );
     }
 
-    if (viewMode === 'scan-share' && !isPatientPortal) {
+    if (viewMode === 'scan-share' && !isPatientPortal && canAccessAbhaForUser(currentUser)) {
         return (
             <div className="reception-dashboard" style={{ maxWidth: '1280px', margin: '0 auto', padding: '20px' }}>
                 <ScanShareDashboard onBack={() => navigate('/reception/dashboard')} />
@@ -4473,7 +4478,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                         </button>
                                     </div>
                                 </div>
-                                {!isPatientPortal && (
+                                {!isPatientPortal && canAccessAbhaForUser(currentUser) && (
                                     <div
                                         className="rec-quick-card rec-split-card rec-split-blue"
                                         onClick={() => navigate('/reception/dashboard?view=scan-share')}

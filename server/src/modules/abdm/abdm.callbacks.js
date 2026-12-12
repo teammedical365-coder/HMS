@@ -55,7 +55,7 @@ const abdmCallbackLimiter = (req, res, next) => getAbdmCallbackLimiter()(req, re
 abdmCallbackLimiter.resetKey = (key) => getAbdmCallbackLimiter().resetKey(key);
 abdmCallbackLimiter.getKey = (key) => getAbdmCallbackLimiter().getKey(key);
 
-if (String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim()) {
+if (String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || process.env.ABDM_REDIS_URL || process.env.REDIS_URL || '').trim()) {
     getAbdmCallbackLimiter();
 }
 
@@ -70,8 +70,7 @@ let jwks = null;
 let cachedJwksUrl = null;
 let lastJwksResetAt = 0;
 const lastKidRefreshAt = new Map();
-let cachedPublicKeyPem = null;
-let importedPublicKey = null;
+const importedSpkiKeys = new Map();
 
 const callbackStats = {
     totalAccepted: 0,
@@ -114,6 +113,7 @@ async function getJose() {
 }
 
 async function buildRemoteJwks(forceReset = false) {
+    const crypto = require('crypto');
     const jose = await getJose();
     const jwksCheck = config.parseJwksUrl(config.jwksUrl);
     if (!jwksCheck.valid || !jwksCheck.url) {
@@ -138,6 +138,23 @@ async function buildRemoteJwks(forceReset = false) {
                 if (err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
                     throw err;
                 }
+                console.warn('[ABDM] Gateway token fetch for ABDM JWKS failed:', err.message);
+                throw new Error(`Unable to obtain Gateway token for ABDM JWKS fetch: ${err.message}`);
+            }
+            if (jose.customFetch) {
+                options[jose.customFetch] = async (fetchUrl, fetchInit = {}) => {
+                    const hdrs = new Headers(fetchInit.headers || {});
+                    hdrs.set('REQUEST-ID', crypto.randomUUID());
+                    hdrs.set('TIMESTAMP', new Date().toISOString());
+                    hdrs.set('X-CM-ID', config.xCmId || 'sbx');
+                    if (client.isConfigured()) {
+                        try {
+                            const freshTok = await client.getGatewayToken();
+                            if (freshTok) hdrs.set('Authorization', `Bearer ${freshTok}`);
+                        } catch (_) {}
+                    }
+                    return fetch(fetchUrl, { ...fetchInit, headers: hdrs });
+                };
             }
         }
         jwks = jose.createRemoteJWKSet(new URL(jwksCheck.url), options);
@@ -145,34 +162,51 @@ async function buildRemoteJwks(forceReset = false) {
     return jwks;
 }
 
-async function getPublicKeyMaterial() {
+async function getPublicKeyMaterial(alg = 'RS256') {
     const jose = await getJose();
     if (config.jwksUrl) {
         return buildRemoteJwks(false);
     }
     if (config.callbackPublicKey) {
-        if (!importedPublicKey || cachedPublicKeyPem !== config.callbackPublicKey) {
-            cachedPublicKeyPem = config.callbackPublicKey;
-            importedPublicKey = await jose.importSPKI(config.callbackPublicKey, 'RS256');
+        const cleanAlg = typeof alg === 'string' && ALLOWED_CALLBACK_ALGORITHMS.includes(alg) ? alg : 'RS256';
+        const cacheKey = `${cleanAlg}:${config.callbackPublicKey}`;
+        let imported = importedSpkiKeys.get(cacheKey);
+        if (!imported) {
+            if (importedSpkiKeys.size >= 24) importedSpkiKeys.clear();
+            imported = await jose.importSPKI(config.callbackPublicKey, cleanAlg);
+            importedSpkiKeys.set(cacheKey, imported);
         }
-        return importedPublicKey;
+        return imported;
     }
     throw new Error('No ABDM callback verification key configured');
 }
 
 function buildJwtVerifyOptions() {
+    const requiredClaims = ['exp'];
     const opts = {
         algorithms: ALLOWED_CALLBACK_ALGORITHMS,
         clockTolerance: 60,
-        requiredClaims: ['exp'],
+        requiredClaims,
     };
-    if (Array.isArray(config.jwtIssuers) && config.jwtIssuers.length === 1) {
-        opts.issuer = config.jwtIssuers[0];
-    } else if (Array.isArray(config.jwtIssuers) && config.jwtIssuers.length > 1) {
-        opts.issuer = config.jwtIssuers;
+    const rawIss = process.env.ABDM_JWT_ISSUER !== undefined
+        ? String(process.env.ABDM_JWT_ISSUER || '').split(',').map((s) => s.trim()).filter(Boolean)
+        : (Array.isArray(config.jwtIssuers) ? config.jwtIssuers : []);
+    if (rawIss.length === 1) {
+        opts.issuer = rawIss[0];
+        requiredClaims.push('iss');
+    } else if (rawIss.length > 1) {
+        opts.issuer = rawIss;
+        requiredClaims.push('iss');
     }
-    if (config.jwtAudience) {
-        opts.audience = config.jwtAudience;
+    const rawAud = process.env.ABDM_JWT_AUDIENCE !== undefined
+        ? String(process.env.ABDM_JWT_AUDIENCE || '').split(',').map((s) => s.trim()).filter(Boolean)
+        : String(config.jwtAudience || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (rawAud.length === 1) {
+        opts.audience = rawAud[0];
+        requiredClaims.push('aud');
+    } else if (rawAud.length > 1) {
+        opts.audience = rawAud;
+        requiredClaims.push('aud');
     }
     return opts;
 }
@@ -180,7 +214,14 @@ function buildJwtVerifyOptions() {
 async function verifySignature(token) {
     const jose = await getJose();
     const verifyOptions = buildJwtVerifyOptions();
-    const keySource = await getPublicKeyMaterial();
+    let keySource = config.jwksUrl ? await buildRemoteJwks(false) : null;
+    const header = jose.decodeProtectedHeader(token);
+    if (!header || typeof header.alg !== 'string' || !ALLOWED_CALLBACK_ALGORITHMS.includes(header.alg)) {
+        throw new Error('Unsupported or missing callback JWT algorithm');
+    }
+    if (!keySource) {
+        keySource = await getPublicKeyMaterial(header.alg);
+    }
 
     let verified;
     try {

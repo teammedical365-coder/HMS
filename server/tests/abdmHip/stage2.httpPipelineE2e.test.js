@@ -917,23 +917,28 @@ describe('ABDM M2 HIP Stage 2 — Localhost Full Express HTTP Pipeline E2E', () 
         assert.equal(gwOnReq.body.hiRequest.transactionId, 'stage2-tx-e2e-1');
         assert.equal(gwOnReq.body.hiRequest.sessionStatus, 'ACKNOWLEDGED');
 
-        // Direct push to HIU has ZERO gateway headers
+        // Direct push to HIU has ZERO gateway headers & uses 0-indexed pageNumber
         assert.equal(mockHiu.requests.length, 1);
         const pushReq = mockHiu.requests[0];
         assert.equal(pushReq.url, '/hiu/data-push');
         assert.equal(pushReq.headers.authorization, undefined);
         assert.equal(pushReq.headers['x-cm-id'], undefined);
         assert.equal(pushReq.headers['x-hip-id'], undefined);
+        assert.match(pushReq.headers['request-id'], /^[0-9a-f-]{36}$/i);
+        assert.ok(pushReq.headers.timestamp);
+        assert.equal(pushReq.body.pageNumber, 0);
+        assert.equal(pushReq.body.pageCount, 1);
         assert.equal(pushReq.body.entries.length, 1);
         assert.equal(pushReq.body.entries[0].careContextReference, ccRef);
 
-        // HIU decrypts Curve25519 Fidelius cipher & validates NRCeS FHIR R4 Bundle
+        // HIU decrypts Curve25519 Fidelius cipher & validates NRCeS FHIR R4 Bundle + MD5 checksum
         const decryptedJson = hipCrypto.decryptFhirPayload({
             encryptedBase64: pushReq.body.entries[0].content,
             receiverPrivateKeyHex: hiuKeys.privateKeyHex,
             receiverNonceBase64: hiuKeys.nonceBase64,
             senderPublicKeyBase64: pushReq.body.keyMaterial.dhPublicKey.keyValue,
             senderNonceBase64: pushReq.body.keyMaterial.nonce,
+            expectedChecksum: pushReq.body.entries[0].checksum,
         });
         const bundle = JSON.parse(decryptedJson);
         assert.equal(hipFhirBuilder.validateFhirBundle(bundle, 'DiagnosticReport'), true);

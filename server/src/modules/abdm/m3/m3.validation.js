@@ -85,10 +85,10 @@ const HI_TYPE_DETECTION_PATTERNS = Object.freeze([
     { hiType: 'DiagnosticReport', pattern: /diagnostic\s*report|diagnosticreport|imagingstudy|721981007/i },
     { hiType: 'DischargeSummary', pattern: /discharge\s*summary|373942005/i },
     { hiType: 'ImmunizationRecord', pattern: /immunization|41000179103/i },
-    { hiType: 'WellnessRecord', pattern: /wellness|vitals/i },
+    { hiType: 'WellnessRecord', pattern: /wellness|vital\s*signs|85353-1|vitals/i },
     { hiType: 'OPConsultation', pattern: /op\s*consultation|outpatient|consult|371530004/i },
     { hiType: 'HealthDocumentRecord', pattern: /health\s*document|healthdocument|documentreference|419891008/i },
-    { hiType: 'Invoice', pattern: /invoice|chargeitem|bill|financial/i },
+    { hiType: 'Invoice', pattern: /\binvoice\b|\bchargeitem\b|\bbilling\b|\bfinancial\b|invoicerecord/i },
 ]);
 const AUDIT_OUTCOMES = Object.freeze(['SUCCESS', 'DENIED', 'FAILURE']);
 const PATIENT_MODELS = Object.freeze(['User', 'ClinicPatient']);
@@ -806,8 +806,11 @@ function validateRecordAccess({ consentArtefact, retrievedRecord, accessType = '
     if (!isPlainObject(consentArtefact) || !trimStr(consentArtefact.consentId)) {
         errors.push('Valid governing Consent Artefact is required for record access');
     } else {
-        if (consentArtefact.status !== 'GRANTED' || consentArtefact.revokedAt) {
-            errors.push(`Access denied: governing Consent Artefact is '${consentArtefact.revokedAt ? 'REVOKED' : consentArtefact.status}'`);
+        if (consentArtefact.status !== 'GRANTED' || consentArtefact.revokedAt || consentArtefact.supersededByConsentId) {
+            const stateLabel = consentArtefact.revokedAt
+                ? 'REVOKED'
+                : (consentArtefact.supersededByConsentId ? 'SUPERSEDED' : consentArtefact.status);
+            errors.push(`Access denied: governing Consent Artefact is '${stateLabel}'`);
         }
         const artEraseAt = parseIsoDate(consentArtefact.permission && consentArtefact.permission.dataEraseAt);
         if (!artEraseAt || artEraseAt.getTime() <= nowDate.getTime()) {
@@ -816,6 +819,15 @@ function validateRecordAccess({ consentArtefact, retrievedRecord, accessType = '
         const mode = trimStr((consentArtefact.permission && consentArtefact.permission.accessMode) || 'VIEW').toUpperCase();
         if (normalizedAccess === 'DOWNLOAD' && mode === 'VIEW') {
             errors.push('Access denied: Consent Artefact permits VIEW only and prohibits offline DOWNLOAD');
+        }
+        if (
+            retrievedRecord &&
+            trimStr(retrievedRecord.hiType) &&
+            Array.isArray(consentArtefact.hiTypes) &&
+            consentArtefact.hiTypes.length > 0 &&
+            !consentArtefact.hiTypes.includes(trimStr(retrievedRecord.hiType))
+        ) {
+            errors.push(`Access denied: HI type '${trimStr(retrievedRecord.hiType)}' is no longer permitted by the current Consent Artefact`);
         }
     }
 
@@ -1176,6 +1188,11 @@ function inferHiTypeFromFhirBundle(bundle, { allowedHiTypes = [], preferredHiTyp
     const compHints = [];
     if (comp) {
         if (comp.title) compHints.push(String(comp.title));
+        if (comp.meta && Array.isArray(comp.meta.profile)) {
+            for (const prof of comp.meta.profile) {
+                if (prof) compHints.push(String(prof));
+            }
+        }
         if (comp.type && typeof comp.type === 'object') {
             if (comp.type.text) compHints.push(String(comp.type.text));
             if (Array.isArray(comp.type.coding)) {
@@ -1188,16 +1205,16 @@ function inferHiTypeFromFhirBundle(bundle, { allowedHiTypes = [], preferredHiTyp
     }
     const compHintText = compHints.join(' ').trim();
     if (compHintText) {
-        // Prefer OP Consultation / Discharge Summary explicit Composition headers over child resource heuristics
+        // Explicit Invoice / Wellness titles & profiles must win over generic SNOMED 371530004 Composition codes
         const compRuleOrder = [
-            HI_TYPE_DETECTION_PATTERNS[5], // OPConsultation
+            HI_TYPE_DETECTION_PATTERNS[7], // Invoice
+            HI_TYPE_DETECTION_PATTERNS[4], // WellnessRecord
+            HI_TYPE_DETECTION_PATTERNS[3], // ImmunizationRecord
             HI_TYPE_DETECTION_PATTERNS[2], // DischargeSummary
             HI_TYPE_DETECTION_PATTERNS[0], // Prescription
             HI_TYPE_DETECTION_PATTERNS[1], // DiagnosticReport
-            HI_TYPE_DETECTION_PATTERNS[3], // ImmunizationRecord
-            HI_TYPE_DETECTION_PATTERNS[4], // WellnessRecord
             HI_TYPE_DETECTION_PATTERNS[6], // HealthDocumentRecord
-            HI_TYPE_DETECTION_PATTERNS[7], // Invoice
+            HI_TYPE_DETECTION_PATTERNS[5], // OPConsultation
         ];
         for (const rule of compRuleOrder) {
             if (rule.pattern.test(compHintText)) {
@@ -1416,6 +1433,32 @@ function validateAndSummarizeFhirBundle(bundle, { allowedHiTypes = [], preferred
     const rawDate = (comp && comp.date) || bundle.timestamp || (bundle.meta && bundle.meta.lastUpdated) || null;
     const parsedClinicalDate = rawDate ? parseIsoDate(rawDate) : null;
 
+    let attachmentCount = 0;
+    const contentTypeSet = new Set();
+    for (const entryItem of bundle.entry) {
+        const res = entryItem && entryItem.resource;
+        if (!res || typeof res !== 'object') continue;
+        if (res.resourceType === 'DocumentReference' && Array.isArray(res.content)) {
+            for (const c of res.content) {
+                const att = c && c.attachment;
+                if (att && (att.url || att.data || att.title)) {
+                    attachmentCount += 1;
+                    if (att.contentType) contentTypeSet.add(sanitizeSummaryText(att.contentType, 80));
+                }
+            }
+        } else if (res.resourceType === 'DiagnosticReport' && Array.isArray(res.presentedForm)) {
+            for (const att of res.presentedForm) {
+                if (att && (att.url || att.data || att.title)) {
+                    attachmentCount += 1;
+                    if (att.contentType) contentTypeSet.add(sanitizeSummaryText(att.contentType, 80));
+                }
+            }
+        } else if (res.resourceType === 'Binary') {
+            attachmentCount += 1;
+            if (res.contentType) contentTypeSet.add(sanitizeSummaryText(res.contentType, 80));
+        }
+    }
+
     const titleSource = (comp && (comp.title || (comp.type && comp.type.text))) || `${detectedHiType} Bundle`;
     return {
         ok: true,
@@ -1432,6 +1475,8 @@ function validateAndSummarizeFhirBundle(bundle, { allowedHiTypes = [], preferred
             encounterType,
             resourceCount: bundle.entry.length,
             sectionTitles,
+            attachmentCount,
+            attachmentContentTypes: Array.from(contentTypeSet).slice(0, 10),
         },
     };
 }

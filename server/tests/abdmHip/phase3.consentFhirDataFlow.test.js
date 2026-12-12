@@ -16,6 +16,7 @@ const {
 
 const hipConstants = require('../../src/modules/abdmHip/hipConstants');
 const hipCrypto = require('../../src/modules/abdmHip/hipCrypto.service');
+const m3Crypto = require('../../src/modules/abdm/m3/m3.crypto.service');
 const hipFhirBuilder = require('../../src/modules/abdmHip/hipFhirBuilder.service');
 const { HipGatewayAdapter } = require('../../src/modules/abdmHip/hipGateway.adapter');
 const { createPatientResolver } = require('../../src/modules/abdmHip/hipPatientResolver.service');
@@ -268,7 +269,11 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
             receiverPublicKeyBase64: hiuKeys.publicKeyBase64,
             receiverNonceBase64: hiuKeys.nonceBase64,
         });
-        assert.match(encrypted.checksum, /^[0-9a-f]{64}$/);
+        assert.match(encrypted.checksum, /^[0-9a-f]{32}$/);
+        assert.equal(
+            encrypted.checksum,
+            crypto.createHash('md5').update(Buffer.from(plaintextJson, 'utf8')).digest('hex')
+        );
 
         const decrypted = hipCrypto.decryptFhirPayload({
             encryptedBase64: encrypted.encryptedBase64,
@@ -276,8 +281,59 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
             receiverNonceBase64: hiuKeys.nonceBase64,
             senderPublicKeyBase64: hipKeys.publicKeyBase64,
             senderNonceBase64: hipKeys.nonceBase64,
+            expectedChecksum: encrypted.checksum,
         });
         assert.equal(decrypted, plaintextJson);
+
+        // 4b. Tampered MD5 checksum must fail closed
+        const wrongChecksum = `${encrypted.checksum[0] === '0' ? '1' : '0'}${encrypted.checksum.slice(1)}`;
+        assert.throws(
+            () => hipCrypto.decryptFhirPayload({
+                encryptedBase64: encrypted.encryptedBase64,
+                receiverPrivateKeyHex: hiuKeys.privateKeyHex,
+                receiverNonceBase64: hiuKeys.nonceBase64,
+                senderPublicKeyBase64: hipKeys.publicKeyBase64,
+                senderNonceBase64: hipKeys.nonceBase64,
+                expectedChecksum: wrongChecksum,
+            }),
+            /checksum mismatch/i
+        );
+
+        // 4c. Reject non-Wei25519 keys (P-256 SPKI, X25519 SPKI, torsion point)
+        const p256Key = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+        const p256SpkiB64 = p256Key.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+        assert.throws(() => hipCrypto.decodePublicKey(p256SpkiB64), /Unsupported SPKI curve parameters/i);
+
+        const x25519Key = crypto.generateKeyPairSync('x25519');
+        const x25519SpkiB64 = x25519Key.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+        assert.throws(() => hipCrypto.decodePublicKey(x25519SpkiB64), /X25519|unsupported/i);
+
+        const torsionB64 = 'BCqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqrSRRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+        assert.throws(() => hipCrypto.decodePublicKey(torsionB64), /small cofactor subgroup/i);
+
+        // 4d. Reject malformed non-UTF8 plaintext cleanly (fatal decoder)
+        const invalidUtf8 = Buffer.from([0xff, 0xfe, 0xfd]);
+        const badSession = hipCrypto.deriveSessionKeyAndIv({
+            privateKeyHex: hipKeys.privateKeyHex,
+            peerPublicKeyBase64: hiuKeys.publicKeyBase64,
+            senderNonceBase64: hipKeys.nonceBase64,
+            receiverNonceBase64: hiuKeys.nonceBase64,
+        });
+        const badCipher = crypto.createCipheriv('aes-256-gcm', badSession.aesKey, badSession.iv, { authTagLength: 16 });
+        const badCombined = Buffer.concat([badCipher.update(invalidUtf8), badCipher.final(), badCipher.getAuthTag()]);
+        badSession.sharedSecret.fill(0);
+        badSession.aesKey.fill(0);
+        badSession.xorNonce.fill(0);
+        assert.throws(
+            () => hipCrypto.decryptFhirPayload({
+                encryptedBase64: badCombined.toString('base64'),
+                receiverPrivateKeyHex: hiuKeys.privateKeyHex,
+                receiverNonceBase64: hiuKeys.nonceBase64,
+                senderPublicKeyBase64: hipKeys.publicKeyBase64,
+                senderNonceBase64: hipKeys.nonceBase64,
+            }),
+            /encoded data was not valid|UTF-8/i
+        );
 
         // 5. GCM auth tag failure when 1 byte of ciphertext OR nonce is tampered
         const tamperedBuf = Buffer.from(encrypted.encryptedBase64, 'base64');
@@ -303,6 +359,95 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
                 senderNonceBase64: hipKeys.nonceBase64,
             })
         );
+    });
+
+    it('Test 1b: M2 hipCrypto <-> M3 m3Crypto bidirectional interoperability & official fidelius-cli reference vector', async () => {
+        // Official mgrmtech/fidelius-cli reference vector
+        const vec = {
+            senderNonce: 'lmXgblZwotx+DfBgKJF0lZXtAXgBEYr5khh79Zytr2Y=',
+            requesterNonce: '6uj1RdDUbcpI3lVMZvijkMC8Te20O4Bcyz0SyivX8Eg=',
+            senderPrivateKeyHex: Buffer.from('AYhVZpbVeX4KS5Qm/W0+9Ye2q3rnVVGmqRICmseWni4=', 'base64').toString('hex'),
+            senderPublicKeyRaw: 'BABVt+mpRLMXiQpIfEq6bj8hlXsdtXIxLsspmMgLNI1SR5mHgDVbjHO2A+U4QlMddGzqyEidzm1AkhtSxSO2Ahg=',
+            requesterPrivateKeyHex: Buffer.from('DMxHPri8d7IT23KgLk281zZenMfVHSdeamq0RhwlIBk=', 'base64').toString('hex'),
+            requesterPublicKeyRaw: 'BAheD5rUqTy4V5xR4/6HWmYpopu5CO+KO8BECS0udNqUTSNo91TIqIIy1A4Vh+F94c+n9vAcwXU2bGcfsI5f69Y=',
+            plaintext: "Wormtail should never have been Potter cottage's secret keeper.",
+            expectedCiphertext: 'pzMvVZNNVtJzqPkkxcCbBUWgDEBy/mBXIeT2dJWI16ZAQnnXUb9lI+S4k8XK6mgZSKKSRIHkcNvJpllnBg548wUgavBa0vCRRwdL6kY6Yw==',
+        };
+        const expectedMd5 = crypto.createHash('md5').update(vec.plaintext, 'utf8').digest('hex');
+
+        const vecEnc = hipCrypto.encryptFhirPayload({
+            plaintext: vec.plaintext,
+            senderPrivateKeyHex: vec.senderPrivateKeyHex,
+            senderNonceBase64: vec.senderNonce,
+            receiverPublicKeyBase64: vec.requesterPublicKeyRaw,
+            receiverNonceBase64: vec.requesterNonce,
+        });
+        assert.equal(vecEnc.encryptedBase64, vec.expectedCiphertext);
+        assert.equal(vecEnc.checksum, expectedMd5);
+
+        const vecDec = hipCrypto.decryptFhirPayload({
+            encryptedBase64: vec.expectedCiphertext,
+            receiverPrivateKeyHex: vec.requesterPrivateKeyHex,
+            receiverNonceBase64: vec.requesterNonce,
+            senderPublicKeyBase64: vec.senderPublicKeyRaw,
+            senderNonceBase64: vec.senderNonce,
+            expectedChecksum: vecEnc.checksum,
+        });
+        assert.equal(vecDec, vec.plaintext);
+
+        // M2 HIP encrypts -> M3 HIU decrypts (and verifies MD5 checksum)
+        const prevEncKey = process.env.ABDM_TOKEN_ENCRYPTION_KEY;
+        process.env.ABDM_TOKEN_ENCRYPTION_KEY = process.env.ABDM_TOKEN_ENCRYPTION_KEY || crypto.randomBytes(32).toString('hex');
+        try {
+            const m2Sender = hipCrypto.generateKeyMaterial({ expiryMs: 3600000 });
+            const m3Requester = await m3Crypto.generateEphemeralKeyMaterial({ expiryMinutes: 60 });
+            const fhirSample = JSON.stringify({ resourceType: 'Bundle', id: 'm2-to-m3-interop' });
+
+            const m2Enc = hipCrypto.encryptFhirPayload({
+                plaintext: fhirSample,
+                senderPrivateKeyHex: m2Sender.privateKeyHex,
+                senderNonceBase64: m2Sender.nonceBase64,
+                receiverPublicKeyBase64: m3Requester.x509PublicKeyBase64,
+                receiverNonceBase64: m3Requester.keyMaterial.nonce,
+            });
+            const m3Dec = m3Crypto.decryptPayload({
+                encryptedDataBase64: m2Enc.encryptedBase64,
+                senderPublicKeyBase64: m2Sender.publicKeyBase64,
+                requesterPrivateKeyBase64: m3Requester.privateKeyPlain,
+                senderNonceBase64: m2Sender.nonceBase64,
+                receiverNonceBase64: m3Requester.keyMaterial.nonce,
+                expectedChecksumMd5: m2Enc.checksum,
+            });
+            assert.equal(m3Dec.plaintextUtf8, fhirSample);
+            assert.equal(m3Dec.checksumVerified, true);
+
+            // M3 encrypts -> M2 decrypts (and verifies MD5 checksum)
+            const m2Receiver = hipCrypto.generateKeyMaterial({ expiryMs: 3600000 });
+            const m3Sender = await m3Crypto.generateEphemeralKeyMaterial({ expiryMinutes: 60 });
+            const fhirSample2 = JSON.stringify({ resourceType: 'Bundle', id: 'm3-to-m2-interop' });
+            const m3Enc = m3Crypto.encryptPayload({
+                plaintext: fhirSample2,
+                senderPrivateKeyBase64: m3Sender.privateKeyPlain,
+                requesterPublicKeyBase64: m2Receiver.publicKeyBase64,
+                senderNonceBase64: m3Sender.keyMaterial.nonce,
+                receiverNonceBase64: m2Receiver.nonceBase64,
+            });
+            const m2Dec = hipCrypto.decryptFhirPayload({
+                encryptedBase64: m3Enc.encryptedDataBase64,
+                receiverPrivateKeyHex: m2Receiver.privateKeyHex,
+                receiverNonceBase64: m2Receiver.nonceBase64,
+                senderPublicKeyBase64: m3Sender.x509PublicKeyBase64,
+                senderNonceBase64: m3Sender.keyMaterial.nonce,
+                expectedChecksum: m3Enc.checksumMd5,
+            });
+            assert.equal(m2Dec, fhirSample2);
+        } finally {
+            if (prevEncKey === undefined) {
+                delete process.env.ABDM_TOKEN_ENCRYPTION_KEY;
+            } else {
+                process.env.ABDM_TOKEN_ENCRYPTION_KEY = prevEncKey;
+            }
+        }
     });
 
     it('Test 2: Consent Notification (single ack, REVOKED/EXPIRED blocking, refuse wider dateRange without trimming, keyMaterial validation)', async () => {
@@ -739,11 +884,15 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
         assert.equal(onRequestCall.data.hiRequest.transactionId, txId);
         assert.equal(onRequestCall.data.hiRequest.sessionStatus, 'ACKNOWLEDGED');
 
-        // Direct HIU dataPushUrl POST MUST NOT contain gateway headers
+        // Direct HIU dataPushUrl POST MUST NOT contain gateway headers and MUST use 0-indexed pageNumber
         assert.equal(pushCall.url, 'https://hiu.hospitalviewer.org/api/v3/health-information/transfer');
         assert.equal(pushCall.headers.Authorization, undefined);
         assert.equal(pushCall.headers['X-CM-ID'], undefined);
         assert.equal(pushCall.headers['X-HIP-ID'], undefined);
+        assert.match(pushCall.headers['REQUEST-ID'], hipConstants.UUID_REGEX);
+        assert.match(pushCall.headers.TIMESTAMP, hipConstants.ABDM_TIMESTAMP_REGEX);
+        assert.equal(pushCall.data.pageNumber, 0);
+        assert.equal(pushCall.data.pageCount, 1);
         assert.equal(pushCall.data.transactionId, txId);
         assert.equal(pushCall.data.entries.length, 2);
 
@@ -761,6 +910,7 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
                 receiverNonceBase64: hiuKeys.nonceBase64,
                 senderPublicKeyBase64: hipSenderPub,
                 senderNonceBase64: hipSenderNonce,
+                expectedChecksum: pushCall.data.entries[0].checksum,
             })
         );
         assert.equal(hipFhirBuilder.validateFhirBundle(decryptedLabBundle, 'DiagnosticReport'), true);
@@ -774,6 +924,7 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
                 receiverNonceBase64: hiuKeys.nonceBase64,
                 senderPublicKeyBase64: hipSenderPub,
                 senderNonceBase64: hipSenderNonce,
+                expectedChecksum: pushCall.data.entries[1].checksum,
             })
         );
         assert.equal(hipFhirBuilder.validateFhirBundle(decryptedDsBundle, 'DischargeSummary'), true);
@@ -812,6 +963,146 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
         assert.equal(out.statusCode, 200);
         assert.equal(out.body.valid, true);
         assert.equal(out.body.bundle.entry[0].resource.title, 'Discharge Summary');
+    });
+
+    it('Test 4b: P0-2 DataPush 0-indexed pagination, peer header preservation, and HTTPS/SSRF rejection', async () => {
+        const pushCalls = [];
+        const peerGw = new HipGatewayAdapter({
+            config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
+            tokenProvider: async () => 'gateway-secret-token-never-sent-to-hiu',
+            httpClient: async (cfg) => {
+                pushCalls.push(cfg);
+                return { status: 202, data: { status: 'ACK' } };
+            },
+        });
+
+        // 1. SSRF and insecure URLs rejected before dispatch
+        const blockedUrls = [
+            'http://hiu.example.org/data/push',
+            'https://169.254.169.254/latest/meta-data',
+            'https://10.0.0.5/data/push',
+            'https://localhost/data/push',
+            'https://127.0.0.1/data/push',
+            'https://metadata.google.internal/computeMetadata/v1',
+            'https://hiu.internal/push',
+            'https://user:pass@hiu.example.org/push',
+            'https://hiu.example.org:8443/push',
+        ];
+        for (const badUrl of blockedUrls) {
+            await assert.rejects(
+                () => peerGw.pushEncryptedHealthInfo(badUrl, { transactionId: 'tx-ssrf' }),
+                (err) => err && err.status === 400
+            );
+        }
+        assert.equal(pushCalls.length, 0);
+
+        // 2. Explicit peer Authorization, REQUEST-ID and TIMESTAMP preserved while gateway headers stripped
+        await peerGw.pushEncryptedHealthInfo(
+            'https://hiu.trusted.org/api/abdm/m3/data-push',
+            { pageNumber: 0, pageCount: 1, transactionId: 'tx-hdr-1', entries: [] },
+            {
+                Authorization: 'Bearer peer-hiu-push-jwt',
+                'X-CM-ID': 'sbx',
+                'X-HIP-ID': 'HFR-LEAK',
+            }
+        );
+        assert.equal(pushCalls.length, 1);
+        assert.equal(pushCalls[0].headers.Authorization, 'Bearer peer-hiu-push-jwt');
+        assert.equal(pushCalls[0].headers['X-CM-ID'], undefined);
+        assert.equal(pushCalls[0].headers['X-HIP-ID'], undefined);
+        assert.match(pushCalls[0].headers['REQUEST-ID'], hipConstants.UUID_REGEX);
+        assert.match(pushCalls[0].headers.TIMESTAMP, hipConstants.ABDM_TIMESTAMP_REGEX);
+
+        // 3. Multi-page executeDataTransferJob uses 0-indexed pageNumber (0, 1)
+        const hospM = oid();
+        const patM = oid();
+        const adm1 = oid();
+        const adm2 = oid();
+        const admissionModelM = createPlainReadModel([
+            {
+                _id: adm1,
+                hospitalId: hospM,
+                patientId: patM,
+                ipdNumber: 'IPD-P1',
+                admissionDate: new Date('2026-12-03T10:00:00Z'),
+                dischargeDate: new Date('2026-12-04T10:00:00Z'),
+                dischargeSummary: { status: 'FINALIZED', diagnosis: 'Diag 1', conditionAtDischarge: 'STABLE' },
+            },
+            {
+                _id: adm2,
+                hospitalId: hospM,
+                patientId: patM,
+                ipdNumber: 'IPD-P2',
+                admissionDate: new Date('2026-12-05T10:00:00Z'),
+                dischargeDate: new Date('2026-12-06T10:00:00Z'),
+                dischargeSummary: { status: 'FINALIZED', diagnosis: 'Diag 2', conditionAtDischarge: 'STABLE' },
+            },
+        ]);
+        const modelsM = {
+            Hospital: createPlainReadModel([{ _id: hospM, name: 'PageTest Hosp', isActive: true, abdm: { enabled: true, hipId: 'HFR-PAGE' } }]),
+            User: createPlainReadModel([{ _id: patM, hospitalId: hospM, role: 'patient', name: 'Asha Devi', phone: '9000011111', gender: 'F', dob: '1990-01-01', patientId: 'MRN-P', isActive: true, abdm: { abhaAddress: 'asha.p@sbx', isVerified: true } }]),
+            ClinicPatient: createPlainReadModel([]),
+            HipCareContext: createInMemoryMongooseModel(HipCareContext),
+            HipConsentArtefact: createInMemoryMongooseModel(HipConsentArtefact),
+            HipDataTransferJob: createInMemoryMongooseModel(HipDataTransferJob),
+        };
+        await modelsM.HipCareContext.create({ hospitalId: hospM, hipId: 'HFR-PAGE', patientId: patM, patientModel: 'User', patientReference: 'MRN-P', abhaAddress: 'asha.p@sbx', hiType: 'DischargeSummary', referenceNumber: `CC-P1-${adm1}`, display: 'DS1', sourceDb: 'tenant', sourceModel: 'Admission', sourceRecordId: String(adm1), recordDate: new Date('2026-12-04T10:00:00Z'), linkStatus: 'LINKED' });
+        await modelsM.HipCareContext.create({ hospitalId: hospM, hipId: 'HFR-PAGE', patientId: patM, patientModel: 'User', patientReference: 'MRN-P', abhaAddress: 'asha.p@sbx', hiType: 'DischargeSummary', referenceNumber: `CC-P2-${adm2}`, display: 'DS2', sourceDb: 'tenant', sourceModel: 'Admission', sourceRecordId: String(adm2), recordDate: new Date('2026-12-06T10:00:00Z'), linkStatus: 'LINKED' });
+        const resolverM = createPatientResolver({
+            models: modelsM,
+            getTenantConnection: async (hid) => (String(hid) === String(hospM) ? { dbName: `hms_hospital_${hid}` } : null),
+            getTenantModels: () => ({ Admission: admissionModelM }),
+        });
+        const consentSvcM = createHipConsentService({ models: modelsM, gateway: peerGw, patientResolver: resolverM });
+        const dfSvcM = createHipDataFlowService({
+            models: modelsM,
+            gateway: peerGw,
+            patientResolver: resolverM,
+            consentService: consentSvcM,
+            fhirBuilder: hipFhirBuilder,
+            cryptoService: hipCrypto,
+            config: { dataPushEnabled: true },
+        });
+        const hiuK = hipCrypto.generateKeyMaterial({ expiryMs: 15 * 24 * 60 * 60 * 1000 });
+        await modelsM.HipConsentArtefact.create({
+            hospitalId: hospM,
+            hipId: 'HFR-PAGE',
+            consentId: 'consent-multi-page',
+            status: 'GRANTED',
+            patientAbhaAddress: 'asha.p@sbx',
+            hiTypes: ['DischargeSummary'],
+            careContexts: [
+                { patientReference: 'MRN-P', careContextReference: `CC-P1-${adm1}` },
+                { patientReference: 'MRN-P', careContextReference: `CC-P2-${adm2}` },
+            ],
+            permission: {
+                accessMode: 'VIEW',
+                dateRange: { from: new Date('2026-12-01T00:00:00Z'), to: new Date('2026-12-10T23:59:59Z') },
+                dataEraseAt: new Date(Date.now() + 86400000),
+            },
+        });
+        await modelsM.HipDataTransferJob.create({
+            hospitalId: hospM,
+            hipId: 'HFR-PAGE',
+            transactionId: 'tx-multi-page',
+            consentId: 'consent-multi-page',
+            requestId: 'cccccccc-1111-4111-8111-111111111111',
+            dateRange: { from: new Date('2026-12-01T00:00:00Z'), to: new Date('2026-12-10T23:59:59Z') },
+            dataPushUrl: 'https://hiu.trusted.org/api/abdm/m3/data-push',
+            hiuKeyMaterial: hiuK.keyMaterial,
+            status: 'ACKNOWLEDGED',
+            slaDeadlineAt: new Date(Date.now() + 20 * 60 * 1000),
+        });
+
+        pushCalls.length = 0;
+        const pageRes = await dfSvcM.executeDataTransferJob({ hospitalId: hospM, transactionId: 'tx-multi-page', pageSize: 1 });
+        assert.equal(pageRes.status, 'TRANSFERRED');
+        assert.equal(pageRes.pagesPushed, 2);
+        const multiPushes = pushCalls.filter((c) => c.url === 'https://hiu.trusted.org/api/abdm/m3/data-push');
+        assert.equal(multiPushes.length, 2);
+        assert.deepEqual(multiPushes.map((c) => c.data.pageNumber), [0, 1]);
+        assert.deepEqual(multiPushes.map((c) => c.data.pageCount), [2, 2]);
+        assert.notEqual(multiPushes[0].headers['REQUEST-ID'], multiPushes[1].headers['REQUEST-ID']);
     });
 
     it('Test 5: Callback Dispatcher Full M2 Coverage (routes all 9 M2 callbacks while keeping M1 paths isolated)', async () => {

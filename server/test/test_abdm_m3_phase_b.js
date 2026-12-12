@@ -269,6 +269,40 @@ function runHooksSync(hooksList, contextThis) {
         });
     });
 
+    await runTest('M3B-P05-01', 'abdmConfig.validateSecurityStartup warns cleanly when ABDM_M3_ENABLED=false and fails closed if enabled without peer auth in prod', () => {
+        const baseProdEnv = {
+            NODE_ENV: 'production',
+            ABDM_ENV: 'production',
+            ABDM_X_CM_ID: 'abdm',
+            ABDM_CLIENT_ID: 'prod_client_123',
+            ABDM_CLIENT_SECRET: 'prod_secret_123',
+            ABDM_TOKEN_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+            ABDM_BRIDGE_URL: 'https://api.example.org',
+            ABDM_JWKS_URL: 'https://abdm.example.org/certs',
+            ABDM_GATEWAY_BASE: 'https://apis.abdm.gov.in/api/hiecm',
+            ABDM_ABHA_BASE: 'https://abha.abdm.gov.in/api/abha',
+            ABDM_PHR_WEB_BASE: 'https://phr.abdm.gov.in',
+            ABDM_M3_DATA_PUSH_JWKS_URL: undefined,
+            ABDM_M3_DATA_PUSH_PUBLIC_KEY: undefined,
+            ABDM_M3_DATA_PUSH_ISSUER: undefined,
+            ABDM_M3_DATA_PUSH_AUDIENCE: undefined,
+            ABDM_M3_DATA_PUSH_ALLOWED_CLIENTS: undefined,
+        };
+        withFreshM3Config({ ...baseProdEnv, ABDM_M3_ENABLED: 'false' }, () => {
+            const freshAbdmCfg = require('../src/modules/abdm/abdm.config');
+            const out = freshAbdmCfg.validateSecurityStartup();
+            assert.strictEqual(out.ok, true);
+            assert.ok(out.warnings.some((w) => /ABDM M3 HIU workflows are disabled/i.test(w)));
+        });
+        withFreshM3Config({ ...baseProdEnv, ABDM_M3_ENABLED: 'true' }, () => {
+            const freshAbdmCfg = require('../src/modules/abdm/abdm.config');
+            assert.throws(
+                () => freshAbdmCfg.validateSecurityStartup(),
+                /ABDM M3 Config Error/i
+            );
+        });
+    });
+
     // ── 2. FIDELIUS CRYPTO READINESS, STRICT BASE64 & X.509 SPKI DER ──────────
     await runTest('M3B-CRYPTO-01', 'validateKeyMaterial enforces strict Base64 + X.509 SPKI DER & rejects RFC 8410 Montgomery X25519', () => {
         const now = new Date('2026-12-08T10:00:00.000Z');

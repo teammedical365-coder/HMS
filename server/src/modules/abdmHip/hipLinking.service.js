@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 const defaultConfig = require('../abdm/abdm.config');
 const defaultGateway = require('./hipGateway.adapter');
-const { isMockLinkTokenEnabled, isMockCareContextLinkEnabled } = require('./hipGateway.adapter');
+const { isMockLinkTokenEnabled, isMockCareContextLinkEnabled, isMockSmsNotifyEnabled } = require('./hipGateway.adapter');
 const { encryptToken } = require('../../models/abdmLinkToken.model');
 const defaultPatientResolver = require('./hipPatientResolver.service');
 const {
@@ -11,6 +11,7 @@ const {
     formatAbdmTimestamp,
     validateGenerateTokenPayload,
     validateLinkCareContextPayload,
+    sanitizeAbdmText,
     sanitizeCareContextDisplay,
 } = require('./hipConstants');
 
@@ -71,19 +72,106 @@ function normalizeIndianMobile10(rawPhone) {
     return /^[6-9]\d{9}$/.test(digits) ? digits : null;
 }
 
+const AXIOS_GENERIC_STATUS_RE = /^Request failed with status code \d+$/i;
+
+function pickDetailMessage(entry) {
+    if (!entry) return '';
+    if (typeof entry === 'string') return entry.trim();
+    if (typeof entry === 'object') {
+        const msg = (entry.error && (typeof entry.error === 'string' ? entry.error : (entry.error.message || entry.error.errorMessage || entry.error.description)))
+            || entry.message
+            || entry.errorMessage
+            || entry.description
+            || entry.detail
+            || entry.title;
+        if (msg) {
+            return entry.field ? `${entry.field}: ${msg}` : String(msg).trim();
+        }
+    }
+    return '';
+}
+
+function extractGatewayErrorDetails(err) {
+    if (!err) return { abdmCode: null, message: null };
+    const rawData = (err.response && err.response.data !== undefined)
+        ? err.response.data
+        : err.abdmDetails;
+
+    let rawCode = (err && (err.abdmCode || err.code)) || null;
+    let message = null;
+
+    if (typeof rawData === 'string' && rawData.trim()) {
+        message = rawData.trim();
+    } else if (rawData && typeof rawData === 'object') {
+        const primary = Array.isArray(rawData) ? rawData[0] : rawData;
+        if (primary && typeof primary === 'object') {
+            const firstErr = (Array.isArray(primary.errors) && primary.errors[0]) || primary.error || null;
+            rawCode = (firstErr && typeof firstErr === 'object' && (firstErr.code || firstErr.errorCode))
+                || primary.code
+                || primary.errorCode
+                || rawCode;
+
+            const directMsg = (firstErr && pickDetailMessage(firstErr))
+                || primary.message
+                || primary.errorMessage
+                || primary.description
+                || primary.title;
+            const detailList = Array.isArray(primary.details)
+                ? primary.details.map(pickDetailMessage).filter(Boolean)
+                : [];
+            const detailMsg = detailList.length > 0 ? detailList.join('; ') : '';
+            message = directMsg ? String(directMsg).trim() : (detailMsg || null);
+        } else if (typeof primary === 'string' && primary.trim()) {
+            message = primary.trim();
+        }
+    }
+
+    if (!message && err.message && !AXIOS_GENERIC_STATUS_RE.test(String(err.message).trim())) {
+        message = String(err.message).trim();
+    }
+
+    const abdmCode = normalizeAbdmErrorCode(rawCode) || (rawCode ? String(rawCode).trim() : null);
+    return { abdmCode, message: message || null };
+}
+
 function extractGatewayErrorMessage(err) {
     if (!err) return null;
-    const d = err.response && err.response.data;
-    if (d && typeof d === 'object') {
-        const msg = (d.error && (typeof d.error === 'string' ? d.error : d.error.message))
-            || d.message
-            || d.description
-            || (Array.isArray(d.details) && d.details[0] && (d.details[0].message || d.details[0].description));
-        if (msg) return String(msg);
-    } else if (typeof d === 'string' && d.trim()) {
-        return d.trim();
-    }
+    const { message } = extractGatewayErrorDetails(err);
+    if (message) return message;
     return err.message ? String(err.message) : null;
+}
+
+function enrichGatewayError(gwErr, { defaultMessage = 'ABDM gateway request failed', hipId = null } = {}) {
+    const cleanHipId = hipId ? String(hipId).trim() : '';
+    const { abdmCode, message } = extractGatewayErrorDetails(gwErr);
+    const errCode = abdmCode || 'ABDM_GATEWAY_ERROR';
+    const httpStatus = (gwErr && gwErr.response && gwErr.response.status) || (gwErr && gwErr.status) || null;
+
+    let resolvedMsg = message;
+    if (!resolvedMsg || AXIOS_GENERIC_STATUS_RE.test(resolvedMsg)) {
+        const statusLabel = httpStatus ? `HTTP ${httpStatus}` : 'gateway error';
+        const hipLabel = cleanHipId ? `, HIP ID: ${cleanHipId}` : '';
+        resolvedMsg = `${defaultMessage} (${statusLabel}${hipLabel})`;
+    }
+
+    if (gwErr && typeof gwErr === 'object') {
+        if (!gwErr.abdmCode && /^ABDM-/.test(errCode)) {
+            gwErr.abdmCode = errCode;
+        }
+        if (cleanHipId && !gwErr.hipId) {
+            gwErr.hipId = cleanHipId;
+        }
+        if (cleanHipId.toUpperCase() === 'IN1234567890' && !gwErr.diagnosticHint) {
+            gwErr.diagnosticHint = 'Facility HIP ID is currently set to placeholder "IN1234567890", which is not registered on ABDM Gateway. Ask a Platform SuperAdmin to update the hospital HIP ID in Bridge Settings.';
+        }
+        try {
+            gwErr.message = resolvedMsg;
+        } catch (_) {
+            // Preserve immutable Error instances
+        }
+    }
+
+    return { errCode, errMsg: resolvedMsg };
 }
 
 async function execOne(model, query, sortObj = null) {
@@ -131,6 +219,7 @@ function createHipLinkingService({
     idGenerator = uuidv4,
 } = {}) {
     let cachedModels = null;
+    const inFlightSmsKeys = new Set();
     const getModels = () => {
         if (models) return models;
         if (!cachedModels) cachedModels = getDefaultModels();
@@ -164,7 +253,14 @@ function createHipLinkingService({
 
         const hospital = await patientResolver.resolveActiveHospitalById(hospitalId);
         if (!hospital) {
-            throw createServiceError('ABDM is not enabled or HIP ID is missing for this facility', 409, 'ABDM_NOT_ENABLED');
+            const err = createServiceError(
+                'ABDM is not enabled or HIP ID is missing for this facility',
+                409,
+                'ABDM_NOT_ENABLED'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'ABDM_NOT_ENABLED';
+            throw err;
         }
 
         const patient = await patientResolver.resolvePatientById({ hospitalId, patientId, patientModel });
@@ -177,7 +273,7 @@ function createHipLinkingService({
             throw createServiceError('Invalid recordDate provided', 400, 'VALIDATION_ERROR');
         }
 
-        const shortPrefix = HI_TYPE_PREFIX[hiType] || 'REC';
+        const shortPrefix = sourceModel === 'ClinicalVisit' ? 'CV' : (HI_TYPE_PREFIX[hiType] || 'REC');
         const referenceNumber = `CC-${shortPrefix}-${String(sourceRecordId).trim()}`;
         const defaultLabel = `${hiType} - ${parsedDate.toISOString().slice(0, 10)}`;
         const safeDisplay = sanitizeCareContextDisplay(display || defaultLabel);
@@ -237,7 +333,14 @@ function createHipLinkingService({
 
         const hospital = await patientResolver.resolveActiveHospitalById(hospitalId);
         if (!hospital) {
-            throw createServiceError('ABDM is not enabled or HIP ID is missing for this facility', 409, 'ABDM_NOT_ENABLED');
+            const err = createServiceError(
+                'ABDM is not enabled or HIP ID is missing for this facility',
+                409,
+                'ABDM_NOT_ENABLED'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'ABDM_NOT_ENABLED';
+            throw err;
         }
 
         const patient = await patientResolver.resolvePatientById({ hospitalId, patientId, patientModel });
@@ -399,14 +502,15 @@ function createHipLinkingService({
                 requestId,
             });
         } catch (gwErr) {
+            const { abdmCode, message } = extractGatewayErrorDetails(gwErr);
             await HipLinkToken.findOneAndUpdate(
                 { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
                 {
                     $set: {
                         status: 'FAILED',
                         error: {
-                            code: gwErr.code || 'GATEWAY_ERROR',
-                            message: String(gwErr.message || 'Gateway link-token request failed').slice(0, 300),
+                            code: String(abdmCode || gwErr.code || 'GATEWAY_ERROR').slice(0, 64),
+                            message: String(message || gwErr.message || 'Gateway link-token request failed').slice(0, 300),
                         },
                     },
                 }
@@ -486,7 +590,14 @@ function createHipLinkingService({
 
         const hospital = await patientResolver.resolveActiveHospitalById(hospitalId);
         if (!hospital) {
-            throw createServiceError('ABDM is not enabled or HIP ID is missing for this facility', 409, 'ABDM_NOT_ENABLED');
+            const err = createServiceError(
+                'ABDM is not enabled or HIP ID is missing for this facility',
+                409,
+                'ABDM_NOT_ENABLED'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'ABDM_NOT_ENABLED';
+            throw err;
         }
 
         const patient = await patientResolver.resolvePatientById({ hospitalId, patientId, patientModel });
@@ -616,12 +727,21 @@ function createHipLinkingService({
             };
         }
 
-        const gwRes = await gateway.linkCareContext({
-            hipId: hospital.abdm.hipId,
-            linkToken: decryptedLinkToken,
-            body,
-            requestId,
-        });
+        let gwRes = null;
+        try {
+            gwRes = await gateway.linkCareContext({
+                hipId: hospital.abdm.hipId,
+                linkToken: decryptedLinkToken,
+                body,
+                requestId,
+            });
+        } catch (gwErr) {
+            enrichGatewayError(gwErr, {
+                defaultMessage: 'Care-context linking gateway request failed',
+                hipId: hospital.abdm.hipId,
+            });
+            throw gwErr;
+        }
 
         const sentRequestId = (gwRes && gwRes.requestId) || requestId;
 
@@ -697,7 +817,10 @@ function createHipLinkingService({
         const errCode = normalizeAbdmErrorCode(errObj && errObj.code) || 'ABDM-9999';
         const errMsg = String((errObj && errObj.message) || statusText || 'Care context linking failed').slice(0, 300);
 
-        if (errCode === 'ABDM-1056') {
+        // Official ABDM HIE-CM v3 docs define ABDM-1056 in linking as "This care context has been already linked".
+        // Fail closed if the Gateway message explicitly reports an invalid/expired token or transaction ID.
+        const isExplicitTokenOrTxnFailure = /(invalid\s*(transaction|link)\s*(id|token|ref)|link\s*token.*expired|transaction.*expired)/i.test(errMsg);
+        if (errCode === 'ABDM-1056' && !isExplicitTokenOrTxnFailure) {
             for (const doc of matchedContexts) {
                 doc.linkStatus = 'LINKED';
                 doc.linkMethod = 'HIP_INITIATED';
@@ -719,7 +842,7 @@ function createHipLinkingService({
             };
         }
 
-        if (errCode === 'ABDM-1026' || errCode === 'ABDM-1038') {
+        if (errCode === 'ABDM-1026' || errCode === 'ABDM-1038' || (errCode === 'ABDM-1056' && isExplicitTokenOrTxnFailure)) {
             const patientKeys = new Map();
             for (const c of matchedContexts) {
                 patientKeys.set(`${c.patientId}:${c.patientModel}`, {
@@ -739,9 +862,9 @@ function createHipLinkingService({
                     { updatedAt: -1 }
                 );
                 if (tok) {
-                    if (errCode === 'ABDM-1026') {
+                    if (errCode === 'ABDM-1026' || errCode === 'ABDM-1056') {
                         tok.status = 'EXPIRED';
-                        tok.error = { code: 'ABDM-1026', message: errMsg };
+                        tok.error = { code: errCode, message: errMsg };
                     } else {
                         tok.status = 'REVOKED';
                         tok.revokedAt = now;
@@ -781,7 +904,14 @@ function createHipLinkingService({
 
         const hospital = await patientResolver.resolveActiveHospitalById(hospitalId);
         if (!hospital) {
-            throw createServiceError('ABDM is not enabled or HIP ID is missing for this facility', 409, 'ABDM_NOT_ENABLED');
+            const err = createServiceError(
+                'ABDM is not enabled or HIP ID is missing for this facility',
+                409,
+                'ABDM_NOT_ENABLED'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'ABDM_NOT_ENABLED';
+            throw err;
         }
 
         const { HipCareContext } = getModels();
@@ -823,13 +953,32 @@ function createHipLinkingService({
             },
         };
 
-        const gwRes = await gateway.notifyContextUpdated({
-            hipId: hospital.abdm.hipId,
-            body: notifyBody,
-            requestId,
-        });
+        let gwRes = null;
+        try {
+            gwRes = await gateway.notifyContextUpdated({
+                hipId: hospital.abdm.hipId,
+                body: notifyBody,
+                requestId,
+            });
+        } catch (gwErr) {
+            enrichGatewayError(gwErr, {
+                defaultMessage: 'Context update notification gateway request failed',
+                hipId: hospital.abdm.hipId,
+            });
+            throw gwErr;
+        }
 
         cc.lastNotifyRequestId = (gwRes && gwRes.requestId) || requestId;
+        cc.metadata = {
+            ...(cc.metadata || {}),
+            lastContextNotify: {
+                status: 'PENDING',
+                requestId: cc.lastNotifyRequestId,
+                requestedAt: new Date().toISOString(),
+                error: null,
+                acknowledgedAt: null,
+            },
+        };
         await cc.save();
 
         return {
@@ -896,7 +1045,14 @@ function createHipLinkingService({
 
         const hospital = await patientResolver.resolveActiveHospitalById(hospitalId);
         if (!hospital) {
-            throw createServiceError('ABDM is not enabled or HIP ID is missing for this facility', 409, 'ABDM_NOT_ENABLED');
+            const err = createServiceError(
+                'ABDM is not enabled or HIP ID is missing for this facility',
+                409,
+                'ABDM_NOT_ENABLED'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'ABDM_NOT_ENABLED';
+            throw err;
         }
 
         const patient = await patientResolver.resolvePatientById({ hospitalId, patientId, patientModel });
@@ -921,28 +1077,77 @@ function createHipLinkingService({
 
         const phoneE164 = `+91${phone10}`;
         const phoneNoMasked = maskMobileLast4(phone10);
-        const safeCareContextInfo = sanitizeCareContextDisplay(careContextInfo || `${hospital.name} Health Records`);
+        const safeHipName = sanitizeAbdmText(hospital.name, 255, 'Medical365 Facility');
+        const safeCareContextInfo = sanitizeCareContextDisplay(careContextInfo || `${safeHipName} Health Records`);
         const requestId = idGenerator();
 
         const { HipSmsNotification } = getModels();
+        const smsDedupKey = `${String(hospitalId)}:${String(patient.patientId)}:${phone10}`;
+        if (inFlightSmsKeys.has(smsDedupKey)) {
+            const err = createServiceError(
+                'An SMS deep-link notification is already being dispatched for this patient mobile number',
+                409,
+                'SMS_NOTIFY_DUPLICATE'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'SMS_NOTIFY_IN_FLIGHT';
+            throw err;
+        }
+        inFlightSmsKeys.add(smsDedupKey);
+        try {
 
-        if (isMockLinkTokenEnabled(config)) {
-            const now = new Date();
-            await HipSmsNotification.create({
+        const recentRequested = await execOne(
+            HipSmsNotification,
+            {
                 hospitalId,
-                hipId: hospital.abdm.hipId,
                 patientId: patient.patientId,
-                patientModel: patient.patientModel,
-                requestId,
                 phoneNoMasked,
-                careContextInfo: safeCareContextInfo,
-                status: 'ACKNOWLEDGED',
-                error: { code: null, message: null },
-                notifiedAt: now,
-            });
+                status: 'REQUESTED',
+            },
+            { notifiedAt: -1 }
+        );
+        if (recentRequested && recentRequested.notifiedAt) {
+            const elapsedMs = Date.now() - new Date(recentRequested.notifiedAt).getTime();
+            if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs < 30 * 1000) {
+                const retryAfterSeconds = Math.max(1, Math.ceil((30 * 1000 - elapsedMs) / 1000));
+                const err = createServiceError(
+                    `An SMS deep-link notification was already queued for this number within the last 30 seconds (retry in ${retryAfterSeconds}s)`,
+                    409,
+                    'SMS_NOTIFY_DUPLICATE'
+                );
+                err.responseStatus = 'CONFLICT';
+                err.conflictReason = 'SMS_NOTIFY_COOLDOWN';
+                err.retryAfterSeconds = retryAfterSeconds;
+                err.existingRequestId = recentRequested.requestId || null;
+                err.existingStatus = recentRequested.status || 'REQUESTED';
+                throw err;
+            }
+        }
+
+        const buildMockSmsResult = async (existingDoc = null) => {
+            const now = new Date();
+            if (existingDoc) {
+                existingDoc.status = 'MOCKED';
+                existingDoc.error = { code: null, message: null };
+                existingDoc.notifiedAt = now;
+                await existingDoc.save();
+            } else {
+                await HipSmsNotification.create({
+                    hospitalId,
+                    hipId: hospital.abdm.hipId,
+                    patientId: patient.patientId,
+                    patientModel: patient.patientModel,
+                    requestId,
+                    phoneNoMasked,
+                    careContextInfo: safeCareContextInfo,
+                    status: 'MOCKED',
+                    error: { code: null, message: null },
+                    notifiedAt: now,
+                });
+            }
 
             console.log(
-                '[ABDM-HIP SmsDeepLink] [MOCK MODE] Skipping outbound ABDM Sandbox sms/notify2 call (ABDM_MOCK_LINK_TOKEN=true, NODE_ENV=%s)',
+                '[ABDM-HIP SmsDeepLink] [MOCK MODE] Skipping outbound ABDM Sandbox sms/notify2 call (NODE_ENV=%s)',
                 String(process.env.NODE_ENV || 'development'),
                 {
                     hospitalId: String(hospitalId),
@@ -952,17 +1157,24 @@ function createHipLinkingService({
                     requestId,
                     phoneNoMasked,
                     mocked: true,
+                    deliveryMode: 'LOCAL_MOCK',
                 }
             );
 
             return {
-                accepted: true,
+                accepted: false,
                 mocked: true,
+                deliveryMode: 'LOCAL_MOCK',
+                responseStatus: 'MOCK_QUEUED',
                 requestId,
-                status: 'ACKNOWLEDGED',
+                status: 'MOCKED',
                 phoneNoMasked,
-                message: 'SMS deep-link queued (Local Mock Mode)',
+                message: 'Local Mock Mode active — SMS deep-link simulated locally (NO SMS sent via ABDM Gateway)',
             };
+        };
+
+        if (isMockSmsNotifyEnabled(config)) {
+            return await buildMockSmsResult();
         }
 
         const smsDoc = await HipSmsNotification.create({
@@ -987,17 +1199,20 @@ function createHipLinkingService({
                         phoneNo: phoneE164,
                         hip: {
                             id: hospital.abdm.hipId,
-                            name: hospital.name,
+                            name: safeHipName,
                         },
                     },
                 },
             });
         } catch (gwErr) {
-            const d = gwErr && gwErr.response && gwErr.response.data;
-            const errCode = (d && typeof d === 'object' && ((d.error && d.error.code) || d.code))
-                || (gwErr && (gwErr.abdmCode || gwErr.code))
-                || 'ABDM_GATEWAY_ERROR';
-            const errMsg = extractGatewayErrorMessage(gwErr) || 'SMS deep-link gateway request failed';
+            const { errCode, errMsg } = enrichGatewayError(gwErr, {
+                defaultMessage: 'SMS deep-link gateway request failed',
+                hipId: hospital.abdm.hipId,
+            });
+            if (gwErr) {
+                gwErr.responseStatus = 'GATEWAY_FAILED';
+                gwErr.deliveryMode = 'LIVE_GATEWAY';
+            }
             smsDoc.status = 'FAILED';
             smsDoc.error = {
                 code: String(errCode).slice(0, 64),
@@ -1013,26 +1228,23 @@ function createHipLinkingService({
         }
 
         if (gwRes && gwRes.mocked) {
-            smsDoc.status = 'ACKNOWLEDGED';
-            smsDoc.error = { code: null, message: null };
-            smsDoc.notifiedAt = new Date();
-            await smsDoc.save();
-            return {
-                accepted: true,
-                mocked: true,
-                requestId,
-                status: 'ACKNOWLEDGED',
-                phoneNoMasked,
-                message: 'SMS deep-link queued (Local Mock Mode)',
-            };
+            return await buildMockSmsResult(smsDoc);
         }
 
         return {
             accepted: true,
+            mocked: false,
+            deliveryMode: 'LIVE_GATEWAY',
+            responseStatus: 'GATEWAY_ACCEPTED',
+            gatewayStatus: (gwRes && gwRes.status) || 202,
             requestId,
             status: smsDoc.status,
             phoneNoMasked,
+            message: 'SMS deep-link queued with ABDM Gateway — awaiting delivery callback',
         };
+        } finally {
+            inFlightSmsKeys.delete(smsDedupKey);
+        }
     }
 
     /**
@@ -1078,6 +1290,18 @@ function createHipLinkingService({
         };
     }
 
+    async function listPatientSmsNotifications({ hospitalId, patientId, patientModel = 'User', limit = 25 } = {}) {
+        if (!hospitalId || !patientId) return [];
+        const { HipSmsNotification } = getModels();
+        const safeLimit = Math.min(100, Math.max(1, Number(limit) || 25));
+        const q = HipSmsNotification.find({ hospitalId, patientId, patientModel });
+        if (q && typeof q.sort === 'function') q.sort({ createdAt: -1 });
+        if (q && typeof q.limit === 'function') q.limit(safeLimit);
+        if (q && typeof q.lean === 'function') return await q.lean();
+        const docs = await q;
+        return Array.isArray(docs) ? docs : [];
+    }
+
     return {
         createOrUpsertCareContext,
         generateLinkToken,
@@ -1088,6 +1312,7 @@ function createHipLinkingService({
         handleOnContextNotify,
         sendSmsDeepLink,
         handleOnSmsNotify,
+        listPatientSmsNotifications,
     };
 }
 
@@ -1095,5 +1320,8 @@ const defaultService = createHipLinkingService();
 
 module.exports = {
     createHipLinkingService,
+    extractGatewayErrorDetails,
+    extractGatewayErrorMessage,
+    enrichGatewayError,
     ...defaultService,
 };

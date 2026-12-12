@@ -12,6 +12,13 @@ import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { AbdmHipDashboard } from '../../components/abdm/hip';
+import {
+    canAccessAbhaForUser,
+    canAccessHipForUser,
+    canAccessM3HiuSummary,
+    canInspectM3Readiness,
+    safeReadStorageJson,
+} from '../../utils/abdmAccess';
 import '../administration/SuperAdmin.css';
 import '../centraladmin/CentralAdminDashboard.css';
 import './HospitalAdminDashboard.css';
@@ -252,7 +259,7 @@ const HospitalAdminDashboard = () => {
 
     const [stats, setStats] = useState({ totalUsers: 0, totalDoctors: 0, totalPatients: 0, totalRoles: 0 });
 
-    const currentUser = JSON.parse(localStorage.getItem('user') || '{}');
+    const currentUser = safeReadStorageJson('user', {});
 
     // --- Stats & Date Filtering State ---
     const [datePreset, setDatePreset] = useState('all');
@@ -976,7 +983,7 @@ const HospitalAdminDashboard = () => {
         return `₹ ${val.toLocaleString('en-IN')}`;
     };
 
-    const u = JSON.parse(localStorage.getItem('user') || '{}');
+    const u = safeReadStorageJson('user', {});
     const tabs = [
         { id: 'overview', label: 'Overview' },
         { id: 'staff', label: 'Staff' },
@@ -3418,10 +3425,18 @@ const HospitalAdminDashboard = () => {
 
                 {activeTab === 'abdm' && (
                     <div className="tab-pane" style={{ display: 'grid', gap: '16px' }}>
-                        <AbdmReadinessPanel mode="hospital" />
-                        <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />
-                        <AbdmHiuDashboard compact={true} />
-                        <AbdmHipDashboard mode="hospital" />
+                        {canInspectM3Readiness(currentUser) && <AbdmReadinessPanel mode="hospital" />}
+                        {canAccessAbhaForUser(currentUser) && <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />}
+                        {canAccessM3HiuSummary(currentUser) && <AbdmHiuDashboard compact={true} />}
+                        {canAccessHipForUser(currentUser) && <AbdmHipDashboard mode="hospital" />}
+                        {!canInspectM3Readiness(currentUser) &&
+                         !canAccessAbhaForUser(currentUser) &&
+                         !canAccessM3HiuSummary(currentUser) &&
+                         !canAccessHipForUser(currentUser) && (
+                            <div className="admin-card" style={{ padding: '24px', textAlign: 'center', color: '#b91c1c' }}>
+                                You are not authorized to access ABDM modules for this facility.
+                            </div>
+                        )}
                     </div>
                 )}
 

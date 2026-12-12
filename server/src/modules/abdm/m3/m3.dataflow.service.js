@@ -22,6 +22,8 @@ const AbdmM3DataPushTxn = require('../../../models/abdmM3DataPushTxn.model');
 const AbdmM3RetrievedRecord = require('../../../models/abdmM3RetrievedRecord.model');
 const AbdmM3AuditEvent = require('../../../models/abdmM3AuditEvent.model');
 const AbdmLinkToken = require('../../../models/abdmLinkToken.model');
+const AbdmWorkerLock = require('../../../models/abdmWorkerLock.model');
+const abdmRedisStore = require('../abdm.redisStore');
 const m3Config = require('./m3.config');
 const m3Crypto = require('./m3.crypto.service');
 const m3Validation = require('./m3.validation');
@@ -71,6 +73,9 @@ async function reserveHealthInfoQuotaSlot({
     return withHiQuotaLock(lockKey, async () => {
         const cooldownCutoff = new Date(now.getTime() - cooldownMs);
         const atomicCap = Math.max(0, maxAllowedFetches - Math.max(0, existingCount - Number(artefact.activeFetchCount || 0)));
+        const previousLastHiRequestAt = artefact && artefact.lastHiRequestAt
+            ? new Date(artefact.lastHiRequestAt)
+            : null;
 
         if (hasLiveOrMockedQuery(AbdmM3ConsentArtefact, 'findOneAndUpdate')) {
             const quotaFilter = {
@@ -105,7 +110,12 @@ async function reserveHealthInfoQuotaSlot({
                 },
                 { new: true }
             );
-            return { reserved: Boolean(reserved), usedAtomicDb: true };
+            return {
+                reserved: Boolean(reserved),
+                usedAtomicDb: true,
+                reservedAt: now,
+                previousLastHiRequestAt,
+            };
         }
 
         // Single-process serialized fallback when findOneAndUpdate is not mocked (offline unit stubs)
@@ -129,27 +139,86 @@ async function reserveHealthInfoQuotaSlot({
         }
         artefact.activeFetchCount = Number(artefact.activeFetchCount || 0) + 1;
         artefact.lastHiRequestAt = now;
-        return { reserved: true, usedAtomicDb: false };
+        return {
+            reserved: true,
+            usedAtomicDb: false,
+            reservedAt: now,
+            previousLastHiRequestAt: latestAt || previousLastHiRequestAt || null,
+        };
     });
 }
 
-async function releaseHealthInfoQuotaSlot({ hospitalId, artefact, usedAtomicDb }) {
+async function releaseHealthInfoQuotaSlot({
+    hospitalId,
+    artefact,
+    usedAtomicDb,
+    reservedAt = null,
+    previousLastHiRequestAt = null,
+}) {
     try {
         if (usedAtomicDb && hasLiveOrMockedQuery(AbdmM3ConsentArtefact, 'findOneAndUpdate')) {
-            await AbdmM3ConsentArtefact.findOneAndUpdate(
-                { _id: artefact._id, hospitalId, activeFetchCount: { $gt: 0 } },
-                { $inc: { activeFetchCount: -1 } },
-                { new: true }
-            );
-            return;
+            let updated = null;
+            if (reservedAt) {
+                updated = await AbdmM3ConsentArtefact.findOneAndUpdate(
+                    {
+                        _id: artefact._id,
+                        hospitalId,
+                        activeFetchCount: { $gt: 0 },
+                        lastHiRequestAt: reservedAt,
+                    },
+                    {
+                        $inc: { activeFetchCount: -1 },
+                        $set: { lastHiRequestAt: previousLastHiRequestAt || null },
+                    },
+                    { new: true }
+                );
+            }
+            if (!updated) {
+                updated = await AbdmM3ConsentArtefact.findOneAndUpdate(
+                    { _id: artefact._id, hospitalId, activeFetchCount: { $gt: 0 } },
+                    { $inc: { activeFetchCount: -1 } },
+                    { new: true }
+                );
+            }
+            if (updated && artefact && artefact !== updated) {
+                artefact.activeFetchCount = updated.activeFetchCount;
+                artefact.lastHiRequestAt = updated.lastHiRequestAt;
+            }
+            return { rolledBack: Boolean(updated) };
         }
         if (Number(artefact.activeFetchCount || 0) > 0) {
             artefact.activeFetchCount = Math.max(0, Number(artefact.activeFetchCount || 0) - 1);
-            if (artefact.activeFetchCount === 0) artefact.lastHiRequestAt = null;
+            if (!reservedAt || (artefact.lastHiRequestAt && new Date(artefact.lastHiRequestAt).getTime() === new Date(reservedAt).getTime())) {
+                artefact.lastHiRequestAt = previousLastHiRequestAt || null;
+            }
+            return { rolledBack: true };
         }
+        return { rolledBack: false };
     } catch (_) {
-        // Non-fatal quota release cleanup
+        return { rolledBack: false };
     }
+}
+
+function shouldRollbackQuotaOnGatewayError(gwErr, cleanErr) {
+    if (!gwErr) return false;
+    // 1. Pre-Gateway failures (never sent HTTP packet to ABDM Gateway): always roll back
+    if (cleanErr && cleanErr.isOutboundBlocked) return true;
+    const rawCode = String((gwErr && (gwErr.code || gwErr.abdmCode)) || '').toUpperCase();
+    if (
+        (gwErr && gwErr.isConfigError) ||
+        ['ABDM_NOT_CONFIGURED', 'ABDM_M3_DISABLED', 'MISSING_HIU_ID', 'INVALID_GATEWAY_PATH', 'M3_GATEWAY_VALIDATION_ERROR', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(rawCode)
+    ) {
+        return true;
+    }
+    // 2. Post-Gateway timeouts: request reached/may have reached Gateway -> preserve quota
+    if (cleanErr && cleanErr.isTimeout) return false;
+    // 3. Post-Gateway explicit synchronous 4xx rejection (e.g. 400 Bad Request per existing contract) releases quota;
+    //    post-Gateway 5xx errors MUST NOT silently roll back quota because the request already reached the Gateway.
+    const status = (gwErr && Number.isInteger(gwErr.status)) ? gwErr.status : ((gwErr && gwErr.response && gwErr.response.status) || null);
+    if (status && status >= 400 && status < 500) {
+        return true;
+    }
+    return false;
 }
 
 function createDataFlowError(message, { status = 400, code = 'M3_DATAFLOW_ERROR', details = null } = {}) {
@@ -351,6 +420,12 @@ async function requestHealthInfoTransfer({
     payload = {},
     cryptoProvider = null,
 } = {}) {
+    if (!m3Config.isM3Enabled()) {
+        throw createDataFlowError('ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)', {
+            status: 503,
+            code: 'ABDM_M3_DISABLED',
+        });
+    }
     if (!hospitalId || !mongoose.Types.ObjectId.isValid(String(hospitalId))) {
         throw createDataFlowError('Valid hospitalId is required', { status: 400, code: 'INVALID_HOSPITAL_ID' });
     }
@@ -598,7 +673,13 @@ async function requestHealthInfoTransfer({
     try {
         await hiReq.save();
     } catch (saveErr) {
-        await releaseHealthInfoQuotaSlot({ hospitalId, artefact, usedAtomicDb: quotaReservation.usedAtomicDb });
+        await releaseHealthInfoQuotaSlot({
+            hospitalId,
+            artefact,
+            usedAtomicDb: quotaReservation.usedAtomicDb,
+            reservedAt: quotaReservation.reservedAt,
+            previousLastHiRequestAt: quotaReservation.previousLastHiRequestAt,
+        });
         throw saveErr;
     }
 
@@ -618,7 +699,13 @@ async function requestHealthInfoTransfer({
     try {
         await vaultDoc.save();
     } catch (vaultErr) {
-        await releaseHealthInfoQuotaSlot({ hospitalId, artefact, usedAtomicDb: quotaReservation.usedAtomicDb });
+        await releaseHealthInfoQuotaSlot({
+            hospitalId,
+            artefact,
+            usedAtomicDb: quotaReservation.usedAtomicDb,
+            reservedAt: quotaReservation.reservedAt,
+            previousLastHiRequestAt: quotaReservation.previousLastHiRequestAt,
+        });
         hiReq.status = 'FAILED';
         hiReq.errorCode = 'KEY_VAULT_PERSIST_FAILED';
         hiReq.errorMessage = 'Failed to persist encrypted ephemeral key vault';
@@ -629,6 +716,7 @@ async function requestHealthInfoTransfer({
         });
     }
 
+    let gatewayDispatchAccepted = false;
     try {
         const gwRes = await m3Gateway.requestHealthInfo({
             hiuId,
@@ -643,6 +731,7 @@ async function requestHealthInfoTransfer({
                 keyMaterial: kmBundle.keyMaterial,
             },
         });
+        gatewayDispatchAccepted = true;
 
         hiReq.status = 'REQUESTED';
         hiReq.errorCode = null;
@@ -672,12 +761,30 @@ async function requestHealthInfoTransfer({
             gatewayStatus: gwRes.status,
         };
     } catch (gwErr) {
+        if (gatewayDispatchAccepted) {
+            throw gwErr;
+        }
         const cleanErr = sanitizeGatewayError(gwErr, 'Health information request failed at ABDM Gateway');
         hiReq.errorCode = cleanErr.code;
         hiReq.errorMessage = cleanErr.message;
+        const allowQuotaRollback = shouldRollbackQuotaOnGatewayError(gwErr, cleanErr);
+        if (allowQuotaRollback) {
+            await releaseHealthInfoQuotaSlot({
+                hospitalId,
+                artefact,
+                usedAtomicDb: quotaReservation.usedAtomicDb,
+                reservedAt: quotaReservation.reservedAt,
+                previousLastHiRequestAt: quotaReservation.previousLastHiRequestAt,
+            });
+        }
         if (!cleanErr.isOutboundBlocked && !cleanErr.isTimeout) {
             hiReq.status = 'FAILED';
-            await releaseHealthInfoQuotaSlot({ hospitalId, artefact, usedAtomicDb: quotaReservation.usedAtomicDb });
+            if (allowQuotaRollback && typeof vaultDoc.purgeSensitiveMaterial === 'function') {
+                vaultDoc.purgeSensitiveMaterial();
+                await vaultDoc.save().catch(() => {});
+            }
+        } else if (allowQuotaRollback) {
+            hiReq.status = 'FAILED';
             if (typeof vaultDoc.purgeSensitiveMaterial === 'function') {
                 vaultDoc.purgeSensitiveMaterial();
                 await vaultDoc.save().catch(() => {});
@@ -712,6 +819,225 @@ async function requestHealthInfoTransfer({
             },
         });
     }
+}
+
+function findAuditEvent(auditEvents = [], actionNames = [], outcome = null) {
+    const names = new Set(Array.isArray(actionNames) ? actionNames : [actionNames]);
+    for (let i = auditEvents.length - 1; i >= 0; i -= 1) {
+        const ev = auditEvents[i];
+        if (!ev || !names.has(ev.action)) continue;
+        if (outcome && ev.outcome !== outcome) continue;
+        return ev;
+    }
+    return null;
+}
+
+/**
+ * Derives an honest 8-stage security & Fidelius pipeline view strictly from persisted DB/audit facts.
+ * Never exposes keys, nonces, JWTs, or plaintext PHI.
+ */
+function buildHealthInfoSecurityStages({
+    hiReq,
+    artefact = null,
+    stagedPages = [],
+    retrievedCount = 0,
+    auditEvents = [],
+    now = new Date(),
+} = {}) {
+    const hiStatus = String((hiReq && hiReq.status) || 'INITIATED').toUpperCase();
+    const pages = Array.isArray(stagedPages) ? stagedPages : [];
+    const events = Array.isArray(auditEvents) ? auditEvents : [];
+    const receivedCount = pages.length > 0
+        ? pages.length
+        : (Array.isArray(hiReq && hiReq.receivedPages) ? hiReq.receivedPages.length : 0);
+    const expectedCount = (hiReq && hiReq.expectedPageCount) || null;
+    const processedEntries = Number((hiReq && hiReq.processedEntryCount) || 0);
+    const failedEntries = Number((hiReq && hiReq.failedEntryCount) || 0);
+
+    const earliestPageAt = pages.reduce((minDt, p) => {
+        const dt = p && p.createdAt ? new Date(p.createdAt) : null;
+        if (!dt || Number.isNaN(dt.getTime())) return minDt;
+        return (!minDt || dt < minDt) ? dt : minDt;
+    }, null);
+    const latestDecryptAt = pages.reduce((maxDt, p) => {
+        const dt = p && (p.processedAt || p.createdAt) ? new Date(p.processedAt || p.createdAt) : null;
+        if (!dt || Number.isNaN(dt.getTime())) return maxDt;
+        return (!maxDt || dt > maxDt) ? dt : maxDt;
+    }, null);
+
+    const evPushDecrypted = findAuditEvent(events, ['DATA_PUSH_PAGE_DECRYPTED']);
+    const evPushStaged = findAuditEvent(events, ['DATA_PUSH_STAGED_UNVERIFIED']);
+    const evPushRejected = findAuditEvent(events, ['DATA_PUSH_REJECTED', 'DATA_PUSH_REPLAY_REJECTED', 'DATA_PUSH_PAGE_CONFLICT']);
+    const evDecryptFailed = findAuditEvent(events, ['DATA_PUSH_DECRYPTION_FAILED']);
+    const evCompleted = findAuditEvent(events, ['HEALTH_INFO_COMPLETED', 'HEALTH_INFO_PARTIAL_RECEIVED']);
+    const evReceiptFail = findAuditEvent(events, ['HEALTH_INFO_RECEIPT_FAILED', 'HEALTH_INFO_RECEIPT_TRANSIENT_FAILURE', 'HEALTH_INFO_RECEIPT_ABORTED_REVOKED']);
+    const evHiDenied = findAuditEvent(events, ['HI_REQUEST_DENIED']);
+    const evHiSent = findAuditEvent(events, ['HI_REQUEST_SENT']);
+
+    const checkNow = now instanceof Date ? now : new Date(now);
+    const artefactUsable = artefact
+        ? (typeof artefact.isUsableAt === 'function'
+            ? artefact.isUsableAt(checkNow)
+            : (artefact.status === 'GRANTED' && !artefact.revokedAt && artefact.permission && artefact.permission.dataEraseAt && new Date(artefact.permission.dataEraseAt) > checkNow))
+        : false;
+
+    const hasDecryptedPage = pages.some((p) => ['DECRYPTED', 'RECEIVED', 'PARTIAL'].includes(String(p && p.decryptionStatus || '').toUpperCase()));
+    const hasStagedUnverified = hiStatus === 'STAGED_UNVERIFIED' || pages.some((p) => String(p && p.decryptionStatus || '').toUpperCase() === 'STAGED_UNVERIFIED');
+    const hasAllPages = expectedCount ? (receivedCount >= expectedCount) : (receivedCount > 0 && ['RECEIVED', 'PARTIAL_RECEIVED', 'COMPLETED', 'STAGED_UNVERIFIED'].includes(hiStatus));
+
+    // Stage 1: Data Received
+    let stage1 = { status: 'PENDING', timestamp: null, detail: 'Awaiting encrypted push payload from peer HIP' };
+    if (receivedCount > 0 || hiStatus === 'COMPLETED') {
+        const ts = earliestPageAt || (evPushDecrypted && evPushDecrypted.occurredAt) || (evPushStaged && evPushStaged.occurredAt) || (hiReq && hiReq.updatedAt) || null;
+        stage1 = {
+            status: hasAllPages ? 'COMPLETED' : 'IN_PROGRESS',
+            timestamp: ts,
+            detail: expectedCount
+                ? `Received ${receivedCount}/${expectedCount} data page(s)`
+                : (hiStatus === 'COMPLETED' ? 'Transfer payload processed (transient staging purged)' : `Received ${receivedCount} data page(s)`),
+        };
+    } else if (hiStatus === 'FAILED' || hiStatus === 'EXPIRED') {
+        stage1 = {
+            status: 'FAILED',
+            timestamp: (hiReq && hiReq.updatedAt) || null,
+            detail: (hiReq && hiReq.errorMessage) ? AbdmM3AuditEvent.sanitizeAuditString(hiReq.errorMessage, 180) : `Transfer ended in ${hiStatus}`,
+        };
+    }
+
+    // Stage 2: Sender Authentication
+    let stage2 = { status: 'PENDING', timestamp: null, detail: 'Awaiting signed peer HIP data-push request' };
+    if (receivedCount > 0 || evPushDecrypted || evPushStaged || hiStatus === 'COMPLETED') {
+        stage2 = {
+            status: 'COMPLETED',
+            timestamp: earliestPageAt || (evPushDecrypted && evPushDecrypted.occurredAt) || (evPushStaged && evPushStaged.occurredAt) || null,
+            detail: 'Peer Bearer JWT/JWKS, REQUEST-ID UUID & TIMESTAMP replay checks passed before page staging',
+        };
+    } else if (evPushRejected) {
+        stage2 = {
+            status: 'FAILED',
+            timestamp: evPushRejected.occurredAt || null,
+            detail: evPushRejected.reason || 'Data-push envelope rejected during verification',
+        };
+    }
+
+    // Stage 3: Consent Verification
+    let stage3 = { status: 'PENDING', timestamp: null, detail: 'Consent artefact validity pending' };
+    if (evHiDenied) {
+        stage3 = { status: 'FAILED', timestamp: evHiDenied.occurredAt || null, detail: evHiDenied.reason || 'Consent check denied HI request' };
+    } else if (!artefact) {
+        stage3 = { status: 'FAILED', timestamp: (hiReq && hiReq.updatedAt) || null, detail: 'Linked consent artefact not found' };
+    } else if (!artefactUsable) {
+        stage3 = {
+            status: 'FAILED',
+            timestamp: artefact.revokedAt || artefact.lastNotifiedAt || (artefact.permission && artefact.permission.dataEraseAt) || null,
+            detail: `Consent status: ${artefact.status || 'INACTIVE'} (access blocked)`,
+        };
+    } else {
+        stage3 = {
+            status: 'COMPLETED',
+            timestamp: (evHiSent && evHiSent.occurredAt) || artefact.fetchedAt || (hiReq && hiReq.createdAt) || null,
+            detail: `Active GRANTED consent (${(artefact.permission && artefact.permission.accessMode) || 'VIEW'}) within dataEraseAt window`,
+        };
+    }
+
+    // Stage 4: Payload Validation
+    let stage4 = { status: 'PENDING', timestamp: null, detail: 'Awaiting payload schema & checksum verification' };
+    if (evDecryptFailed && !hasDecryptedPage && hiStatus === 'FAILED') {
+        stage4 = { status: 'FAILED', timestamp: evDecryptFailed.occurredAt || null, detail: evDecryptFailed.reason || 'Payload validation or MD5 checksum failed' };
+    } else if (receivedCount > 0 || hiStatus === 'COMPLETED') {
+        stage4 = {
+            status: 'COMPLETED',
+            timestamp: earliestPageAt || (evPushDecrypted && evPushDecrypted.occurredAt) || (evPushStaged && evPushStaged.occurredAt) || null,
+            detail: hasStagedUnverified && !hasDecryptedPage
+                ? 'Envelope schema validated (ciphertext staged unverified pending Fidelius decryption)'
+                : 'Envelope payload bounds & entry MD5 checksums verified',
+        };
+    }
+
+    // Stage 5: Fidelius Decryption
+    let stage5 = { status: 'PENDING', timestamp: null, detail: 'Awaiting ephemeral Wei25519 key derivation' };
+    if (evDecryptFailed && hiStatus === 'FAILED') {
+        stage5 = { status: 'FAILED', timestamp: evDecryptFailed.occurredAt || null, detail: evDecryptFailed.reason || 'Fidelius Wei25519 / AES-GCM decryption failed' };
+    } else if (hasDecryptedPage || evPushDecrypted || hiStatus === 'COMPLETED' || retrievedCount > 0) {
+        stage5 = {
+            status: 'COMPLETED',
+            timestamp: latestDecryptAt || (evPushDecrypted && evPushDecrypted.occurredAt) || (hiReq && hiReq.completedAt) || null,
+            detail: 'Wei25519 ECDH + HKDF-SHA256 + AES-256-GCM decryption verified (secrets purged/protected)',
+        };
+    } else if (hasStagedUnverified) {
+        stage5 = {
+            status: 'BLOCKED',
+            timestamp: (evPushStaged && evPushStaged.occurredAt) || earliestPageAt || null,
+            detail: 'Staged unverified — Fidelius M3-E crypto verification inactive or deferred',
+        };
+    }
+
+    // Stage 6: FHIR R4 Validation
+    let stage6 = { status: 'PENDING', timestamp: null, detail: 'Awaiting FHIR R4 Bundle & consent HI-type validation' };
+    if (hiStatus === 'COMPLETED' || (hiStatus === 'PARTIAL_RECEIVED' && processedEntries > 0)) {
+        stage6 = {
+            status: failedEntries > 0 ? 'IN_PROGRESS' : 'COMPLETED',
+            timestamp: (hiReq && hiReq.completedAt) || (evCompleted && evCompleted.occurredAt) || (hiReq && hiReq.updatedAt) || null,
+            detail: failedEntries > 0
+                ? `${processedEntries} valid, ${failedEntries} failed/unmapped FHIR entry(s)`
+                : `${processedEntries || retrievedCount} FHIR R4 Bundle(s) validated against granted consent`,
+        };
+    } else if (hiStatus === 'FAILED' && failedEntries > 0) {
+        stage6 = { status: 'FAILED', timestamp: (hiReq && hiReq.updatedAt) || null, detail: `${failedEntries} FHIR R4 entry(s) failed validation` };
+    } else if (hasDecryptedPage) {
+        stage6 = { status: 'IN_PROGRESS', timestamp: latestDecryptAt || null, detail: 'Decrypted pages awaiting M3-F FHIR completion' };
+    }
+
+    // Stage 7: Health Record Storage
+    let stage7 = { status: 'PENDING', timestamp: null, detail: 'No decrypted clinical records committed yet' };
+    const storedCount = retrievedCount > 0 ? retrievedCount : processedEntries;
+    if (storedCount > 0 && artefactUsable) {
+        stage7 = {
+            status: 'COMPLETED',
+            timestamp: (hiReq && hiReq.completedAt) || (evCompleted && evCompleted.occurredAt) || (hiReq && hiReq.updatedAt) || null,
+            detail: `${storedCount} FHIR record(s) encrypted at rest (AES-256-GCM) within retention window`,
+        };
+    } else if (!artefactUsable && (hiStatus === 'FAILED' || storedCount === 0)) {
+        stage7 = {
+            status: 'FAILED',
+            timestamp: (artefact && artefact.revokedAt) || (hiReq && hiReq.updatedAt) || null,
+            detail: 'Records unavailable or purged due to revoked/expired consent',
+        };
+    }
+
+    // Stage 8: Receipt Notification
+    const receiptStatus = String((hiReq && hiReq.receiptStatus) || 'NOT_SENT').toUpperCase();
+    let stage8 = { status: 'PENDING', timestamp: null, detail: 'Awaiting completion receipt dispatch to ABDM Gateway' };
+    if (receiptStatus === 'SENT' && hiReq && hiReq.receiptSentAt) {
+        stage8 = {
+            status: 'COMPLETED',
+            timestamp: hiReq.receiptSentAt,
+            detail: `Sent ${hiReq.receiptSessionStatus || 'RECEIVED'} receipt via /data-flow/v3/health-information/notify`,
+        };
+    } else if (receiptStatus === 'PENDING_RETRY') {
+        stage8 = {
+            status: 'IN_PROGRESS',
+            timestamp: (hiReq && hiReq.lastReceiptAttemptAt) || (evReceiptFail && evReceiptFail.occurredAt) || null,
+            detail: `Transient receipt failure (${hiReq && hiReq.receiptErrorCode ? hiReq.receiptErrorCode : 'retryable'}); eligible for retry`,
+        };
+    } else if (receiptStatus === 'PERMANENT_FAILED') {
+        stage8 = {
+            status: 'FAILED',
+            timestamp: (hiReq && hiReq.lastReceiptAttemptAt) || (evReceiptFail && evReceiptFail.occurredAt) || null,
+            detail: `Permanent receipt failure (${(hiReq && hiReq.receiptErrorCode) || 'REJECTED'})`,
+        };
+    }
+
+    return [
+        { key: 'DATA_RECEIVED', label: 'Data Received', ...stage1 },
+        { key: 'SENDER_AUTH', label: 'Sender Authentication', ...stage2 },
+        { key: 'CONSENT_VERIFICATION', label: 'Consent Verification', ...stage3 },
+        { key: 'PAYLOAD_VALIDATION', label: 'Payload Validation', ...stage4 },
+        { key: 'FIDELIUS_DECRYPTION', label: 'Fidelius Decryption', ...stage5 },
+        { key: 'FHIR_VALIDATION', label: 'FHIR R4 Validation', ...stage6 },
+        { key: 'RECORD_STORAGE', label: 'Health Record Storage', ...stage7 },
+        { key: 'RECEIPT_NOTIFICATION', label: 'Receipt Notification', ...stage8 },
+    ];
 }
 
 /**
@@ -751,6 +1077,34 @@ async function getHealthInfoRequestDetail({ hospitalId, requestIdOrId, patientId
         recordType: 'DATA_PUSH_PAGE',
     }).sort({ pageNumber: 1 });
 
+    let auditEvents = [];
+    if (hasLiveOrMockedQuery(AbdmM3AuditEvent, 'find')) {
+        try {
+            const auditOr = [{ 'metadata.requestId': hiReq.requestId }];
+            if (hiReq.transactionId) auditOr.push({ transactionId: hiReq.transactionId });
+            const aq = AbdmM3AuditEvent.find({ hospitalId, $or: auditOr });
+            const sortedAq = aq && typeof aq.sort === 'function' ? aq.sort({ occurredAt: 1 }) : aq;
+            const limitedAq = sortedAq && typeof sortedAq.limit === 'function' ? sortedAq.limit(50) : sortedAq;
+            const rows = await limitedAq;
+            if (Array.isArray(rows)) auditEvents = rows;
+        } catch (_) {
+            auditEvents = [];
+        }
+    }
+
+    let retrievedCount = 0;
+    if (hiReq.transactionId && hasLiveOrMockedQuery(AbdmM3RetrievedRecord, 'countDocuments')) {
+        try {
+            retrievedCount = await AbdmM3RetrievedRecord.countDocuments({
+                hospitalId,
+                transactionId: hiReq.transactionId,
+                purgedAt: null,
+            });
+        } catch (_) {
+            retrievedCount = 0;
+        }
+    }
+
     const sanitizedPages = stagedPages.map((p) => {
         const j = typeof p.toJSON === 'function' ? p.toJSON() : { ...p };
         return {
@@ -761,6 +1115,14 @@ async function getHealthInfoRequestDetail({ hospitalId, requestIdOrId, patientId
             expiresAt: j.expiresAt || null,
             createdAt: j.createdAt || null,
         };
+    });
+
+    const securityStages = buildHealthInfoSecurityStages({
+        hiReq,
+        artefact,
+        stagedPages: sanitizedPages,
+        retrievedCount,
+        auditEvents,
     });
 
     const hiJson = typeof hiReq.toJSON === 'function' ? hiReq.toJSON() : { ...hiReq };
@@ -806,10 +1168,16 @@ async function getHealthInfoRequestDetail({ hospitalId, requestIdOrId, patientId
             receiptSessionStatus: hiJson.receiptSessionStatus || null,
             receiptStatus: hiJson.receiptStatus || 'NOT_SENT',
             receiptRequestId: hiJson.receiptRequestId || null,
+            receiptRetryCount: hiJson.receiptRetryCount || 0,
+            lastReceiptAttemptAt: hiJson.lastReceiptAttemptAt || null,
+            receiptErrorCode: hiJson.receiptErrorCode || null,
+            completionPhase: hiJson.completionPhase || 'IDLE',
             completedAt: hiJson.completedAt || null,
             createdAt: hiJson.createdAt || null,
             updatedAt: hiJson.updatedAt || null,
+            securityStages,
         },
+        securityStages,
     };
 }
 
@@ -950,6 +1318,12 @@ async function prepareHealthInfoReceiptNotification({
     patientIdFilter = null,
     now = new Date(),
 } = {}) {
+    if (!m3Config.isM3Enabled()) {
+        throw createDataFlowError('ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)', {
+            status: 503,
+            code: 'ABDM_M3_DISABLED',
+        });
+    }
     const checkNow = now instanceof Date ? now : new Date(now);
     if (!hospitalId || !mongoose.Types.ObjectId.isValid(String(hospitalId))) {
         throw createDataFlowError('Valid hospitalId is required', { status: 400, code: 'INVALID_HOSPITAL_ID' });
@@ -1296,6 +1670,12 @@ async function completeHealthInfoTransfer({
     now = new Date(),
     staleLockMs = 5 * 60 * 1000,
 } = {}) {
+    if (!m3Config.isM3Enabled()) {
+        throw createDataFlowError('ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)', {
+            status: 503,
+            code: 'ABDM_M3_DISABLED',
+        });
+    }
     const checkNow = now instanceof Date ? now : new Date(now);
     if (!hospitalId || !mongoose.Types.ObjectId.isValid(String(hospitalId))) {
         throw createDataFlowError('Valid hospitalId is required', { status: 400, code: 'INVALID_HOSPITAL_ID' });
@@ -1888,6 +2268,9 @@ async function recoverPendingCompletions({
     limit = 25,
     now = new Date(),
 } = {}) {
+    if (!m3Config.isM3Enabled()) {
+        return { scanned: 0, completed: 0, failed: 0, skipped: 0, disabled: true, results: [] };
+    }
     const checkNow = now instanceof Date ? now : new Date(now);
     const staleBefore = new Date(checkNow.getTime() - Math.max(1000, Number(staleLockMs) || 300000));
     const filter = {
@@ -1951,6 +2334,14 @@ async function listRetrievedRecords({
     patientIdFilter = null,
     consentId = null,
     transactionId = null,
+    hiType = null,
+    validationStatus = null,
+    sourceHipId = null,
+    accessibleOnly = null,
+    search = null,
+    dateFrom = null,
+    dateTo = null,
+    page = 1,
     limit = 25,
     now = new Date(),
 } = {}) {
@@ -1961,12 +2352,43 @@ async function listRetrievedRecords({
     if (patientIdFilter) filter.patientId = patientIdFilter;
     if (consentId && String(consentId).trim()) filter.consentId = String(consentId).trim();
     if (transactionId && String(transactionId).trim()) filter.transactionId = String(transactionId).trim();
+    if (hiType && m3Validation.ALL_HI_TYPES.includes(String(hiType).trim())) {
+        filter.hiType = String(hiType).trim();
+    }
+    if (validationStatus && m3Validation.FHIR_VALIDATION_STATUSES.includes(String(validationStatus).trim().toUpperCase())) {
+        filter.validationStatus = String(validationStatus).trim().toUpperCase();
+    }
+    if (sourceHipId && String(sourceHipId).trim()) {
+        filter.sourceHipId = String(sourceHipId).trim();
+    }
+    if (dateFrom || dateTo) {
+        const dtRange = {};
+        if (dateFrom instanceof Date && !Number.isNaN(dateFrom.getTime())) dtRange.$gte = dateFrom;
+        if (dateTo instanceof Date && !Number.isNaN(dateTo.getTime())) dtRange.$lte = dateTo;
+        if (Object.keys(dtRange).length > 0) filter.clinicalDate = dtRange;
+    }
 
-    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 25));
+    const cleanSearch = search ? String(search).trim().toLowerCase() : '';
+    const hasPostFilter = accessibleOnly === true || accessibleOnly === false || Boolean(cleanSearch);
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
+    const skip = (safePage - 1) * safeLimit;
+
     const q = AbdmM3RetrievedRecord.find(filter);
     const sorted = q && typeof q.sort === 'function' ? q.sort({ clinicalDate: -1, createdAt: -1 }) : q;
-    const limited = sorted && typeof sorted.limit === 'function' ? sorted.limit(safeLimit) : sorted;
-    const docs = await limited;
+    const queried = hasPostFilter
+        ? (sorted && typeof sorted.limit === 'function' ? sorted.limit(1500) : sorted)
+        : (() => {
+            const skipped = sorted && typeof sorted.skip === 'function' ? sorted.skip(skip) : sorted;
+            return skipped && typeof skipped.limit === 'function' ? skipped.limit(safeLimit) : skipped;
+        })();
+
+    const [docs, total] = await Promise.all([
+        queried,
+        hasLiveOrMockedQuery(AbdmM3RetrievedRecord, 'countDocuments')
+            ? AbdmM3RetrievedRecord.countDocuments(filter)
+            : Promise.resolve(null),
+    ]);
 
     const checkNow = now instanceof Date ? now : new Date(now);
     const artefactCache = new Map();
@@ -1983,11 +2405,19 @@ async function listRetrievedRecords({
                 artefactCache.set(artKey, art || null);
             }
             const art = artefactCache.get(artKey);
-            consentValid = Boolean(
+            const artUsable = Boolean(
                 art && (typeof art.isUsableAt === 'function'
                     ? art.isUsableAt(checkNow)
-                    : (art.status === 'GRANTED' && !art.revokedAt && art.permission && art.permission.dataEraseAt && new Date(art.permission.dataEraseAt) > checkNow))
+                    : (art.status === 'GRANTED' && !art.revokedAt && !art.supersededByConsentId && art.permission && art.permission.dataEraseAt && new Date(art.permission.dataEraseAt) > checkNow))
             );
+            const hiTypeAllowed = Boolean(
+                !art ||
+                !Array.isArray(art.hiTypes) ||
+                art.hiTypes.length === 0 ||
+                !d.hiType ||
+                art.hiTypes.includes(d.hiType)
+            );
+            consentValid = artUsable && hiTypeAllowed;
         }
 
         const expired = typeof d.isExpiredAt === 'function'
@@ -2008,7 +2438,56 @@ async function listRetrievedRecords({
         }
         items.push(j);
     }
-    return { records: items };
+
+    if (hasPostFilter) {
+        const filtered = items.filter((item) => {
+            if (accessibleOnly === true && !item.accessible) return false;
+            if (accessibleOnly === false && item.accessible) return false;
+            if (cleanSearch) {
+                const hay = [
+                    item.hiType,
+                    item.sourceHipName,
+                    item.sourceHipId,
+                    item.transactionId,
+                    item.consentId,
+                    item.accessible ? item.summary?.title : '',
+                    item.accessible ? item.careContextReference : '',
+                    item.accessible ? item.fhirBundleId : '',
+                ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                if (!hay.includes(cleanSearch)) return false;
+            }
+            return true;
+        });
+        const filteredTotal = filtered.length;
+        const pagedItems = filtered.slice(skip, skip + safeLimit);
+        return {
+            records: pagedItems,
+            pagination: {
+                page: safePage,
+                limit: safeLimit,
+                total: filteredTotal,
+                totalPages: Math.max(1, Math.ceil(filteredTotal / safeLimit)),
+                hasMore: skip + pagedItems.length < filteredTotal,
+            },
+        };
+    }
+
+    const resolvedTotal = Number.isFinite(total) ? total : items.length;
+    const totalPages = Math.max(1, Math.ceil(resolvedTotal / safeLimit));
+    const hasMore = Number.isFinite(total) ? (skip + items.length < total) : false;
+    return {
+        records: items,
+        pagination: {
+            page: safePage,
+            limit: safeLimit,
+            total: resolvedTotal,
+            totalPages,
+            hasMore,
+        },
+    };
 }
 
 async function getRetrievedRecordDetail({
@@ -2122,6 +2601,7 @@ async function purgeExpiredRetrievedRecords({
     now = new Date(),
     actorUserId = null,
     actorRole = '',
+    suppressZeroAudit = false,
 } = {}) {
     const checkNow = now instanceof Date ? now : new Date(now);
     if (!hospitalId || !mongoose.Types.ObjectId.isValid(String(hospitalId))) {
@@ -2161,15 +2641,17 @@ async function purgeExpiredRetrievedRecords({
         purgedCount += 1;
     }
 
-    await safeRecordAudit({
-        hospitalId,
-        actorUserId,
-        actorRole,
-        action: 'EXPIRED_RECORDS_PURGED',
-        outcome: 'SUCCESS',
-        reason: `Purged ${purgedCount} expired or consent-revoked M3 retrieved record(s)`,
-        metadata: { purgedCount },
-    });
+    if (purgedCount > 0 || !suppressZeroAudit) {
+        await safeRecordAudit({
+            hospitalId,
+            actorUserId,
+            actorRole,
+            action: 'EXPIRED_RECORDS_PURGED',
+            outcome: 'SUCCESS',
+            reason: `Purged ${purgedCount} expired or consent-revoked M3 retrieved record(s)`,
+            metadata: { purgedCount },
+        });
+    }
 
     return { purgedCount, purgedAt: checkNow.toISOString() };
 }
@@ -2370,15 +2852,250 @@ async function decryptAndVerifyDataPushPage({
     };
 }
 
+let m3RecoveryTimer = null;
+let m3RecoveryRunning = false;
+
+async function runM3RecoverySweep({
+    staleLockMs = 5 * 60 * 1000,
+    batchLimit = 25,
+    lockTtlMs = 55000,
+    ownerId = `pid:${process.pid}:${process.env.NODE_APP_INSTANCE || '0'}:${crypto.randomUUID().slice(0, 8)}`,
+} = {}) {
+    if (m3RecoveryRunning) return { skipped: true, reason: 'already_running' };
+    if (!mongoose.connection || mongoose.connection.readyState !== 1) {
+        return { skipped: true, reason: 'db_not_connected' };
+    }
+    if (!m3Config.isM3Enabled()) {
+        return { skipped: true, reason: 'm3_disabled' };
+    }
+    m3RecoveryRunning = true;
+    const lockName = 'm3_pending_completion_recovery';
+    let lock = null;
+    try {
+        lock = await acquireWorkerDistributedLock(lockName, { ownerId, ttlMs: lockTtlMs, now: new Date() });
+        if (!lock || !lock.acquired) {
+            return {
+                skipped: true,
+                reason: 'lock_held_by_another_instance',
+                backend: lock && lock.backend,
+            };
+        }
+        const res = await recoverPendingCompletions({ staleLockMs, limit: batchLimit });
+        if (res && res.scanned > 0) {
+            console.log(`[ABDM M3] Recovery sweep scanned=${res.scanned} completed=${res.completed} failed=${res.failed} skipped=${res.skipped}`);
+        }
+        return res;
+    } catch (err) {
+        console.warn('[ABDM M3] Recovery sweep warning:', err && err.message ? err.message : 'sweep_error');
+        return { skipped: false, error: err && err.message ? err.message : 'sweep_error' };
+    } finally {
+        await releaseWorkerDistributedLock(lockName, lock);
+        m3RecoveryRunning = false;
+    }
+}
+
+function startM3RecoveryWorker({ intervalMs = 60000, staleLockMs = 5 * 60 * 1000, batchLimit = 25 } = {}) {
+    if (m3RecoveryTimer) return m3RecoveryTimer;
+    const ms = Math.max(5000, Number(intervalMs) || 60000);
+    m3RecoveryTimer = setInterval(() => {
+        runM3RecoverySweep({ staleLockMs, batchLimit }).catch(() => {});
+    }, ms);
+    if (typeof m3RecoveryTimer.unref === 'function') m3RecoveryTimer.unref();
+    setImmediate(() => {
+        runM3RecoverySweep({ staleLockMs, batchLimit }).catch(() => {});
+    });
+    return m3RecoveryTimer;
+}
+
+function stopM3RecoveryWorker() {
+    if (m3RecoveryTimer) {
+        clearInterval(m3RecoveryTimer);
+        m3RecoveryTimer = null;
+    }
+}
+
+let m3RetentionPurgeTimer = null;
+let m3RetentionPurgeRunning = false;
+
+async function acquireWorkerDistributedLock(lockName, {
+    ownerId,
+    ttlMs = 120000,
+    now = new Date(),
+} = {}) {
+    if (abdmRedisStore.isRedisConfigured()) {
+        try {
+            const res = await abdmRedisStore.acquireDistributedLock({
+                namespace: 'm3:worker-lock',
+                lockName,
+                ttlMs,
+                token: ownerId,
+            });
+            return { acquired: Boolean(res && res.acquired), backend: 'redis', ownerId };
+        } catch (_) {
+            if (abdmRedisStore.isMultiInstanceCluster()) {
+                return { acquired: false, backend: 'redis-error', ownerId };
+            }
+        }
+    }
+
+    if (hasLiveOrMockedQuery(AbdmWorkerLock, 'findOneAndUpdate')) {
+        try {
+            const lease = await AbdmWorkerLock.acquireLease(lockName, { ownerId, ttlMs, now });
+            return { acquired: Boolean(lease && lease.acquired), backend: 'mongodb', ownerId };
+        } catch (_) {
+            return { acquired: false, backend: 'mongodb-error', ownerId };
+        }
+    }
+
+    if (abdmRedisStore.isMultiInstanceCluster()) {
+        return { acquired: false, backend: 'cluster-no-shared-lock', ownerId };
+    }
+    return { acquired: true, backend: 'local-single-instance', ownerId };
+}
+
+async function releaseWorkerDistributedLock(lockName, lockResult) {
+    if (!lockResult || !lockResult.ownerId) return;
+    if (lockResult.backend === 'redis') {
+        await abdmRedisStore.releaseDistributedLock({
+            namespace: 'm3:worker-lock',
+            lockName,
+            token: lockResult.ownerId,
+        }).catch(() => {});
+        return;
+    }
+    if (lockResult.backend === 'mongodb' && hasLiveOrMockedQuery(AbdmWorkerLock, 'deleteOne')) {
+        await AbdmWorkerLock.releaseLease(lockName, { ownerId: lockResult.ownerId }).catch(() => {});
+    }
+}
+
+async function runM3RetentionPurgeSweep({
+    now = new Date(),
+    batchHospitalLimit = 50,
+    lockTtlMs = 120000,
+    ownerId = `pid:${process.pid}:${process.env.NODE_APP_INSTANCE || '0'}:${crypto.randomUUID().slice(0, 8)}`,
+} = {}) {
+    if (m3RetentionPurgeRunning) return { skipped: true, reason: 'already_running', totalPurged: 0 };
+    const dbReady = (mongoose.connection && mongoose.connection.readyState === 1) ||
+        hasLiveOrMockedQuery(AbdmM3RetrievedRecord, 'distinct') ||
+        hasLiveOrMockedQuery(AbdmM3RetrievedRecord, 'find');
+    if (!dbReady) {
+        return { skipped: true, reason: 'db_not_connected', totalPurged: 0 };
+    }
+    if (!m3Config.isM3Enabled()) {
+        return { skipped: true, reason: 'm3_disabled', totalPurged: 0 };
+    }
+
+    m3RetentionPurgeRunning = true;
+    const lockName = 'm3_expired_records_purge';
+    let lock = null;
+    try {
+        const checkNow = now instanceof Date ? now : new Date(now);
+        lock = await acquireWorkerDistributedLock(lockName, { ownerId, ttlMs: lockTtlMs, now: checkNow });
+        if (!lock || !lock.acquired) {
+            return {
+                skipped: true,
+                reason: 'lock_held_by_another_instance',
+                backend: lock && lock.backend,
+                totalPurged: 0,
+            };
+        }
+
+        let hospitalIds = [];
+        if (hasLiveOrMockedQuery(AbdmM3RetrievedRecord, 'distinct')) {
+            hospitalIds = await AbdmM3RetrievedRecord.distinct('hospitalId', { purgedAt: null });
+        } else {
+            const rows = await AbdmM3RetrievedRecord.find({ purgedAt: null });
+            const seen = new Set();
+            for (const r of (Array.isArray(rows) ? rows : [])) {
+                if (r && r.hospitalId) {
+                    const s = String(r.hospitalId);
+                    if (!seen.has(s)) {
+                        seen.add(s);
+                        hospitalIds.push(r.hospitalId);
+                    }
+                }
+            }
+        }
+
+        const safeCap = Math.max(1, Number(batchHospitalLimit) || 50);
+        const targetHospitals = (Array.isArray(hospitalIds) ? hospitalIds : []).slice(0, safeCap);
+        let totalPurged = 0;
+        const perHospital = [];
+
+        for (const hid of targetHospitals) {
+            if (!hid || !mongoose.Types.ObjectId.isValid(String(hid))) continue;
+            const res = await purgeExpiredRetrievedRecords({
+                hospitalId: hid,
+                now: checkNow,
+                actorRole: 'SYSTEM_RETENTION_WORKER',
+                suppressZeroAudit: true,
+            });
+            totalPurged += Number(res && res.purgedCount) || 0;
+            perHospital.push({ hospitalId: String(hid), purgedCount: (res && res.purgedCount) || 0 });
+        }
+
+        if (totalPurged > 0) {
+            console.log(`[ABDM M3] Retention purge worker purged ${totalPurged} expired/revoked record(s) across ${perHospital.length} tenant(s)`);
+        }
+        return {
+            skipped: false,
+            backend: lock.backend,
+            tenantsScanned: perHospital.length,
+            totalPurged,
+            perHospital,
+        };
+    } catch (err) {
+        console.warn('[ABDM M3] Retention purge sweep warning:', err && err.message ? err.message : 'purge_sweep_error');
+        return { skipped: false, error: err && err.message ? err.message : 'purge_sweep_error', totalPurged: 0 };
+    } finally {
+        await releaseWorkerDistributedLock(lockName, lock);
+        m3RetentionPurgeRunning = false;
+    }
+}
+
+function startM3RetentionPurgeWorker({
+    intervalMs = 5 * 60 * 1000,
+    batchHospitalLimit = 50,
+    lockTtlMs = 120000,
+    runOnStart = true,
+} = {}) {
+    if (m3RetentionPurgeTimer) return m3RetentionPurgeTimer;
+    const ms = Math.max(5000, Number(intervalMs) || (5 * 60 * 1000));
+    m3RetentionPurgeTimer = setInterval(() => {
+        runM3RetentionPurgeSweep({ batchHospitalLimit, lockTtlMs }).catch(() => {});
+    }, ms);
+    if (typeof m3RetentionPurgeTimer.unref === 'function') m3RetentionPurgeTimer.unref();
+    if (runOnStart) {
+        setImmediate(() => {
+            runM3RetentionPurgeSweep({ batchHospitalLimit, lockTtlMs }).catch(() => {});
+        });
+    }
+    return m3RetentionPurgeTimer;
+}
+
+function stopM3RetentionPurgeWorker() {
+    if (m3RetentionPurgeTimer) {
+        clearInterval(m3RetentionPurgeTimer);
+        m3RetentionPurgeTimer = null;
+    }
+}
+
 module.exports = {
     validateHipAndCareContexts,
     resolveVerifiedEphemeralKeyMaterial,
+    buildHealthInfoSecurityStages,
     requestHealthInfoTransfer,
     getHealthInfoRequestDetail,
     prepareHealthInfoReceiptNotification,
     decryptAndVerifyDataPushPage,
     completeHealthInfoTransfer,
     recoverPendingCompletions,
+    runM3RecoverySweep,
+    startM3RecoveryWorker,
+    stopM3RecoveryWorker,
+    runM3RetentionPurgeSweep,
+    startM3RetentionPurgeWorker,
+    stopM3RetentionPurgeWorker,
     listRetrievedRecords,
     getRetrievedRecordDetail,
     purgeExpiredRetrievedRecords,

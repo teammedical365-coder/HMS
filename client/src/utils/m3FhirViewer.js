@@ -48,11 +48,35 @@ export const SUPPORTED_DOCUMENT_CLINICAL_RESOURCES = new Set([
     'Condition',
     'AllergyIntolerance',
     'Immunization',
+    'CarePlan',
     'DocumentReference',
     'Binary',
     'Invoice',
     'ChargeItem',
 ]);
+
+const SAFE_ATTACHMENT_MIME_TYPES = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+    'text/plain',
+]);
+
+export function buildSafeAttachmentHref({ contentType = '', data = null, url = null } = {}) {
+    const cleanUrl = typeof url === 'string' ? url.trim() : '';
+    if (cleanUrl && /^https:\/\//i.test(cleanUrl)) {
+        return { href: cleanUrl, external: true, contentType: contentType || 'application/octet-stream' };
+    }
+    const cleanMime = String(contentType || '').split(';')[0].trim().toLowerCase();
+    const cleanData = typeof data === 'string' ? data.replace(/\s+/g, '') : '';
+    if (cleanData && SAFE_ATTACHMENT_MIME_TYPES.has(cleanMime) && /^[A-Za-z0-9+/=]+$/.test(cleanData)) {
+        return { href: `data:${cleanMime};base64,${cleanData}`, external: false, contentType: cleanMime };
+    }
+    return null;
+}
 
 export const FORBIDDEN_UI_FIELDS = new Set([
     'encryptedFhirBundle',
@@ -452,6 +476,17 @@ function formatQuantityValue(resource) {
     if (resource.valueBoolean !== undefined) return resource.valueBoolean ? 'Yes' : 'No';
     if (resource.valueInteger !== undefined) return String(resource.valueInteger);
     if (resource.valueDateTime) return String(resource.valueDateTime);
+    if (Array.isArray(resource.component) && resource.component.length > 0) {
+        const parts = resource.component
+            .map((comp) => {
+                if (!comp || typeof comp !== 'object') return '';
+                const label = formatCodeable(comp.code);
+                const val = formatQuantityValue(comp);
+                return label && val ? `${label}: ${val}` : (val || label);
+            })
+            .filter(Boolean);
+        if (parts.length > 0) return parts.join(' | ');
+    }
     return '';
 }
 
@@ -610,9 +645,24 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
     const conditions = [];
     const allergies = [];
     const immunizations = [];
+    const carePlans = [];
     const documents = [];
     const invoices = [];
     const unsupportedEntries = [];
+
+    // Pre-collect Observation IDs linked directly inside DiagnosticReport.result so they aren't duplicated
+    const diagnosticLinkedObsIds = new Set();
+    for (const item of entries) {
+        const res = item.resource;
+        if (res.resourceType === 'DiagnosticReport' && Array.isArray(res.result)) {
+            for (const r of res.result) {
+                const resolvedObs = resolveReference(r?.reference, refIndex);
+                if (resolvedObs && resolvedObs.resourceType === 'Observation' && resolvedObs.id) {
+                    diagnosticLinkedObsIds.add(String(resolvedObs.id));
+                }
+            }
+        }
+    }
 
     for (let i = 0; i < entries.length; i += 1) {
         const res = entries[i].resource;
@@ -680,6 +730,15 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
                     status: o.status || null,
                     interpretation: Array.isArray(o.interpretation) ? o.interpretation.map(formatCodeable).filter(Boolean).join(', ') : null,
                 })),
+                presentedForm: Array.isArray(res.presentedForm)
+                    ? res.presentedForm.map((pf) => ({
+                        title: pf?.title || 'Diagnostic Attachment',
+                        contentType: pf?.contentType || 'application/pdf',
+                        data: typeof pf?.data === 'string' ? pf.data : null,
+                        url: typeof pf?.url === 'string' ? pf.url : null,
+                        size: pf?.size ?? null,
+                    }))
+                    : [],
             });
         } else if (rt === 'ImagingStudy') {
             imagingStudies.push({
@@ -692,6 +751,9 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
                 numberOfInstances: res.numberOfInstances ?? null,
             });
         } else if (rt === 'Observation') {
+            if (res.id && diagnosticLinkedObsIds.has(String(res.id))) {
+                continue;
+            }
             observations.push({
                 id: res.id || null,
                 code: formatCodeable(res.code) || 'Observation',
@@ -765,18 +827,46 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
                 route: formatCodeable(res.route) || null,
                 site: formatCodeable(res.site) || null,
             });
-        } else if (rt === 'DocumentReference') {
-            const firstAttachment = Array.isArray(res.content) && res.content[0]?.attachment
-                ? res.content[0].attachment
-                : null;
-            documents.push({
+        } else if (rt === 'CarePlan') {
+            carePlans.push({
                 id: res.id || null,
-                resourceType: rt,
-                title: formatCodeable(res.type) || res.description || firstAttachment?.title || 'Document Reference',
+                title: res.title || (Array.isArray(res.category) ? res.category.map(formatCodeable).filter(Boolean).join(', ') : '') || 'Care Plan',
                 status: res.status || null,
-                date: res.date || null,
-                contentType: firstAttachment?.contentType || null,
-                size: firstAttachment?.size ?? null,
+                intent: res.intent || null,
+                description: res.description || stripHtmlToText(res.text?.div) || null,
+                periodStart: res.period?.start || null,
+                periodEnd: res.period?.end || null,
+                activities: Array.isArray(res.activity)
+                    ? res.activity.map((a) => formatCodeable(a?.detail?.code) || a?.detail?.description || a?.detail?.status).filter(Boolean)
+                    : [],
+            });
+        } else if (rt === 'DocumentReference') {
+            const contents = Array.isArray(res.content) && res.content.length > 0 ? res.content : [null];
+            contents.forEach((cItem, cIdx) => {
+                const att = cItem && cItem.attachment ? cItem.attachment : null;
+                let resolvedData = typeof att?.data === 'string' ? att.data : null;
+                let resolvedUrl = typeof att?.url === 'string' ? att.url : null;
+                let resolvedMime = att?.contentType || null;
+                if (!resolvedData && resolvedUrl && !/^https?:\/\//i.test(resolvedUrl)) {
+                    const normalizedRef = resolvedUrl.replace(/^#/, '');
+                    const binRes = refIndex.get(normalizedRef) || refIndex.get(`Binary/${normalizedRef}`) || null;
+                    if (binRes && binRes.resourceType === 'Binary') {
+                        resolvedData = typeof binRes.data === 'string' ? binRes.data : null;
+                        resolvedMime = resolvedMime || binRes.contentType || null;
+                        resolvedUrl = null;
+                    }
+                }
+                documents.push({
+                    id: res.id ? (contents.length > 1 ? `${res.id}-${cIdx + 1}` : res.id) : null,
+                    resourceType: rt,
+                    title: att?.title || formatCodeable(res.type) || res.description || 'Document Reference',
+                    status: res.status || null,
+                    date: res.date || null,
+                    contentType: resolvedMime,
+                    size: att?.size ?? (resolvedData ? Math.floor((resolvedData.length * 3) / 4) : null),
+                    data: resolvedData,
+                    url: resolvedUrl,
+                });
             });
         } else if (rt === 'Binary') {
             documents.push({
@@ -787,6 +877,8 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
                 date: null,
                 contentType: res.contentType || 'application/octet-stream',
                 size: typeof res.data === 'string' ? Math.floor((res.data.length * 3) / 4) : null,
+                data: typeof res.data === 'string' ? res.data : null,
+                url: null,
             });
         } else if (rt === 'Invoice' || rt === 'ChargeItem') {
             invoices.push({
@@ -795,6 +887,16 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
                 status: res.status || null,
                 date: res.date || res.occurrenceDateTime || null,
                 totalGross: res.totalGross ? `${res.totalGross.value ?? ''} ${res.totalGross.currency || ''}`.trim() : null,
+                totalNet: res.totalNet ? `${res.totalNet.value ?? ''} ${res.totalNet.currency || ''}`.trim() : null,
+                lineItems: Array.isArray(res.lineItem)
+                    ? res.lineItem.map((li, lIdx) => ({
+                        sequence: li?.sequence ?? (lIdx + 1),
+                        description: formatCodeable(li?.chargeItemCodeableConcept) || li?.chargeItemReference?.display || `Item ${lIdx + 1}`,
+                        amount: Array.isArray(li?.priceComponent) && li.priceComponent[0]?.amount
+                            ? `${li.priceComponent[0].amount.value ?? ''} ${li.priceComponent[0].amount.currency || ''}`.trim()
+                            : null,
+                    }))
+                    : [],
                 code: formatCodeable(res.code) || null,
             });
         }
@@ -815,9 +917,271 @@ export function parseFhirBundleForViewer(bundle, { hiType = '', consentedHiTypes
         conditions,
         allergies,
         immunizations,
+        carePlans,
         documents,
         invoices,
         unsupportedEntries,
         totalEntries: entries.length,
     };
+}
+
+/**
+ * Extracts chronological clinical timeline events strictly from real dates present in a parsed FHIR view.
+ * Never fabricates missing dates or clinical fields; returns { events, undatedCount }.
+ */
+export function buildClinicalTimeline(parsedFhir) {
+    if (!parsedFhir || !parsedFhir.valid) {
+        return { events: [], undatedCount: 0 };
+    }
+
+    const events = [];
+    let undatedCount = 0;
+
+    const pushIfDated = (rawDate, item) => {
+        if (!rawDate) {
+            undatedCount += 1;
+            return;
+        }
+        const ms = new Date(rawDate).getTime();
+        if (Number.isNaN(ms)) {
+            undatedCount += 1;
+            return;
+        }
+        events.push({
+            ...item,
+            timestamp: rawDate,
+            sortMs: ms,
+        });
+    };
+
+    const enc = parsedFhir.context?.encounter;
+    if (enc) {
+        const encLabel = enc.classText || enc.classDisplay || 'Clinical Encounter';
+        const encReason = enc.reasonText || enc.reason || parsedFhir.context?.practitioners?.[0] || parsedFhir.context?.practitioner?.name || null;
+        if (enc.periodStart) {
+            events.push({
+                id: 'encounter-start',
+                category: 'Encounter',
+                title: `${encLabel} Started`,
+                subtitle: encReason,
+                status: enc.status || null,
+                timestamp: enc.periodStart,
+                sortMs: new Date(enc.periodStart).getTime() || 0,
+            });
+        }
+        if (enc.periodEnd) {
+            events.push({
+                id: 'encounter-end',
+                category: 'Encounter',
+                title: `${encLabel} Completed`,
+                subtitle: enc.reasonText || enc.reason || null,
+                status: enc.status || null,
+                timestamp: enc.periodEnd,
+                sortMs: new Date(enc.periodEnd).getTime() || 0,
+            });
+        }
+    }
+
+    (parsedFhir.diagnosticReports || []).forEach((item, idx) => {
+        pushIfDated(item.date, {
+            id: item.id || `diag-${idx}`,
+            category: 'Diagnostic Report',
+            title: item.title || 'Diagnostic Report',
+            subtitle: item.conclusion || item.category || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.imagingStudies || []).forEach((item, idx) => {
+        pushIfDated(item.started, {
+            id: item.id || `img-${idx}`,
+            category: 'Imaging',
+            title: item.description || 'Imaging Study',
+            subtitle: item.modality || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.observations || []).forEach((item, idx) => {
+        pushIfDated(item.effectiveDateTime, {
+            id: item.id || `obs-${idx}`,
+            category: 'Vital / Lab Observation',
+            title: item.code || 'Observation',
+            subtitle: item.value ? `${item.value}${item.interpretation ? ` (${item.interpretation})` : ''}` : item.interpretation || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.medications || []).forEach((item, idx) => {
+        pushIfDated(item.date, {
+            id: item.id || `med-${idx}`,
+            category: 'Medication',
+            title: item.name || 'Medication',
+            subtitle: item.dosageText || item.reason || item.intent || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.procedures || []).forEach((item, idx) => {
+        pushIfDated(item.performed, {
+            id: item.id || `proc-${idx}`,
+            category: 'Procedure',
+            title: item.name || 'Procedure',
+            subtitle: item.outcome || item.bodySite || item.note || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.conditions || []).forEach((item, idx) => {
+        pushIfDated(item.recordedDate, {
+            id: item.id || `cond-${idx}`,
+            category: 'Condition',
+            title: item.code || 'Condition',
+            subtitle: item.severity || item.verificationStatus || null,
+            status: item.clinicalStatus || null,
+        });
+    });
+
+    (parsedFhir.immunizations || []).forEach((item, idx) => {
+        pushIfDated(item.date, {
+            id: item.id || `imm-${idx}`,
+            category: 'Immunization',
+            title: item.vaccine || 'Immunization',
+            subtitle: [item.route, item.site, item.lotNumber ? `Lot ${item.lotNumber}` : null].filter(Boolean).join(' • ') || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.documents || []).forEach((item, idx) => {
+        pushIfDated(item.date, {
+            id: item.id || `doc-${idx}`,
+            category: 'Document',
+            title: item.title || 'Clinical Document',
+            subtitle: item.contentType || null,
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.carePlans || []).forEach((item, idx) => {
+        pushIfDated(item.periodStart, {
+            id: item.id || `careplan-${idx}`,
+            category: 'Care Plan',
+            title: item.title || 'Care Plan',
+            subtitle: item.description || (Array.isArray(item.activities) ? item.activities.join(', ') : null),
+            status: item.status || null,
+        });
+    });
+
+    (parsedFhir.invoices || []).forEach((item, idx) => {
+        pushIfDated(item.date, {
+            id: item.id || `inv-${idx}`,
+            category: 'Billing',
+            title: item.code || item.resourceType || 'Invoice',
+            subtitle: item.totalGross || null,
+            status: item.status || null,
+        });
+    });
+
+    events.sort((a, b) => b.sortMs - a.sortMs);
+    return {
+        events,
+        undatedCount,
+    };
+}
+
+/**
+ * Reads authoritative 8-stage security status returned by the backend HI detail endpoint,
+ * or derives a conservative fallback from persisted HI request fields + audit events without fabricating passes.
+ */
+export function deriveSecurityStagesFallback({ hiDetail = null, auditEvents = [] } = {}) {
+    if (Array.isArray(hiDetail?.securityStages) && hiDetail.securityStages.length > 0) {
+        return stripForbiddenUiFields(hiDetail.securityStages);
+    }
+
+    const req = hiDetail?.request || hiDetail || {};
+    const status = String(req.status || '').toUpperCase();
+    const receiptStatus = String(req.receiptStatus || 'NOT_SENT').toUpperCase();
+    const stagedPages = Array.isArray(hiDetail?.stagedPages) ? hiDetail.stagedPages : [];
+    const txId = String(req.transactionId || '');
+    const relevantAudits = Array.isArray(auditEvents)
+        ? auditEvents.filter((ev) => !txId || String(ev?.correlation?.transactionId || ev?.transactionId || '') === txId)
+        : [];
+    const hasAudit = (actionName, outcome) => relevantAudits.some(
+        (ev) => ev?.action === actionName && (!outcome || ev?.outcome === outcome)
+    );
+
+    const hasPages = Number(req.receivedPages || 0) > 0 || stagedPages.length > 0;
+    const isCompleted = status === 'COMPLETED';
+    const isFailed = ['FAILED', 'EXPIRED', 'REVOKED'].includes(status);
+
+    return [
+        {
+            key: 'DATA_RECEIVED',
+            label: 'HIP Data Push Intake',
+            status: hasPages || isCompleted ? 'PASSED' : (isFailed ? 'FAILED' : 'PENDING'),
+            detail: hasPages ? `${req.receivedPages || stagedPages.length} page(s) received` : 'Awaiting HIP encrypted data push',
+            timestamp: req.lastPushAt || null,
+        },
+        {
+            key: 'SENDER_AUTH',
+            label: 'Peer Sender JWT / JWKS Auth',
+            status: hasAudit('M3_DATA_PUSH_AUTH_FAILED', 'FAILURE')
+                ? 'FAILED'
+                : (hasPages || isCompleted ? 'PASSED' : 'PENDING'),
+            detail: hasPages || isCompleted ? 'Verified against trusted ABDM / peer JWKS' : 'Awaiting peer bearer JWT check',
+            timestamp: null,
+        },
+        {
+            key: 'CONSENT_VERIFICATION',
+            label: 'Consent & Retention Gate',
+            status: status === 'REVOKED' || status === 'EXPIRED'
+                ? 'FAILED'
+                : (isCompleted || hasPages ? 'PASSED' : 'PENDING'),
+            detail: status === 'REVOKED' ? 'Consent revoked' : (status === 'EXPIRED' ? 'Consent / key expired' : 'Consent lifecycle checked'),
+            timestamp: null,
+        },
+        {
+            key: 'PAYLOAD_VALIDATION',
+            label: 'Replay, Size & Transfer Validation',
+            status: hasPages || isCompleted ? 'PASSED' : (isFailed ? 'FAILED' : 'PENDING'),
+            detail: hasPages ? 'Transaction & page correlation verified' : 'Awaiting payload validation',
+            timestamp: null,
+        },
+        {
+            key: 'FIDELIUS_DECRYPTION',
+            label: 'Fidelius ECDH + AES-GCM + MD5',
+            status: hasAudit('M3_DECRYPTION_FAILED', 'FAILURE') || req.failureCode?.includes('DECRYPT') || req.failureCode?.includes('CHECKSUM')
+                ? 'FAILED'
+                : (isCompleted || status === 'RECEIVED' ? 'PASSED' : 'PENDING'),
+            detail: isCompleted || status === 'RECEIVED'
+                ? 'Encrypted pages verified and decrypted'
+                : (stagedPages.some((p) => p.status === 'STAGED_UNVERIFIED') ? 'Staged encrypted (awaiting verification)' : 'Pending decryption'),
+            timestamp: null,
+        },
+        {
+            key: 'FHIR_VALIDATION',
+            label: 'FHIR R4 Bundle Validation',
+            status: isCompleted || status === 'RECEIVED' ? 'PASSED' : (req.failureCode?.includes('FHIR') ? 'FAILED' : 'PENDING'),
+            detail: isCompleted || status === 'RECEIVED' ? 'FHIR R4 entries validated against consent' : 'Pending FHIR schema check',
+            timestamp: null,
+        },
+        {
+            key: 'RECORD_STORAGE',
+            label: 'Encrypted Rest Storage',
+            status: isCompleted || status === 'RECEIVED' ? 'PASSED' : 'PENDING',
+            detail: isCompleted || status === 'RECEIVED' ? 'Stored encrypted at rest under retention TTL' : 'Pending encrypted record persistence',
+            timestamp: null,
+        },
+        {
+            key: 'RECEIPT_NOTIFICATION',
+            label: 'ABDM Receipt Notification',
+            status: receiptStatus === 'SENT'
+                ? 'PASSED'
+                : (receiptStatus === 'FAILED_PERMANENT' ? 'FAILED' : (receiptStatus === 'PENDING_RETRY' ? 'RETRYING' : 'PENDING')),
+            detail: req.receiptSentAt
+                ? 'Gateway receipt acknowledged'
+                : (receiptStatus === 'PENDING_RETRY' ? 'Transient receipt failure; eligible for safe retry' : (req.receiptErrorCode || 'Not sent yet')),
+            timestamp: req.receiptSentAt || req.lastReceiptAttemptAt || null,
+        },
+    ];
 }

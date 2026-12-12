@@ -108,6 +108,7 @@ schema.methods.setTemporaryTokens = function ({
     tToken = null,
     expiresIn = 1800,
     refreshExpiresIn = 1296000,
+    preserveExistingRExpiry = false,
     scope = null,
 } = {}) {
     const rawX = xToken || token || null;
@@ -122,8 +123,10 @@ schema.methods.setTemporaryTokens = function ({
     }
     if (rawR) {
         this.encryptedRToken = AbdmLinkToken.encryptToken(rawR);
-        const rSec = Math.max(60, Number(refreshExpiresIn) || 1296000);
-        this.rTokenExpiresAt = new Date(nowMs + rSec * 1000);
+        if (!preserveExistingRExpiry || !this.rTokenExpiresAt || new Date(this.rTokenExpiresAt).getTime() <= nowMs) {
+            const rSec = Math.max(60, Number(refreshExpiresIn) || 1296000);
+            this.rTokenExpiresAt = new Date(nowMs + rSec * 1000);
+        }
     }
     if (rawT) {
         this.encryptedTToken = AbdmLinkToken.encryptToken(rawT);

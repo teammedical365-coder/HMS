@@ -1,10 +1,11 @@
 'use strict';
 const mongoose = require('mongoose');
 const defaultLinkingService = require('./hipLinking.service');
+const { extractGatewayErrorDetails } = defaultLinkingService;
 const defaultDataFlowService = require('./hipDataFlow.service');
 const defaultFhirBuilder = require('./hipFhirBuilder.service');
 const defaultPatientResolver = require('./hipPatientResolver.service');
-const { isMockLinkTokenEnabled } = require('./hipGateway.adapter');
+const { isMockLinkTokenEnabled, sanitizeHeaders } = require('./hipGateway.adapter');
 
 const DENIED_ROLE_COMPACTS = new Set([
     'accountant', 'pharmacist', 'pharmacy', 'lab', 'labadmin', 'labmanager',
@@ -21,7 +22,7 @@ const ALLOWED_STAFF_ROLE_COMPACTS = new Set([
 ]);
 
 const CUSTOM_HIP_PERMISSIONS = [
-    'abdm_manage', 'abha_manage', 'clinical_manage', 'visit_diagnose', 'appointment_manage',
+    'abdm_manage', 'abha_manage', 'clinical_manage', 'visit_intake', 'visit_diagnose', 'appointment_manage',
 ];
 
 function resolveNormalizedRole(user) {
@@ -43,8 +44,17 @@ function isPlatformAdmin(user) {
 
 function resolveHttpErrorStatus(err) {
     const raw = (err && (err.status || err.statusCode)) || 500;
-    if (err && (err.code === 'LINK_TOKEN_REQUIRED' || err.code === 'CARE_CONTEXT_NOT_LINKED')) return 409;
+    if (err && (err.code === 'LINK_TOKEN_REQUIRED' || err.code === 'CARE_CONTEXT_NOT_LINKED' || err.code === 'SMS_NOTIFY_DUPLICATE')) return 409;
     if (err && err.abdmDiagnostics && raw === 401) return 502;
+    const d = err && err.response && err.response.data;
+    const upstreamCode = String(
+        (d && typeof d === 'object' && ((d.error && d.error.code) || d.code)) ||
+        (err && err.abdmCode) ||
+        ''
+    ).toUpperCase().trim();
+    if (upstreamCode === 'ABDM-9999' || upstreamCode === 'ABDM-1024') {
+        return 502;
+    }
     return Number.isInteger(raw) && raw >= 400 && raw < 600 ? raw : 500;
 }
 
@@ -323,22 +333,56 @@ function createAbdmHipController({
                     || undefined,
                 message: err.message,
                 status: err.response ? err.response.status : err.status,
-                headers: upstreamHeaders,
+                headers: sanitizeHeaders(upstreamHeaders),
                 data: upstreamData,
                 dataJson,
             });
         }
 
+        const httpStatus = resolveHttpErrorStatus(err);
+        const includeSmsMeta = contextLabel === 'sms-notify';
+        const preserveLegacyTokenShape = contextLabel === 'link-token/generate';
+        const { abdmCode: extractedAbdmCode, message: extractedMsg } = extractGatewayErrorDetails(err);
+        const rawMsg = err && err.message ? String(err.message).trim() : '';
+        const cleanMsg = preserveLegacyTokenShape
+            ? err.message
+            : ((rawMsg && !/^Request failed with status code \d+$/i.test(rawMsg))
+                ? rawMsg
+                : (extractedMsg || rawMsg || `ABDM ${contextLabel || 'HIP'} gateway request failed`));
+        const effectiveAbdmCode = (err && err.abdmCode)
+            || (extractedAbdmCode && /^ABDM-/.test(extractedAbdmCode) ? extractedAbdmCode : null);
+
         const errorBody = {
             success: false,
-            code: err.code || 'HIP_ERROR',
-            message: err.message,
+            code: preserveLegacyTokenShape
+                ? (err.code || 'HIP_ERROR')
+                : ((err && err.code) || effectiveAbdmCode || 'HIP_ERROR'),
+            message: cleanMsg,
         };
+        if (!preserveLegacyTokenShape) {
+            if (effectiveAbdmCode) errorBody.abdmCode = effectiveAbdmCode;
+            if (err && err.hipId) errorBody.hipId = err.hipId;
+            if (err && (err.diagnosticHint || err.hint)) {
+                errorBody.hint = err.diagnosticHint || err.hint;
+            }
+        }
+        if (includeSmsMeta) {
+            errorBody.responseStatus = (err && err.responseStatus)
+                || (httpStatus === 409 ? 'CONFLICT'
+                    : (err && (err.response || err.abdmDiagnostics || effectiveAbdmCode))
+                        ? 'GATEWAY_FAILED'
+                        : (httpStatus === 400 ? 'VALIDATION_ERROR' : 'ERROR'));
+            if (err && err.deliveryMode) errorBody.deliveryMode = err.deliveryMode;
+            if (err && err.conflictReason) errorBody.conflictReason = err.conflictReason;
+            if (err && Number.isFinite(err.retryAfterSeconds)) errorBody.retryAfterSeconds = err.retryAfterSeconds;
+            if (err && err.existingRequestId) errorBody.existingRequestId = err.existingRequestId;
+            if (err && err.existingStatus) errorBody.existingStatus = err.existingStatus;
+        }
         const abdmStatus = err?.response?.status ?? (err?.abdmDiagnostics ? err.status : undefined);
         const abdmError = err?.response?.data ?? err?.abdmDetails;
         if (abdmStatus !== undefined) errorBody.abdmStatus = abdmStatus;
         if (abdmError !== undefined) errorBody.abdmError = abdmError;
-        return res.status(resolveHttpErrorStatus(err)).json(errorBody);
+        return res.status(httpStatus).json(errorBody);
     };
 
     async function generateLinkToken(req, res) {
@@ -400,7 +444,7 @@ function createAbdmHipController({
                 ...result,
             });
         } catch (err) {
-            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+            return sendHipUpstreamError(res, err, 'care-contexts/link');
         }
     }
 
@@ -419,7 +463,7 @@ function createAbdmHipController({
 
             return res.status(202).json({ success: true, ...result });
         } catch (err) {
-            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+            return sendHipUpstreamError(res, err, 'care-contexts/notify');
         }
     }
 
@@ -441,7 +485,13 @@ function createAbdmHipController({
                 phoneNo,
             });
 
-            return res.status(result && result.mocked ? 200 : 202).json({ success: true, ...result });
+            const isMock = Boolean(result && result.mocked);
+            return res.status(isMock ? 200 : 202).json({
+                success: true,
+                responseStatus: (result && result.responseStatus) || (isMock ? 'MOCK_QUEUED' : 'GATEWAY_ACCEPTED'),
+                deliveryMode: (result && result.deliveryMode) || (isMock ? 'LOCAL_MOCK' : 'LIVE_GATEWAY'),
+                ...result,
+            });
         } catch (err) {
             return sendHipUpstreamError(res, err, 'sms-notify');
         }
@@ -635,6 +685,136 @@ function createAbdmHipController({
         }
     }
 
+    async function listPatientSmsNotifications(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel(req.query.patientModel);
+            const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+            const items = typeof linkingService.listPatientSmsNotifications === 'function'
+                ? await linkingService.listPatientSmsNotifications({
+                    hospitalId: req.effectiveHospitalId,
+                    patientId,
+                    patientModel,
+                    limit,
+                })
+                : [];
+            return res.json({ success: true, data: items });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
+    async function addPatientClinicalRecord(req, res) {
+        try {
+            const { patientId } = req.params;
+            if (!mongoose.Types.ObjectId.isValid(String(patientId))) {
+                return res.status(400).json({ success: false, message: 'Valid patientId is required' });
+            }
+            const patientModel = resolvePatientModel(req.body?.patientModel || req.query?.patientModel);
+            const recordType = String(req.body?.recordType || '').trim();
+            if (!['ImmunizationRecord', 'WellnessRecord'].includes(recordType)) {
+                return res.status(400).json({ success: false, message: 'recordType must be ImmunizationRecord or WellnessRecord' });
+            }
+
+            const UserModel = require('../../models/user.model');
+            const ClinicPatientModel = require('../../models/clinicPatient.model');
+            const patientDoc = patientModel === 'ClinicPatient'
+                ? await ClinicPatientModel.findOne({ _id: patientId, clinicId: req.effectiveHospitalId })
+                : await UserModel.findOne({ _id: patientId, hospitalId: req.effectiveHospitalId });
+            if (!patientDoc) {
+                return res.status(404).json({ success: false, message: 'Patient not found within this facility' });
+            }
+
+            const actorId = (req.user && (req.user._id || req.user.id)) || null;
+            let savedEntry = null;
+            let sourceModel = '';
+            let display = '';
+            let recordDate = new Date();
+
+            if (recordType === 'ImmunizationRecord') {
+                const vaccineName = String(req.body?.vaccineName || '').trim();
+                if (!vaccineName) {
+                    return res.status(400).json({ success: false, message: 'vaccineName is required for ImmunizationRecord' });
+                }
+                const adminDate = req.body?.administeredAt ? new Date(req.body.administeredAt) : new Date();
+                if (Number.isNaN(adminDate.getTime())) {
+                    return res.status(400).json({ success: false, message: 'Invalid administeredAt date' });
+                }
+                const newEntry = {
+                    vaccineName,
+                    vaccineCode: String(req.body?.vaccineCode || '').trim(),
+                    doseNumber: String(req.body?.doseNumber || '').trim(),
+                    administeredAt: adminDate,
+                    lotNumber: String(req.body?.lotNumber || '').trim(),
+                    site: String(req.body?.site || '').trim(),
+                    practitionerName: String(req.body?.practitionerName || '').trim(),
+                    notes: String(req.body?.notes || '').trim(),
+                    recordedBy: actorId,
+                };
+                patientDoc.immunizations = Array.isArray(patientDoc.immunizations) ? patientDoc.immunizations : [];
+                patientDoc.immunizations.push(newEntry);
+                await patientDoc.save();
+                savedEntry = patientDoc.immunizations[patientDoc.immunizations.length - 1];
+                sourceModel = 'ImmunizationEntry';
+                display = `${vaccineName}${newEntry.doseNumber ? ` (Dose ${newEntry.doseNumber})` : ''}`;
+                recordDate = adminDate;
+            } else {
+                const bpRaw = String(req.body?.bloodPressure || '').trim();
+                const hasAnyVital = Boolean(
+                    bpRaw || req.body?.systolicBP || req.body?.diastolicBP || req.body?.pulse ||
+                    req.body?.temperature || req.body?.spo2 || req.body?.weight || req.body?.height ||
+                    req.body?.bmi || req.body?.respiratoryRate || req.body?.bloodGlucose || req.body?.notes
+                );
+                if (!hasAnyVital) {
+                    return res.status(400).json({ success: false, message: 'Provide at least one vital sign or wellness measurement' });
+                }
+                const recDate = req.body?.recordedAt ? new Date(req.body.recordedAt) : new Date();
+                if (Number.isNaN(recDate.getTime())) {
+                    return res.status(400).json({ success: false, message: 'Invalid recordedAt date' });
+                }
+                const toNum = (v) => (v !== undefined && v !== null && String(v).trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+                const newEntry = {
+                    bloodPressure: bpRaw,
+                    systolicBP: toNum(req.body?.systolicBP),
+                    diastolicBP: toNum(req.body?.diastolicBP),
+                    pulse: toNum(req.body?.pulse),
+                    temperature: toNum(req.body?.temperature),
+                    spo2: toNum(req.body?.spo2),
+                    weight: toNum(req.body?.weight),
+                    height: toNum(req.body?.height),
+                    bmi: toNum(req.body?.bmi),
+                    respiratoryRate: toNum(req.body?.respiratoryRate),
+                    bloodGlucose: toNum(req.body?.bloodGlucose),
+                    notes: String(req.body?.notes || '').trim(),
+                    recordedAt: recDate,
+                    recordedBy: actorId,
+                };
+                patientDoc.wellnessRecords = Array.isArray(patientDoc.wellnessRecords) ? patientDoc.wellnessRecords : [];
+                patientDoc.wellnessRecords.push(newEntry);
+                await patientDoc.save();
+                savedEntry = patientDoc.wellnessRecords[patientDoc.wellnessRecords.length - 1];
+                sourceModel = 'WellnessEntry';
+                display = `Wellness & Vitals (${bpRaw ? `BP ${bpRaw}` : recDate.toISOString().slice(0, 10)})`;
+                recordDate = recDate;
+            }
+
+            return res.status(201).json({
+                success: true,
+                recordType,
+                sourceModel,
+                sourceRecordId: String(savedEntry._id),
+                recordDate: recordDate.toISOString().slice(0, 10),
+                display,
+                entry: savedEntry,
+            });
+        } catch (err) {
+            return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
+        }
+    }
+
     return {
         authorizeHipAccess,
         listPatientCareContexts,
@@ -644,7 +824,9 @@ function createAbdmHipController({
         generateLinkToken,
         linkPatientCareContexts,
         notifyContextUpdate,
+        listPatientSmsNotifications,
         sendSmsDeepLink,
+        addPatientClinicalRecord,
         listConsents,
         listDataTransfers,
         previewFhirBundle,

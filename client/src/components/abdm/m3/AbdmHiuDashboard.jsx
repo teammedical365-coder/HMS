@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../../utils/confirmToast';
 import {
@@ -7,18 +7,17 @@ import {
     FiActivity,
     FiPlus,
     FiRefreshCw,
-    FiCheckCircle,
     FiAlertTriangle,
-    FiClock,
     FiLock,
-    FiDownload,
     FiList,
-    FiSend,
     FiFolder,
-    FiEye,
-    FiSearch,
-    FiTrash2,
     FiGrid,
+    FiUsers,
+    FiEye,
+    FiServer,
+    FiSettings,
+    FiCheckCircle,
+    FiXCircle,
 } from 'react-icons/fi';
 import { abdmM3API } from '../../../utils/abdmApi';
 import {
@@ -36,6 +35,7 @@ import {
     sanitizeHiRequestForUi,
     sanitizeRecordSummaryForUi,
     sanitizeRecordDetailForUi,
+    stripForbiddenUiFields,
     evaluateOpenViewerAutoClear,
     computeHiuOverviewMetrics,
     canTriggerCompletionOrRetry,
@@ -45,6 +45,14 @@ import {
 } from '../../../utils/m3FhirViewer';
 import AbdmHiuOverviewPanel from './AbdmHiuOverviewPanel';
 import AbdmHiuFhirViewer from './AbdmHiuFhirViewer';
+import AbdmHiuPatientSearchPanel from './AbdmHiuPatientSearchPanel';
+import AbdmHiuConsentsPanel from './AbdmHiuConsentsPanel';
+import AbdmHiuRequestWorkflowPanel from './AbdmHiuRequestWorkflowPanel';
+import AbdmHiuRecordsPanel from './AbdmHiuRecordsPanel';
+import AbdmHiuViewerWorkspace from './AbdmHiuViewerWorkspace';
+import AbdmHiuMonitoringPanel from './AbdmHiuMonitoringPanel';
+import AbdmHiuAuditPanel from './AbdmHiuAuditPanel';
+import AbdmHiuConfigPanel from './AbdmHiuConfigPanel';
 import './AbdmHiuDashboard.css';
 
 const PURPOSE_OPTIONS = [
@@ -70,6 +78,22 @@ const ALL_HI_TYPE_FILTERS = [...CLINICAL_HI_TYPES, 'Invoice'];
 const ACCESS_MODES = ['VIEW', 'STORE', 'QUERY', 'STREAM'];
 const FREQUENCY_UNITS = ['HOUR', 'DAY', 'WEEK', 'MONTH', 'YEAR'];
 const LIST_PAGE_SIZE = 8;
+const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
+
+async function fetchAllPaginatedPages(fetchPageFn, baseParams = {}, maxPages = 15) {
+    const pages = [];
+    let page = 1;
+    let lastPagination = null;
+    while (page <= maxPages) {
+        const res = await fetchPageFn({ ...baseParams, page, limit: 100 });
+        pages.push(res);
+        const pag = res?.data?.pagination;
+        lastPagination = pag || null;
+        if (!pag || !pag.hasMore) break;
+        page += 1;
+    }
+    return { pages, pagination: lastPagination };
+}
 
 const formatDateTime = (val) => {
     if (!val) return '—';
@@ -78,10 +102,27 @@ const formatDateTime = (val) => {
     return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 };
 
-const toDateInputValue = (dateObj) => {
+const toDateTimeLocalValue = (dateObj) => {
     const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
     if (Number.isNaN(d.getTime())) return '';
-    return d.toISOString().slice(0, 10);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const parseDateTimeInputToIso = (rawVal, { endOfDayFallback = false, clampToNow = false } = {}) => {
+    const s = String(rawVal || '').trim();
+    if (!s) return '';
+    const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s);
+    const parsed = isDateOnly
+        ? new Date(`${s}T${endOfDayFallback ? '23:59:59.000' : '00:00:00.000'}`)
+        : new Date(s);
+    if (Number.isNaN(parsed.getTime())) return '';
+    const nowMs = Date.now();
+    // Prevent "Today" dateTo or local timezone offset from tripping future-date rejection on ABDM Gateway
+    if (clampToNow && parsed.getTime() > nowMs) {
+        return new Date(nowMs - 1000).toISOString();
+    }
+    return parsed.toISOString();
 };
 
 const statusBadgeClass = (status) => {
@@ -115,6 +156,7 @@ const AbdmHiuDashboard = ({
     patient = null,
     compact = false,
     hospitalIdOverride = '',
+    selectedFacilityMeta = null,
     portalContext = 'auto',
     authUser = null,
 }) => {
@@ -168,13 +210,34 @@ const AbdmHiuDashboard = ({
     const [errorMsg, setErrorMsg] = useState('');
     const [fideliusBlockedByServer, setFideliusBlockedByServer] = useState(false);
 
+    const [pickedPatient, setPickedPatient] = useState(null);
+    const activePatientContext = patient?._id ? patient : pickedPatient;
+
+    const [overviewData, setOverviewData] = useState(null);
+    const [overviewLoading, setOverviewLoading] = useState(false);
+    const [overviewError, setOverviewError] = useState('');
+    const [dateRangeFilter, setDateRangeFilter] = useState('overall');
+    const [customDateFrom, setCustomDateFrom] = useState('');
+    const [customDateTo, setCustomDateTo] = useState('');
+    const overviewFilterRef = useRef({ range: 'overall', from: '', to: '' });
+
     const [readiness, setReadiness] = useState(null);
+    const [m3Status, setM3Status] = useState(null);
+    const [m3DisabledInfo, setM3DisabledInfo] = useState(null);
     const [consents, setConsents] = useState([]);
     const [artefacts, setArtefacts] = useState([]);
     const [hiRequests, setHiRequests] = useState([]);
     const [records, setRecords] = useState([]);
     const [recordsSyncCount, setRecordsSyncCount] = useState(0);
     const [auditEvents, setAuditEvents] = useState([]);
+    const [paginationTotals, setPaginationTotals] = useState({
+        consentsMore: false,
+        hiMore: false,
+        recordsMore: false,
+        auditMore: false,
+    });
+    const activeLoadIdRef = useRef(0);
+    const lastContextKeyRef = useRef('');
 
     // Detail & Viewer states
     const [selectedConsentKey, setSelectedConsentKey] = useState('');
@@ -196,6 +259,9 @@ const AbdmHiuDashboard = ({
     // Search, filters, and pagination state
     const [consentSearch, setConsentSearch] = useState('');
     const [consentStatusFilter, setConsentStatusFilter] = useState('ALL');
+    const [consentPurposeFilter, setConsentPurposeFilter] = useState('ALL');
+    const [consentDateFrom, setConsentDateFrom] = useState('');
+    const [consentDateTo, setConsentDateTo] = useState('');
     const [consentPage, setConsentPage] = useState(1);
 
     const [hiSearch, setHiSearch] = useState('');
@@ -204,12 +270,17 @@ const AbdmHiuDashboard = ({
 
     const [recordSearch, setRecordSearch] = useState('');
     const [recordHiTypeFilter, setRecordHiTypeFilter] = useState('ALL');
+    const [recordValidationFilter, setRecordValidationFilter] = useState('ALL');
+    const [recordHipFilter, setRecordHipFilter] = useState('');
     const [recordAccessFilter, setRecordAccessFilter] = useState('ALL');
     const [recordTxnFilter, setRecordTxnFilter] = useState('');
     const [recordPage, setRecordPage] = useState(1);
 
     const [auditSearch, setAuditSearch] = useState('');
     const [auditOutcomeFilter, setAuditOutcomeFilter] = useState('ALL');
+    const [auditActionFilter, setAuditActionFilter] = useState('');
+    const [auditDateFrom, setAuditDateFrom] = useState('');
+    const [auditDateTo, setAuditDateTo] = useState('');
     const [auditPage, setAuditPage] = useState(1);
 
     // Create Consent Request form
@@ -226,9 +297,9 @@ const AbdmHiuDashboard = ({
         hiTypes: ['Prescription', 'DiagnosticReport', 'OPConsultation'],
         allowInvoice: false,
         accessMode: 'VIEW',
-        dateFrom: toDateInputValue(defaultFrom),
-        dateTo: toDateInputValue(today),
-        dataEraseAt: toDateInputValue(defaultErase),
+        dateFrom: toDateTimeLocalValue(defaultFrom),
+        dateTo: toDateTimeLocalValue(today),
+        dataEraseAt: toDateTimeLocalValue(defaultErase),
         frequencyUnit: 'DAY',
         frequencyValue: 1,
         frequencyRepeats: 1,
@@ -236,6 +307,7 @@ const AbdmHiuDashboard = ({
         requesterRegType: 'REGNO',
         requesterRegNumber: currentUser?.registrationNumber || currentUser?.nmcId || '',
     }));
+    const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
 
     const [hiForm, setHiForm] = useState({
         consentId: '',
@@ -248,14 +320,18 @@ const AbdmHiuDashboard = ({
     const [hiSubmitError, setHiSubmitError] = useState(null);
 
     useEffect(() => {
-        if (patient?._id || effectivePatientId) {
-            setConsentForm((prev) => ({
-                ...prev,
-                patientId: patient?._id ? String(patient._id) : effectivePatientId,
-                patientAbhaAddress: patient?.abdm?.abhaAddress || prev.patientAbhaAddress,
-            }));
-        }
-    }, [patient, effectivePatientId]);
+        const ctxKey = `${effectivePatientId || ''}|${hospitalIdOverride || ''}`;
+        const contextChanged = lastContextKeyRef.current !== ctxKey;
+        lastContextKeyRef.current = ctxKey;
+        const resolvedAbha = patient?.abdm?.abhaAddress || '';
+        setConsentForm((prev) => ({
+            ...prev,
+            patientId: patient?._id ? String(patient._id) : effectivePatientId,
+            patientAbhaAddress: contextChanged
+                ? resolvedAbha
+                : (resolvedAbha || prev.patientAbhaAddress),
+        }));
+    }, [patient, effectivePatientId, hospitalIdOverride]);
 
     const artefactByConsentId = useMemo(() => {
         const m = new Map();
@@ -282,40 +358,204 @@ const AbdmHiuDashboard = ({
         return true;
     }, [fideliusBlockedByServer, readiness, hiRequests]);
 
+    const isM3DisabledError = useCallback((err) => {
+        const st = err?.response?.status;
+        const code = err?.response?.data?.code;
+        const msg = String(err?.response?.data?.message || '');
+        return st === 503 && (code === 'ABDM_M3_DISABLED' || /ABDM M3 HIU workflows are disabled/i.test(msg));
+    }, []);
+
+    const loadOverviewStats = useCallback(async (rangeArg, fromArg, toArg) => {
+        if (!canView || missingSelfPatientLink) return;
+        const trimmedOverride = String(hospitalIdOverride || '').trim();
+        if (roleProfile.isPlatformAdmin && !OBJECT_ID_REGEX.test(trimmedOverride)) return;
+        if (trimmedOverride && !OBJECT_ID_REGEX.test(trimmedOverride)) return;
+
+        const range = rangeArg ?? overviewFilterRef.current.range;
+        const fromDate = fromArg ?? overviewFilterRef.current.from;
+        const toDate = toArg ?? overviewFilterRef.current.to;
+
+        setOverviewLoading(true);
+        setOverviewError('');
+        try {
+            const params = { ...queryBaseParams, range };
+            if (range === 'custom') {
+                if (fromDate) params.from = new Date(`${fromDate}T00:00:00.000Z`).toISOString();
+                if (toDate) params.to = new Date(`${toDate}T23:59:59.000Z`).toISOString();
+            }
+            const res = await abdmM3API.getOverview(params, apiRequestOptions);
+            if (res?.success && res?.data) {
+                setOverviewData(stripForbiddenUiFields(res.data));
+            }
+        } catch (err) {
+            if (isM3DisabledError(err)) {
+                setOverviewError('');
+                setM3DisabledInfo((prev) => prev || {
+                    runtimeActive: false,
+                    message: err?.response?.data?.message || 'ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)',
+                });
+            } else if (err?.response?.status && err.response.status !== 404) {
+                setOverviewError(err?.response?.data?.message || 'Unable to fetch date-filtered overview statistics');
+            }
+        } finally {
+            setOverviewLoading(false);
+        }
+    }, [canView, missingSelfPatientLink, hospitalIdOverride, roleProfile.isPlatformAdmin, queryBaseParams, apiRequestOptions, isM3DisabledError]);
+
+    const handleChangeDateRangeFilter = (nextRange) => {
+        setDateRangeFilter(nextRange);
+        overviewFilterRef.current = { range: nextRange, from: customDateFrom, to: customDateTo };
+        if (nextRange !== 'custom') {
+            loadOverviewStats(nextRange, customDateFrom, customDateTo);
+        }
+    };
+
     const loadAllData = useCallback(async () => {
         if (!canView || missingSelfPatientLink) return;
+        const trimmedOverride = String(hospitalIdOverride || '').trim();
+        if (trimmedOverride && !OBJECT_ID_REGEX.test(trimmedOverride)) {
+            setErrorMsg('Invalid Hospital ID format: select a valid facility from the directory.');
+            return;
+        }
+        const reqId = ++activeLoadIdRef.current;
+
+        if (roleProfile.isPlatformAdmin && !OBJECT_ID_REGEX.test(trimmedOverride)) {
+            setLoading(true);
+            setErrorMsg('');
+            try {
+                const statusRes = typeof abdmM3API.getStatus === 'function'
+                    ? await abdmM3API.getStatus({}, apiRequestOptions).catch(() => null)
+                    : null;
+                if (reqId !== activeLoadIdRef.current) return;
+                if (statusRes?.success && statusRes?.data) {
+                    setM3Status(statusRes.data);
+                    setM3DisabledInfo(statusRes.data.runtimeActive === false ? statusRes.data : null);
+                }
+            } finally {
+                if (reqId === activeLoadIdRef.current) setLoading(false);
+            }
+            return;
+        }
+
         setLoading(true);
         setErrorMsg('');
         try {
-            const listParams = { ...queryBaseParams, limit: 100 };
-            const [consentRes, hiRes, recordsRes, readinessRes, auditRes] = await Promise.all([
-                abdmM3API.listConsents(listParams, apiRequestOptions),
-                abdmM3API.listHealthInfoRequests(listParams, apiRequestOptions),
-                abdmM3API.listRecords(listParams, apiRequestOptions).catch((recErr) => {
+            const statusRes = typeof abdmM3API.getStatus === 'function'
+                ? await abdmM3API.getStatus(queryBaseParams, apiRequestOptions).catch(() => null)
+                : null;
+            if (reqId !== activeLoadIdRef.current) return;
+            if (statusRes?.success && statusRes?.data) {
+                setM3Status(statusRes.data);
+                setReadiness(statusRes.data);
+                setFideliusBlockedByServer(statusRes.data.fideliusInteropVerified === false);
+                if (statusRes.data.runtimeActive === false) {
+                    setM3DisabledInfo(statusRes.data);
+                    setOverviewData(null);
+                    setOverviewError('');
+                    setConsents([]);
+                    setArtefacts([]);
+                    setHiRequests([]);
+                    setRecords([]);
+                    if (canInspectAudit && typeof abdmM3API.getReadiness === 'function') {
+                        const readinessOnly = await abdmM3API.getReadiness(queryBaseParams, apiRequestOptions).catch(() => null);
+                        if (reqId === activeLoadIdRef.current && readinessOnly?.data) {
+                            setReadiness(readinessOnly.data);
+                        }
+                    }
+                    setLoading(false);
+                    return;
+                }
+            }
+            setM3DisabledInfo(null);
+            loadOverviewStats();
+            const [consentPaged, hiPaged, recordsPaged, readinessRes, auditPaged] = await Promise.all([
+                fetchAllPaginatedPages((p) => abdmM3API.listConsents(p, apiRequestOptions), queryBaseParams),
+                fetchAllPaginatedPages((p) => abdmM3API.listHealthInfoRequests(p, apiRequestOptions), queryBaseParams),
+                fetchAllPaginatedPages(
+                    (p) => abdmM3API.listRecords(p, apiRequestOptions),
+                    queryBaseParams
+                ).catch((recErr) => {
                     if (recErr?.response?.status === 403 || recErr?.response?.status === 401) throw recErr;
-                    return { data: { records: [] } };
+                    return { pages: [{ data: { records: [] } }], pagination: null };
                 }),
                 canInspectAudit ? abdmM3API.getReadiness(queryBaseParams, apiRequestOptions).catch(() => null) : Promise.resolve(null),
-                canInspectAudit ? abdmM3API.listAuditEvents(listParams, apiRequestOptions).catch(() => null) : Promise.resolve(null),
+                canInspectAudit
+                    ? fetchAllPaginatedPages((p) => abdmM3API.listAuditEvents(p, apiRequestOptions), queryBaseParams).catch(() => null)
+                    : Promise.resolve(null),
             ]);
+            if (reqId !== activeLoadIdRef.current) return;
 
-            const loadedConsents = (consentRes?.data?.requests || []).map(sanitizeConsentForUi).filter(Boolean);
-            const loadedArtefacts = (consentRes?.data?.artefacts || []).map(sanitizeArtefactForUi).filter(Boolean);
+            const rawConsents = [];
+            const seenConsentKeys = new Set();
+            const rawArtefacts = [];
+            const seenArtefactKeys = new Set();
+            for (const cPage of consentPaged.pages) {
+                for (const c of (cPage?.data?.requests || [])) {
+                    const ck = String(c?._id || c?.id || c?.requestId || c?.consentRequestId || rawConsents.length);
+                    if (!seenConsentKeys.has(ck)) {
+                        seenConsentKeys.add(ck);
+                        rawConsents.push(c);
+                    }
+                }
+                for (const a of (cPage?.data?.artefacts || [])) {
+                    const ak = String(a?.consentId || a?._id || rawArtefacts.length);
+                    if (!seenArtefactKeys.has(ak)) {
+                        seenArtefactKeys.add(ak);
+                        rawArtefacts.push(a);
+                    }
+                }
+            }
+            const loadedConsents = rawConsents.map(sanitizeConsentForUi).filter(Boolean);
+            const loadedArtefacts = rawArtefacts.map(sanitizeArtefactForUi).filter(Boolean);
             const artMap = new Map();
             loadedArtefacts.forEach((a) => {
                 if (a.consentId) artMap.set(String(a.consentId), a);
             });
 
-            const loadedHi = (hiRes?.data?.requests || []).map(sanitizeHiRequestForUi).filter(Boolean);
-            const loadedRecords = (recordsRes?.data?.records || [])
+            const rawHi = [];
+            const seenHiKeys = new Set();
+            for (const hPage of hiPaged.pages) {
+                for (const h of (hPage?.data?.requests || [])) {
+                    const hk = String(h?._id || h?.id || h?.requestId || h?.transactionId || rawHi.length);
+                    if (!seenHiKeys.has(hk)) {
+                        seenHiKeys.add(hk);
+                        rawHi.push(h);
+                    }
+                }
+            }
+            const loadedHi = rawHi.map(sanitizeHiRequestForUi).filter(Boolean);
+
+            const rawRecs = [];
+            const seenRecKeys = new Set();
+            for (const rPage of (recordsPaged?.pages || [])) {
+                for (const rec of (rPage?.data?.records || [])) {
+                    const rk = String(rec?._id || rec?.id || `${rec?.transactionId}:${rec?.pageNumber}:${rec?.entryIndex}` || rawRecs.length);
+                    if (!seenRecKeys.has(rk)) {
+                        seenRecKeys.add(rk);
+                        rawRecs.push(rec);
+                    }
+                }
+            }
+            const loadedRecords = rawRecs
                 .map((r) => sanitizeRecordSummaryForUi(r, { artefactByConsentId: artMap }))
                 .filter(Boolean);
+
+            const loadedAudit = [];
+            for (const aPage of (auditPaged?.pages || [])) {
+                loadedAudit.push(...(aPage?.data?.events || []));
+            }
 
             setConsents(loadedConsents);
             setArtefacts(loadedArtefacts);
             setHiRequests(loadedHi);
             setRecords(loadedRecords);
             setRecordsSyncCount((n) => n + 1);
+            setPaginationTotals({
+                consentsMore: Boolean(consentPaged?.pagination?.hasMore),
+                hiMore: Boolean(hiPaged?.pagination?.hasMore),
+                recordsMore: Boolean(recordsPaged?.pagination?.hasMore),
+                auditMore: Boolean(auditPaged?.pagination?.hasMore),
+            });
             if (readinessRes?.data) {
                 setReadiness(readinessRes.data);
                 if (readinessRes.data.fideliusInteropVerified === false) {
@@ -324,26 +564,42 @@ const AbdmHiuDashboard = ({
                     setFideliusBlockedByServer(false);
                 }
             }
-            if (auditRes?.data?.events) {
-                setAuditEvents(auditRes.data.events);
+            if (auditPaged) {
+                setAuditEvents(loadedAudit);
             }
 
             if (loadedConsents.length > 0) {
                 const defaultConsentKey = loadedConsents[0].consentRequestId || loadedConsents[0].requestId || loadedConsents[0]._id || loadedConsents[0].id;
                 setSelectedConsentKey((prev) => prev || defaultConsentKey);
+            } else {
+                setSelectedConsentKey('');
             }
             if (loadedHi.length > 0) {
                 const defaultHiKey = loadedHi[0].requestId || loadedHi[0].transactionId || loadedHi[0]._id || loadedHi[0].id;
                 setSelectedHiKey((prev) => prev || defaultHiKey);
+            } else {
+                setSelectedHiKey('');
             }
         } catch (err) {
-            setErrorMsg(err?.response?.data?.message || err?.message || 'Failed to load ABDM M3 HIU data');
+            if (reqId !== activeLoadIdRef.current) return;
+            if (isM3DisabledError(err)) {
+                setM3DisabledInfo({
+                    runtimeActive: false,
+                    message: err?.response?.data?.message || 'ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true)',
+                });
+                setErrorMsg('');
+                setOverviewError('');
+            } else {
+                setErrorMsg(err?.response?.data?.message || err?.message || 'Failed to load ABDM M3 HIU data');
+            }
             setRecords([]);
             setRecordsSyncCount((n) => n + 1);
         } finally {
-            setLoading(false);
+            if (reqId === activeLoadIdRef.current) {
+                setLoading(false);
+            }
         }
-    }, [canView, missingSelfPatientLink, canInspectAudit, queryBaseParams, apiRequestOptions]);
+    }, [canView, missingSelfPatientLink, roleProfile.isPlatformAdmin, hospitalIdOverride, canInspectAudit, queryBaseParams, apiRequestOptions, loadOverviewStats, isM3DisabledError]);
 
     // Immediately purge open decrypted clinical content if refreshed records/artefacts reveal revocation, expiry, or record removal
     useEffect(() => {
@@ -361,9 +617,43 @@ const AbdmHiuDashboard = ({
     }, [records, artefactByConsentId, recordsSyncCount, viewerOpen, viewerDetail]);
 
     useEffect(() => {
+        activeLoadIdRef.current += 1;
         setViewerOpen(false);
         setViewerDetail(null);
         setViewerError('');
+        setConsents([]);
+        setArtefacts([]);
+        setHiRequests([]);
+        setRecords([]);
+        setRecordsSyncCount(0);
+        setAuditEvents([]);
+        setReadiness(null);
+        setM3Status(null);
+        setM3DisabledInfo(null);
+        setErrorMsg('');
+        setPickedPatient(null);
+        setOverviewData(null);
+        setOverviewError('');
+        setFideliusBlockedByServer(false);
+        setSelectedConsentKey('');
+        setConsentDetail(null);
+        setSelectedHiKey('');
+        setHiDetail(null);
+        setCorrelationIdInput('');
+        setHiForm({
+            consentId: '',
+            hipId: '',
+            dateFrom: '',
+            dateTo: '',
+            requestedHiTypes: [],
+            careContextRefsText: '',
+        });
+        setHiSubmitError(null);
+        setShowCreateForm(false);
+        setConsentPage(1);
+        setHiPage(1);
+        setRecordPage(1);
+        setAuditPage(1);
     }, [effectivePatientId, hospitalIdOverride]);
 
     useEffect(() => {
@@ -408,7 +698,11 @@ const AbdmHiuDashboard = ({
         try {
             const res = await abdmM3API.getHealthInfoRequestDetail(key, queryBaseParams, apiRequestOptions);
             if (res?.success) {
-                setHiDetail(sanitizeHiRequestForUi(res.data?.request || null));
+                const cleanReq = sanitizeHiRequestForUi(res.data?.request || null);
+                if (cleanReq && Array.isArray(res.data?.securityStages)) {
+                    cleanReq.securityStages = stripForbiddenUiFields(res.data.securityStages);
+                }
+                setHiDetail(cleanReq);
             }
         } catch (err) {
             setHiDetail(null);
@@ -432,6 +726,45 @@ const AbdmHiuDashboard = ({
         });
     };
 
+    const toggleAllowInvoice = (checked) => {
+        setConsentForm((prev) => ({
+            ...prev,
+            allowInvoice: Boolean(checked),
+            hiTypes: checked ? prev.hiTypes : prev.hiTypes.filter((t) => t !== 'Invoice'),
+        }));
+    };
+
+    const applyConsentPreset = (presetKey) => {
+        const now = new Date();
+        setConsentForm((prev) => {
+            if (presetKey === 'ALL_8_HI') {
+                return { ...prev, allowInvoice: true, hiTypes: [...ALL_HI_TYPE_FILTERS] };
+            }
+            if (presetKey === 'EXPIRY_5_MIN') {
+                return { ...prev, dataEraseAt: toDateTimeLocalValue(new Date(now.getTime() + 5 * 60 * 1000)) };
+            }
+            if (presetKey === 'TODAY_SO_FAR') {
+                const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+                return {
+                    ...prev,
+                    dateFrom: toDateTimeLocalValue(startOfToday),
+                    dateTo: toDateTimeLocalValue(now),
+                };
+            }
+            return prev;
+        });
+    };
+
+    const toggleRequestedHiType = (hiType) => {
+        setHiForm((prev) => {
+            const exists = prev.requestedHiTypes.includes(hiType);
+            const next = exists
+                ? prev.requestedHiTypes.filter((t) => t !== hiType)
+                : [...prev.requestedHiTypes, hiType];
+            return { ...prev, requestedHiTypes: next };
+        });
+    };
+
     const handleCreateConsent = async (e) => {
         e.preventDefault();
         if (!canInitiate) return;
@@ -450,9 +783,14 @@ const AbdmHiuDashboard = ({
 
         setActionBusy(true);
         try {
-            const fromIso = new Date(`${consentForm.dateFrom}T00:00:00.000Z`).toISOString();
-            const toIso = new Date(`${consentForm.dateTo}T23:59:59.000Z`).toISOString();
-            const eraseIso = new Date(`${consentForm.dataEraseAt}T23:59:59.000Z`).toISOString();
+            const fromIso = parseDateTimeInputToIso(consentForm.dateFrom, { endOfDayFallback: false, clampToNow: false });
+            const toIso = parseDateTimeInputToIso(consentForm.dateTo, { endOfDayFallback: true, clampToNow: true });
+            const eraseIso = parseDateTimeInputToIso(consentForm.dataEraseAt, { endOfDayFallback: true, clampToNow: false });
+            if (!fromIso || !toIso || !eraseIso) {
+                toast.error('Enter valid Date Range and Data Erase At timestamps');
+                setActionBusy(false);
+                return;
+            }
             const res = await abdmM3API.createConsent({
                 patientId: consentForm.patientId.trim(),
                 patientAbhaAddress: consentForm.patientAbhaAddress.trim(),
@@ -496,6 +834,7 @@ const AbdmHiuDashboard = ({
 
     const handleSyncConsent = async (consentKey) => {
         if (!canInitiate || !consentKey) return;
+
         setActionBusy(true);
         try {
             await abdmM3API.syncConsentStatus(consentKey, hospitalIdOverride ? { hospitalId: hospitalIdOverride } : {});
@@ -511,6 +850,7 @@ const AbdmHiuDashboard = ({
 
     const handleFetchArtefact = async (consentId) => {
         if (!canInitiate || !consentId) return;
+
         setActionBusy(true);
         try {
             await abdmM3API.fetchArtefact(consentId, hospitalIdOverride ? { hospitalId: hospitalIdOverride } : {});
@@ -529,14 +869,37 @@ const AbdmHiuDashboard = ({
         setHiForm({
             consentId: artefact?.consentId || '',
             hipId: artefact?.hip?.id || '',
-            dateFrom: artefact?.permission?.dateRange?.from ? toDateInputValue(artefact.permission.dateRange.from) : '',
-            dateTo: artefact?.permission?.dateRange?.to ? toDateInputValue(artefact.permission.dateRange.to) : '',
+            dateFrom: artefact?.permission?.dateRange?.from ? toDateTimeLocalValue(artefact.permission.dateRange.from) : '',
+            dateTo: artefact?.permission?.dateRange?.to ? toDateTimeLocalValue(artefact.permission.dateRange.to) : '',
             requestedHiTypes: Array.isArray(artefact?.hiTypes) ? artefact.hiTypes : [],
             careContextRefsText: Array.isArray(artefact?.careContexts)
                 ? artefact.careContexts.map((c) => c.careContextReference).filter(Boolean).join(', ')
                 : '',
         });
         setActiveTab('health-info');
+    };
+
+    const handleSelectPatientForConsent = (pat) => {
+        if (!canInitiate || !pat?._id) return;
+        setPickedPatient(pat);
+        setConsentForm((prev) => ({
+            ...prev,
+            patientId: String(pat._id),
+            patientAbhaAddress: pat.abhaAddress || prev.patientAbhaAddress || '',
+        }));
+        setShowCreateForm(true);
+        setActiveTab('consents');
+    };
+
+    const handleSelectPatientForHiRequest = (pat) => {
+        if (!canInitiate || !pat?._id) return;
+        setPickedPatient(pat);
+        const matchingArt = activeGrantedArtefacts.find((a) => String(a.patientId || '') === String(pat._id));
+        if (matchingArt) {
+            prefillHealthInfoFormFromArtefact(matchingArt);
+        } else {
+            setActiveTab('health-info');
+        }
     };
 
     const handleSubmitHealthInfoRequest = async (e) => {
@@ -548,6 +911,15 @@ const AbdmHiuDashboard = ({
             return;
         }
 
+        const selectedArtefact = artefactByConsentId.get(hiForm.consentId.trim()) || null;
+        const availableHiTypes = (selectedArtefact && Array.isArray(selectedArtefact.hiTypes) && selectedArtefact.hiTypes.length > 0)
+            ? selectedArtefact.hiTypes
+            : [];
+        if (availableHiTypes.length > 0 && (!Array.isArray(hiForm.requestedHiTypes) || hiForm.requestedHiTypes.length === 0)) {
+            toast.error('Select at least one Requested HI Type');
+            return;
+        }
+
         setActionBusy(true);
         try {
             const payload = {
@@ -556,8 +928,8 @@ const AbdmHiuDashboard = ({
                 requestedHiTypes: hiForm.requestedHiTypes.length > 0 ? hiForm.requestedHiTypes : undefined,
                 dateRange: (hiForm.dateFrom && hiForm.dateTo)
                     ? {
-                        from: new Date(`${hiForm.dateFrom}T00:00:00.000Z`).toISOString(),
-                        to: new Date(`${hiForm.dateTo}T23:59:59.000Z`).toISOString(),
+                        from: parseDateTimeInputToIso(hiForm.dateFrom, { endOfDayFallback: false, clampToNow: false }),
+                        to: parseDateTimeInputToIso(hiForm.dateTo, { endOfDayFallback: true, clampToNow: false }),
                     }
                     : undefined,
                 careContextReferences: hiForm.careContextRefsText
@@ -590,6 +962,7 @@ const AbdmHiuDashboard = ({
 
     const handlePrepareReceipt = async (transactionId) => {
         if (!canInitiate || !transactionId) return;
+
         setActionBusy(true);
         try {
             const res = await abdmM3API.prepareReceipt(transactionId, hospitalIdOverride ? { hospitalId: hospitalIdOverride } : {});
@@ -663,10 +1036,12 @@ const AbdmHiuDashboard = ({
         }
     };
 
-    const handleOpenRecordViewer = async (rec) => {
+    const handleOpenRecordViewer = async (rec, { inlineOnly = false } = {}) => {
         const recId = rec?._id || rec?.id;
         if (!recId) return;
-        setViewerOpen(true);
+        if (!inlineOnly) {
+            setViewerOpen(true);
+        }
         setViewerError('');
         setViewerDetail(null);
 
@@ -783,15 +1158,23 @@ const AbdmHiuDashboard = ({
     // Filtered + paginated lists
     const filteredConsents = useMemo(() => {
         const q = consentSearch.trim().toLowerCase();
+        const fromMs = consentDateFrom ? new Date(`${consentDateFrom}T00:00:00.000Z`).getTime() : NaN;
+        const toMs = consentDateTo ? new Date(`${consentDateTo}T23:59:59.999Z`).getTime() : NaN;
         return consents.filter((c) => {
             const st = String(c.status || '').toUpperCase();
             if (consentStatusFilter === 'GRANTED' && st !== 'GRANTED') return false;
             if (consentStatusFilter === 'PENDING' && !['INITIATED', 'REQUESTED'].includes(st)) return false;
             if (consentStatusFilter === 'INACTIVE' && !['REVOKED', 'EXPIRED', 'DENIED', 'FAILED'].includes(st)) return false;
+            if (consentPurposeFilter !== 'ALL' && String(c.purpose?.code || '').toUpperCase() !== consentPurposeFilter) return false;
+            const cMs = c.createdAt ? new Date(c.createdAt).getTime() : NaN;
+            if (!Number.isNaN(fromMs) && !Number.isNaN(cMs) && cMs < fromMs) return false;
+            if (!Number.isNaN(toMs) && !Number.isNaN(cMs) && cMs > toMs) return false;
             if (!q) return true;
             const hay = [
                 c.consentRequestId,
                 c.requestId,
+                c.patientSummary?.name,
+                c.patientSummary?.mrn,
                 c.patientAbhaAddressMasked,
                 c.patientAbhaAddress,
                 c.hipId,
@@ -800,7 +1183,7 @@ const AbdmHiuDashboard = ({
             ].filter(Boolean).join(' ').toLowerCase();
             return hay.includes(q);
         });
-    }, [consents, consentSearch, consentStatusFilter]);
+    }, [consents, consentSearch, consentStatusFilter, consentPurposeFilter, consentDateFrom, consentDateTo]);
 
     const consentTotalPages = Math.max(1, Math.ceil(filteredConsents.length / LIST_PAGE_SIZE));
     const pagedConsents = useMemo(() => {
@@ -819,7 +1202,7 @@ const AbdmHiuDashboard = ({
             if (hiFilter === 'COMPLETED' && st !== 'COMPLETED') return false;
             if (hiFilter === 'RETRYABLE' && !(['RECEIVED', 'PARTIAL_RECEIVED'].includes(st) && !r.receiptSentAt && rs === 'PENDING_RETRY')) return false;
             if (!q) return true;
-            const hay = [r.transactionId, r.requestId, r.consentId, r.hipId, r.status, r.receiptStatus, r.errorCode].filter(Boolean).join(' ').toLowerCase();
+            const hay = [r.transactionId, r.requestId, r.consentId, r.hipId, r.patientSummary?.name, r.status, r.receiptStatus, r.errorCode].filter(Boolean).join(' ').toLowerCase();
             return hay.includes(q);
         });
     }, [hiRequests, hiSearch, hiFilter]);
@@ -832,16 +1215,23 @@ const AbdmHiuDashboard = ({
 
     const filteredRecords = useMemo(() => {
         const q = recordSearch.trim().toLowerCase();
+        const hipQ = recordHipFilter.trim().toLowerCase();
         return records.filter((rec) => {
             if (recordTxnFilter && String(rec.transactionId || '') !== recordTxnFilter) return false;
             if (recordHiTypeFilter !== 'ALL' && rec.hiType !== recordHiTypeFilter) return false;
+            if (recordValidationFilter !== 'ALL' && String(rec.validationStatus || '').toUpperCase() !== recordValidationFilter) return false;
             if (recordAccessFilter === 'ACCESSIBLE' && !rec.accessible) return false;
             if (recordAccessFilter === 'REDACTED' && rec.accessible) return false;
+            if (hipQ) {
+                const hipHay = `${rec.sourceHipId || ''} ${rec.sourceHipName || ''}`.toLowerCase();
+                if (!hipHay.includes(hipQ)) return false;
+            }
             if (!q) return true;
             const hay = [
                 rec.accessible ? rec.summary?.title : 'redacted',
                 rec.accessible ? rec.summary?.authorName : '',
                 rec.accessible ? rec.summary?.encounterType : '',
+                rec.accessible ? rec.patientSummary?.name : '',
                 rec.hiType,
                 rec.sourceHipName,
                 rec.sourceHipId,
@@ -851,7 +1241,7 @@ const AbdmHiuDashboard = ({
             ].filter(Boolean).join(' ').toLowerCase();
             return hay.includes(q);
         });
-    }, [records, recordSearch, recordHiTypeFilter, recordAccessFilter, recordTxnFilter]);
+    }, [records, recordSearch, recordHiTypeFilter, recordValidationFilter, recordHipFilter, recordAccessFilter, recordTxnFilter]);
 
     const recordTotalPages = Math.max(1, Math.ceil(filteredRecords.length / LIST_PAGE_SIZE));
     const pagedRecords = useMemo(() => {
@@ -861,13 +1251,20 @@ const AbdmHiuDashboard = ({
 
     const filteredAuditEvents = useMemo(() => {
         const q = auditSearch.trim().toLowerCase();
+        const actQ = auditActionFilter.trim().toLowerCase();
+        const fromMs = auditDateFrom ? new Date(`${auditDateFrom}T00:00:00.000Z`).getTime() : NaN;
+        const toMs = auditDateTo ? new Date(`${auditDateTo}T23:59:59.999Z`).getTime() : NaN;
         return auditEvents.filter((ev) => {
             if (auditOutcomeFilter !== 'ALL' && String(ev.outcome || '').toUpperCase() !== auditOutcomeFilter) return false;
+            if (actQ && !String(ev.action || '').toLowerCase().includes(actQ)) return false;
+            const evMs = (ev.occurredAt || ev.createdAt) ? new Date(ev.occurredAt || ev.createdAt).getTime() : NaN;
+            if (!Number.isNaN(fromMs) && !Number.isNaN(evMs) && evMs < fromMs) return false;
+            if (!Number.isNaN(toMs) && !Number.isNaN(evMs) && evMs > toMs) return false;
             if (!q) return true;
             const hay = [ev.action, ev.outcome, ev.actorRole, ev.reason, ev.consentRequestId, ev.consentId, ev.transactionId].filter(Boolean).join(' ').toLowerCase();
             return hay.includes(q);
         });
-    }, [auditEvents, auditSearch, auditOutcomeFilter]);
+    }, [auditEvents, auditSearch, auditOutcomeFilter, auditActionFilter, auditDateFrom, auditDateTo]);
 
     const auditTotalPages = Math.max(1, Math.ceil(filteredAuditEvents.length / LIST_PAGE_SIZE));
     const pagedAuditEvents = useMemo(() => {
@@ -879,9 +1276,23 @@ const AbdmHiuDashboard = ({
         const nowMs = Date.now();
         return artefacts.filter((a) => {
             const eraseMs = a?.permission?.dataEraseAt ? new Date(a.permission.dataEraseAt).getTime() : NaN;
-            return a.status === 'GRANTED' && !a.revokedAt && (Number.isNaN(eraseMs) || eraseMs > nowMs);
+            return a.status === 'GRANTED' && !a.revokedAt && !a.supersededByConsentId && (Number.isNaN(eraseMs) || eraseMs > nowMs);
         });
     }, [artefacts]);
+
+    const hasInFlightActivity = useMemo(() => {
+        const hasPendingConsent = consents.some((c) => ['INITIATED', 'REQUESTED'].includes(String(c?.status || '').toUpperCase()));
+        const hasActiveHi = hiRequests.some((r) => ['INITIATED', 'REQUESTED', 'ACKNOWLEDGED', 'TRANSFERRING', 'PARTIAL_RECEIVED'].includes(String(r?.status || '').toUpperCase()));
+        return hasPendingConsent || hasActiveHi;
+    }, [consents, hiRequests]);
+
+    useEffect(() => {
+        if (!autoRefreshEnabled || !hasInFlightActivity || !canView || missingSelfPatientLink) return undefined;
+        const timer = setInterval(() => {
+            loadAllData().catch(() => {});
+        }, 8000);
+        return () => clearInterval(timer);
+    }, [autoRefreshEnabled, hasInFlightActivity, canView, missingSelfPatientLink, loadAllData]);
 
     if (!canView) {
         if (compact) return null;
@@ -914,6 +1325,12 @@ const AbdmHiuDashboard = ({
         }
     };
 
+    const platformNeedsFacilitySelection = Boolean(
+        roleProfile.isPlatformAdmin && !OBJECT_ID_REGEX.test(String(hospitalIdOverride || '').trim())
+    );
+    const isM3Disabled = Boolean(m3DisabledInfo && m3DisabledInfo.runtimeActive === false);
+    const resolvedFacility = selectedFacilityMeta || m3Status?.facility || readiness?.facility || null;
+
     return (
         <section className={`abdm-m3-wrap ${compact ? 'compact' : ''}`} data-testid="abdm-hiu-dashboard">
             <div className="abdm-m3-header">
@@ -928,7 +1345,9 @@ const AbdmHiuDashboard = ({
                                 ? `Patient Scope: ${patient.name}${patient?.abdm?.abhaAddress ? ` • ${maskAbhaDisplay(patient.abdm.abhaAddress)}` : ''}`
                                 : isPatientRole
                                     ? 'My External ABDM Health Information Consents & Retrieved Records (Self-Only)'
-                                    : 'Tenant-scoped Consent Orchestration, Data-Flow Completion & FHIR R4 Viewer'}
+                                    : resolvedFacility
+                                        ? `${resolvedFacility.name} (${String(resolvedFacility.facilityType || 'hospital').toUpperCase()}) • HIP: ${resolvedFacility.hipId || 'Unregistered'}`
+                                        : 'Tenant-scoped Consent Orchestration, Data-Flow Completion & FHIR R4 Viewer'}
                         </p>
                     </div>
                 </div>
@@ -938,6 +1357,8 @@ const AbdmHiuDashboard = ({
                         <button
                             type="button"
                             className="abdm-m3-btn abdm-m3-btn-primary"
+                            disabled={isM3Disabled || platformNeedsFacilitySelection}
+                            title={isM3Disabled ? 'Enable ABDM_M3_ENABLED=true before initiating consents' : (platformNeedsFacilitySelection ? 'Select a facility first' : undefined)}
                             onClick={() => {
                                 setActiveTab('consents');
                                 setShowCreateForm((prev) => !prev);
@@ -948,6 +1369,14 @@ const AbdmHiuDashboard = ({
                     )}
                     <button
                         type="button"
+                        className={`abdm-m3-btn ${autoRefreshEnabled ? 'abdm-m3-btn-outline' : 'abdm-m3-btn-secondary'}`}
+                        onClick={() => setAutoRefreshEnabled((v) => !v)}
+                        title="Automatically polls every 8s while waiting for PHR consent approval or HIP data push"
+                    >
+                        {autoRefreshEnabled ? (hasInFlightActivity ? 'Auto-Sync: ON (Active)' : 'Auto-Sync: Standby') : 'Auto-Sync: OFF'}
+                    </button>
+                    <button
+                        type="button"
                         className="abdm-m3-btn abdm-m3-btn-secondary"
                         onClick={loadAllData}
                         disabled={loading || missingSelfPatientLink}
@@ -956,6 +1385,72 @@ const AbdmHiuDashboard = ({
                     </button>
                 </div>
             </div>
+
+            {resolvedFacility && !isPatientRole && (
+                <div className="abdm-m3-banner abdm-m3-banner-info" data-testid="abdm-hiu-facility-context">
+                    <FiShield style={{ marginTop: 2, flexShrink: 0 }} />
+                    <span>
+                        <strong>Active Facility Context:</strong> {resolvedFacility.name} ({String(resolvedFacility.facilityType || 'hospital').toUpperCase()}) •{' '}
+                        HIP ID: <span className="abdm-m3-mono">{resolvedFacility.hipId || 'Not Registered'}</span> •{' '}
+                        HIU ID: <span className="abdm-m3-mono">{resolvedFacility.hiuId || (m3Status?.hiuIdConfigured ? `Platform (${m3Status.hiuIdSource})` : 'Not Configured')}</span> •{' '}
+                        Registration: <strong>{resolvedFacility.registrationStatus || (resolvedFacility.abdmEnabled ? 'REGISTERED' : 'NOT_REGISTERED')}</strong>
+                    </span>
+                </div>
+            )}
+
+            {platformNeedsFacilitySelection && (
+                <div className="abdm-m3-card" data-testid="m3-platform-select-prompt" style={{ marginBottom: 14, background: '#f8fafc', borderColor: '#bfdbfe' }}>
+                    <strong style={{ fontSize: '0.94rem', color: '#0f172a', display: 'block', marginBottom: 6 }}>
+                        Select a Hospital or Clinic Above to Open Its M3 HIU Workspace
+                    </strong>
+                    <div style={{ fontSize: '0.82rem', color: '#475569' }}>
+                        Platform administrators must select an authorized facility from the database directory before viewing tenant consents, patients, health information requests, or FHIR records.
+                    </div>
+                </div>
+            )}
+
+            {isM3Disabled && (
+                <div className="abdm-m3-card" data-testid="abdm-m3-disabled-card" style={{ marginBottom: 14, borderColor: '#f59e0b', background: '#fffbeb' }}>
+                    <div className="abdm-m3-row-between" style={{ marginBottom: 8 }}>
+                        <strong style={{ fontSize: '0.94rem', color: '#92400e', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <FiAlertTriangle /> ABDM M3 HIU Workflows Are Disabled in This Environment
+                        </strong>
+                        <span className="abdm-m3-badge abdm-m3-badge-danger">ABDM_M3_ENABLED = FALSE</span>
+                    </div>
+                    <p style={{ margin: '0 0 10px', fontSize: '0.82rem', color: '#78350f', lineHeight: 1.45 }}>
+                        {m3DisabledInfo?.message || 'ABDM M3 HIU workflows are disabled in this environment (set ABDM_M3_ENABLED=true).'} Operational KPIs and clinical workflows are hidden so unconfigured zero counts are not mistaken for empty patient history.
+                    </p>
+                    {m3DisabledInfo?.prerequisiteChecks && (
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8, marginBottom: 10 }}>
+                            {Object.values(m3DisabledInfo.prerequisiteChecks).map((chk) => (
+                                <div
+                                    key={chk.key}
+                                    style={{
+                                        padding: '8px 10px',
+                                        borderRadius: 8,
+                                        background: '#ffffff',
+                                        border: `1px solid ${chk.status === 'PASS' ? '#86efac' : (chk.status === 'WARN' ? '#fcd34d' : '#fca5a5')}`,
+                                        fontSize: '0.78rem',
+                                    }}
+                                >
+                                    <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5, marginBottom: 2 }}>
+                                        {chk.status === 'PASS' ? <FiCheckCircle color="#16a34a" /> : (chk.status === 'WARN' ? <FiAlertTriangle color="#d97706" /> : <FiXCircle color="#dc2626" />)}
+                                        <span>{chk.label}</span>
+                                    </div>
+                                    <div style={{ color: '#475569' }}>{chk.detail}</div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    <div style={{ fontSize: '0.8rem', color: '#78350f', fontWeight: 600 }}>
+                        {roleProfile.isPlatformAdmin
+                            ? 'Super Admin Action: Configure ABDM_M3_ENABLED=true and resolve every failed prerequisite check above on the API server.'
+                            : roleProfile.isHospitalAdmin
+                                ? 'Hospital Admin Action: Check Operational Readiness for facility HIP/HIU details and request M3 activation from the Platform Super Admin.'
+                                : 'Clinical Notice: Contact your Hospital or Platform Administrator to enable M3 HIU workflows and verify HIU/Fidelius prerequisites.'}
+                    </div>
+                </div>
+            )}
 
             {missingSelfPatientLink && (
                 <div className="abdm-m3-banner abdm-m3-banner-info">
@@ -993,1164 +1488,354 @@ const AbdmHiuDashboard = ({
                 </div>
             )}
 
-            <div className="abdm-m3-tabs" role="tablist">
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'overview'}
-                    className={`abdm-m3-tab-btn ${activeTab === 'overview' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('overview')}
-                >
-                    <FiGrid /> Overview
-                </button>
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'consents'}
-                    className={`abdm-m3-tab-btn ${activeTab === 'consents' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('consents')}
-                >
-                    <FiFileText /> Consents &amp; Artefacts
-                    <span className="abdm-m3-count-pill">{consents.length}</span>
-                </button>
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'health-info'}
-                    className={`abdm-m3-tab-btn ${activeTab === 'health-info' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('health-info')}
-                >
-                    <FiActivity /> Health Info Requests
-                    <span className="abdm-m3-count-pill">{hiRequests.length}</span>
-                </button>
-                <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'records'}
-                    className={`abdm-m3-tab-btn ${activeTab === 'records' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('records')}
-                >
-                    <FiFolder /> Retrieved Records
-                    <span className="abdm-m3-count-pill">{records.length}</span>
-                </button>
-                {canInspectAudit && (
-                    <button
-                        type="button"
-                        role="tab"
-                        aria-selected={activeTab === 'audit'}
-                        className={`abdm-m3-tab-btn ${activeTab === 'audit' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('audit')}
-                    >
-                        <FiList /> Audit &amp; Readiness
-                        <span className="abdm-m3-count-pill">{auditEvents.length}</span>
-                    </button>
-                )}
-            </div>
-
-            {/* ======================== TAB 0: OVERVIEW ======================== */}
-            {activeTab === 'overview' && (
-                <AbdmHiuOverviewPanel
-                    metrics={metrics}
-                    hiRequests={hiRequests}
-                    records={records}
-                    consents={consents}
-                    fideliusReady={fideliusReady}
-                    canDecrypt={canDecrypt}
-                    formatDateTime={formatDateTime}
-                    statusBadgeClass={statusBadgeClass}
-                    onNavigateTab={handleOverviewNavigate}
-                    onSelectHiRequest={(key) => {
-                        setSelectedHiKey(key);
-                        setActiveTab('health-info');
-                    }}
-                    onSelectConsent={(key) => {
-                        setSelectedConsentKey(key);
-                        setActiveTab('consents');
-                    }}
-                    onOpenRecord={(rec) => {
-                        setActiveTab('records');
-                        handleOpenRecordViewer(rec);
-                    }}
-                />
-            )}
-
-            {/* ======================== TAB 1: CONSENTS, ARTEFACTS & TIMELINE ======================== */}
-            {activeTab === 'consents' && (
-                <div>
-                    {showCreateForm && canInitiate && (
-                        <form className="abdm-m3-card abdm-m3-card-muted" style={{ marginBottom: 16 }} onSubmit={handleCreateConsent}>
-                            <div className="abdm-m3-row-between" style={{ marginBottom: 12 }}>
-                                <h4 style={{ margin: 0, fontSize: '0.94rem' }}>Create HIU Consent Request</h4>
-                                <span className="abdm-m3-badge abdm-m3-badge-pending">Persists INITIATED Before Gateway Call</span>
-                            </div>
-
-                            <div className="abdm-m3-form-grid">
-                                <div className="abdm-m3-field">
-                                    <label>Patient ObjectId *</label>
-                                    <input
-                                        type="text"
-                                        value={consentForm.patientId}
-                                        disabled={Boolean(patient?._id)}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, patientId: e.target.value }))}
-                                        placeholder="24-char Patient ID"
-                                        required
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Patient ABHA Address *</label>
-                                    <input
-                                        type="text"
-                                        value={consentForm.patientAbhaAddress}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, patientAbhaAddress: e.target.value }))}
-                                        placeholder="e.g. patient.name@sbx"
-                                        required
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Target HIP ID (Optional)</label>
-                                    <input
-                                        type="text"
-                                        value={consentForm.hipId}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, hipId: e.target.value }))}
-                                        placeholder="Leave blank for broad discovery"
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Purpose *</label>
-                                    <select
-                                        value={consentForm.purposeCode}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, purposeCode: e.target.value }))}
-                                    >
-                                        {PURPOSE_OPTIONS.map((opt) => (
-                                            <option key={opt.code} value={opt.code}>{opt.label}</option>
-                                        ))}
-                                    </select>
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Access Mode *</label>
-                                    <select
-                                        value={consentForm.accessMode}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, accessMode: e.target.value }))}
-                                    >
-                                        {ACCESS_MODES.map((m) => (
-                                            <option key={m} value={m}>{m}</option>
-                                        ))}
-                                    </select>
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Date Range From *</label>
-                                    <input
-                                        type="date"
-                                        value={consentForm.dateFrom}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, dateFrom: e.target.value }))}
-                                        required
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Date Range To *</label>
-                                    <input
-                                        type="date"
-                                        value={consentForm.dateTo}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, dateTo: e.target.value }))}
-                                        required
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Data Erase At *</label>
-                                    <input
-                                        type="date"
-                                        value={consentForm.dataEraseAt}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, dataEraseAt: e.target.value }))}
-                                        required
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Frequency Unit</label>
-                                    <select
-                                        value={consentForm.frequencyUnit}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, frequencyUnit: e.target.value }))}
-                                    >
-                                        {FREQUENCY_UNITS.map((u) => (
-                                            <option key={u} value={u}>{u}</option>
-                                        ))}
-                                    </select>
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Frequency Value / Repeats</label>
-                                    <div style={{ display: 'flex', gap: 6 }}>
-                                        <input
-                                            type="number"
-                                            min="1"
-                                            max="366"
-                                            value={consentForm.frequencyValue}
-                                            onChange={(e) => setConsentForm((p) => ({ ...p, frequencyValue: e.target.value }))}
-                                            style={{ width: '50%' }}
-                                            title="Frequency value"
-                                        />
-                                        <input
-                                            type="number"
-                                            min="0"
-                                            max="100"
-                                            value={consentForm.frequencyRepeats}
-                                            onChange={(e) => setConsentForm((p) => ({ ...p, frequencyRepeats: e.target.value }))}
-                                            style={{ width: '50%' }}
-                                            title="Max repeats"
-                                        />
-                                    </div>
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Requester Name *</label>
-                                    <input
-                                        type="text"
-                                        value={consentForm.requesterName}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, requesterName: e.target.value }))}
-                                        placeholder="Dr. Full Name"
-                                        required
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Registration Type *</label>
-                                    <select
-                                        value={consentForm.requesterRegType}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, requesterRegType: e.target.value }))}
-                                    >
-                                        <option value="REGNO">REGNO</option>
-                                        <option value="NMC">NMC</option>
-                                    </select>
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Practitioner Reg No. *</label>
-                                    <input
-                                        type="text"
-                                        value={consentForm.requesterRegNumber}
-                                        onChange={(e) => setConsentForm((p) => ({ ...p, requesterRegNumber: e.target.value }))}
-                                        placeholder="e.g. MH-12345"
-                                        required
-                                    />
-                                </div>
-                            </div>
-
-                            <div style={{ marginTop: 12 }}>
-                                <label style={{ fontSize: '0.76rem', fontWeight: 600, color: '#334155' }}>HI Types *</label>
-                                <div className="abdm-m3-hi-grid">
-                                    {CLINICAL_HI_TYPES.map((type) => (
-                                        <label key={type} className="abdm-m3-hi-option">
-                                            <input
-                                                type="checkbox"
-                                                checked={consentForm.hiTypes.includes(type)}
-                                                onChange={() => toggleHiType(type)}
-                                            />
-                                            <span>{type}</span>
-                                        </label>
-                                    ))}
-                                </div>
-                            </div>
-
-                            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                                <button
-                                    type="button"
-                                    className="abdm-m3-btn abdm-m3-btn-secondary"
-                                    onClick={() => setShowCreateForm(false)}
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    className="abdm-m3-btn abdm-m3-btn-primary"
-                                    disabled={actionBusy}
-                                >
-                                    <FiSend /> {actionBusy ? 'Submitting...' : 'Submit Consent Request'}
-                                </button>
-                            </div>
-                        </form>
-                    )}
-
-                    <div className="abdm-m3-banner abdm-m3-banner-info" style={{ marginBottom: 12 }}>
-                        <FiShield style={{ marginTop: 2, flexShrink: 0 }} />
-                        <span>
-                            <strong>ABDM HIE-CM v3 Consent Lifecycle Boundary:</strong> Grant, Deny, and Revoke actions are executed by the patient in their ABHA PHR App and delivered to this HIU asynchronously via signed ABDM Gateway callbacks (`hiu/notify`). Use <strong>Sync Status</strong> or <strong>Fetch Artefact</strong> for Gateway polling.
-                        </span>
-                    </div>
-
-                    <div className="abdm-m3-filter-bar">
-                        <div className="abdm-m3-search-wrap">
-                            <FiSearch className="abdm-m3-search-icon" />
-                            <input
-                                type="text"
-                                value={consentSearch}
-                                onChange={(e) => { setConsentSearch(e.target.value); setConsentPage(1); }}
-                                placeholder="Search Consent ID, ABHA, Purpose, HI Type..."
-                                className="abdm-m3-search-input"
-                            />
-                        </div>
-                        <div className="abdm-m3-filter-pills">
-                            {['ALL', 'GRANTED', 'PENDING', 'INACTIVE'].map((flt) => (
-                                <button
-                                    key={flt}
-                                    type="button"
-                                    className={`abdm-m3-pill-btn ${consentStatusFilter === flt ? 'active' : ''}`}
-                                    onClick={() => { setConsentStatusFilter(flt); setConsentPage(1); }}
-                                >
-                                    {flt}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-
-                    <div className="abdm-m3-split">
-                        <div>
-                            <div className="abdm-m3-list">
-                                {pagedConsents.length === 0 ? (
-                                    <div className="abdm-m3-empty">
-                                        {loading ? 'Loading consent requests...' : 'No HIU consent requests match the current filters.'}
-                                    </div>
-                                ) : (
-                                    pagedConsents.map((c) => {
-                                        const key = c.consentRequestId || c.requestId || c._id || c.id;
-                                        const isSelected = selectedConsentKey === key;
-                                        return (
-                                            <div
-                                                key={key}
-                                                className={`abdm-m3-list-item ${isSelected ? 'selected' : ''}`}
-                                                onClick={() => setSelectedConsentKey(key)}
-                                            >
-                                                <div className="abdm-m3-row-between">
-                                                    <span className="abdm-m3-mono" style={{ fontWeight: 700 }}>
-                                                        {c.consentRequestId || `Req:${String(c.requestId || key).slice(0, 14)}`}
-                                                    </span>
-                                                    <span className={statusBadgeClass(c.status)}>{c.status}</span>
-                                                </div>
-                                                <div style={{ fontSize: '0.78rem', color: '#475569', marginTop: 6 }}>
-                                                    <span>ABHA: <strong>{c.patientAbhaAddressMasked || maskAbhaDisplay(c.patientAbhaAddress) || '—'}</strong></span>
-                                                    {' • '}
-                                                    <span>Purpose: <strong>{c.purpose?.code || '—'}</strong></span>
-                                                    {' • '}
-                                                    <span>Mode: <strong>{c.permission?.accessMode || '—'}</strong></span>
-                                                </div>
-                                                <div style={{ fontSize: '0.73rem', color: '#64748b', marginTop: 3 }}>
-                                                    Expiry (Data Erase): {formatDateTime(c.permission?.dataEraseAt)}
-                                                </div>
-                                                <div className="abdm-m3-chips" style={{ marginTop: 6 }}>
-                                                    {(c.hiTypes || []).slice(0, 4).map((t) => (
-                                                        <span key={t} className="abdm-m3-chip">{t}</span>
-                                                    ))}
-                                                    {(c.hiTypes || []).length > 4 && (
-                                                        <span className="abdm-m3-chip">+{c.hiTypes.length - 4}</span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        );
-                                    })
-                                )}
-                            </div>
-                            {consentTotalPages > 1 && (
-                                <div className="abdm-m3-pagination">
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={consentPage <= 1} onClick={() => setConsentPage((p) => p - 1)}>Prev</button>
-                                    <span>Page {consentPage} / {consentTotalPages}</span>
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={consentPage >= consentTotalPages} onClick={() => setConsentPage((p) => p + 1)}>Next</button>
-                                </div>
-                            )}
-                        </div>
-
-                        <div className="abdm-m3-card">
-                            {!selectedConsentKey ? (
-                                <div className="abdm-m3-empty">Select a consent request to inspect its lifecycle timeline and artefacts.</div>
-                            ) : detailLoading ? (
-                                <div className="abdm-m3-empty">Loading consent request detail...</div>
-                            ) : !consentDetail?.consentRequest ? (
-                                <div className="abdm-m3-empty">Consent request detail unavailable.</div>
-                            ) : (
-                                <div>
-                                    <div className="abdm-m3-row-between">
-                                        <div>
-                                            <h4 style={{ margin: 0, fontSize: '0.94rem' }}>Consent Request Details</h4>
-                                            <span className="abdm-m3-mono" style={{ color: '#64748b' }}>
-                                                Gateway ID: {consentDetail.consentRequest.consentRequestId || 'Awaiting on-init'}
-                                            </span>
-                                        </div>
-                                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                                            <span className={statusBadgeClass(consentDetail.consentRequest.status)}>
-                                                {consentDetail.consentRequest.status}
-                                            </span>
-                                            {canInitiate && consentDetail.consentRequest.consentRequestId && (
-                                                <button
-                                                    type="button"
-                                                    className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
-                                                    disabled={actionBusy}
-                                                    onClick={() => handleSyncConsent(consentDetail.consentRequest.consentRequestId)}
-                                                >
-                                                    <FiRefreshCw /> Sync Status
-                                                </button>
-                                            )}
-                                        </div>
-                                    </div>
-
-                                    <div className="abdm-m3-meta-grid">
-                                        <div className="abdm-m3-meta-cell">
-                                            <span className="abdm-m3-meta-label">Patient ABHA (Masked)</span>
-                                            <span className="abdm-m3-meta-val">{consentDetail.consentRequest.patientAbhaAddressMasked || maskAbhaDisplay(consentDetail.consentRequest.patientAbhaAddress) || '—'}</span>
-                                        </div>
-                                        <div className="abdm-m3-meta-cell">
-                                            <span className="abdm-m3-meta-label">Purpose / Mode</span>
-                                            <span className="abdm-m3-meta-val">{consentDetail.consentRequest.purpose?.code} • {consentDetail.consentRequest.permission?.accessMode}</span>
-                                        </div>
-                                        <div className="abdm-m3-meta-cell">
-                                            <span className="abdm-m3-meta-label">Data Range</span>
-                                            <span className="abdm-m3-meta-val">
-                                                {formatDateTime(consentDetail.consentRequest.permission?.dateRange?.from)} → {formatDateTime(consentDetail.consentRequest.permission?.dateRange?.to)}
-                                            </span>
-                                        </div>
-                                        <div className="abdm-m3-meta-cell">
-                                            <span className="abdm-m3-meta-label">Data Erase At (Expiry)</span>
-                                            <span className="abdm-m3-meta-val">{formatDateTime(consentDetail.consentRequest.permission?.dataEraseAt)}</span>
-                                        </div>
-                                    </div>
-
-                                    {consentDetail.consentRequest.errorMessage && (
-                                        <div className="abdm-m3-banner abdm-m3-banner-error">
-                                            <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
-                                            <div>
-                                                <strong>{consentDetail.consentRequest.errorCode || 'ERROR'}:</strong> {consentDetail.consentRequest.errorMessage}
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    <h5 style={{ margin: '12px 0 6px', fontSize: '0.84rem' }}>
-                                        Linked Artefacts ({(consentDetail.artefacts || []).length})
-                                    </h5>
-                                    {(consentDetail.artefacts || []).length === 0 ? (
-                                        <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '4px 0 10px' }}>No consent artefacts persisted yet.</p>
-                                    ) : (
-                                        <div className="abdm-m3-list" style={{ marginBottom: 12 }}>
-                                            {consentDetail.artefacts.map((art) => (
-                                                <div key={art.consentId} className="abdm-m3-card abdm-m3-card-muted" style={{ padding: 10 }}>
-                                                    <div className="abdm-m3-row-between">
-                                                        <span className="abdm-m3-mono" style={{ fontWeight: 700 }}>{art.consentId}</span>
-                                                        <span className={statusBadgeClass(art.revokedAt ? 'REVOKED' : art.status)}>
-                                                            {art.revokedAt ? 'REVOKED' : art.status}
-                                                        </span>
-                                                    </div>
-                                                    <div style={{ fontSize: '0.77rem', color: '#475569', marginTop: 4 }}>
-                                                        HIP: <strong>{art.hip?.name || art.hip?.id || '—'}</strong> • Mode: <strong>{art.permission?.accessMode || '—'}</strong> • Sig: <strong>{art.signatureVerificationStatus || 'NONE'}</strong>
-                                                    </div>
-                                                    <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: 3 }}>
-                                                        Erase At: {formatDateTime(art.permission?.dataEraseAt)}
-                                                        {Array.isArray(art.careContexts) ? ` • ${art.careContexts.length} Care Context(s)` : ''}
-                                                    </div>
-                                                    {canInitiate && art.status === 'GRANTED' && !art.revokedAt && (
-                                                        <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
-                                                            <button
-                                                                type="button"
-                                                                className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
-                                                                disabled={actionBusy}
-                                                                onClick={() => handleFetchArtefact(art.consentId)}
-                                                            >
-                                                                <FiDownload /> Fetch Artefact
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                className="abdm-m3-btn abdm-m3-btn-primary abdm-m3-btn-sm"
-                                                                disabled={actionBusy}
-                                                                onClick={() => prefillHealthInfoFormFromArtefact(art)}
-                                                            >
-                                                                <FiActivity /> Request Health Info
-                                                            </button>
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            ))}
-                                        </div>
-                                    )}
-
-                                    <h5 style={{ margin: '12px 0 6px', fontSize: '0.84rem' }}>Lifecycle Timeline</h5>
-                                    {(consentDetail.timeline || []).length === 0 ? (
-                                        <p style={{ fontSize: '0.8rem', color: '#64748b' }}>No lifecycle events recorded yet.</p>
-                                    ) : (
-                                        <div className="abdm-m3-timeline">
-                                            {consentDetail.timeline.map((ev, idx) => (
-                                                <div key={ev._id || `${ev.action}-${idx}`} className="abdm-m3-timeline-item">
-                                                    <span className="abdm-m3-timeline-dot" />
-                                                    <div className="abdm-m3-row-between">
-                                                        <strong>{ev.action}</strong>
-                                                        <span className={statusBadgeClass(ev.outcome)}>{ev.outcome}</span>
-                                                    </div>
-                                                    <div style={{ color: '#475569', marginTop: 3 }}>{ev.reason || 'Recorded ABDM M3 lifecycle event'}</div>
-                                                    <div style={{ color: '#64748b', fontSize: '0.72rem', marginTop: 3 }}>
-                                                        <FiClock style={{ verticalAlign: 'middle' }} /> {formatDateTime(ev.occurredAt || ev.createdAt)}
-                                                    </div>
-                                                </div>
-                                            ))}
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                        </div>
-                    </div>
+            {(paginationTotals.consentsMore || paginationTotals.hiMore || paginationTotals.recordsMore || paginationTotals.auditMore) && (
+                <div className="abdm-m3-banner abdm-m3-banner-info" data-testid="m3-pagination-more-banner">
+                    <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
+                    <span>Showing latest 1,500 records per category. Use search filters to narrow older items.</span>
                 </div>
             )}
 
-            {/* ======================== TAB 2: HEALTH INFO REQUESTS & COMPLETION ======================== */}
-            {activeTab === 'health-info' && (
-                <div>
-                    {canInitiate && (
-                        <form className="abdm-m3-card abdm-m3-card-muted" style={{ marginBottom: 16 }} onSubmit={handleSubmitHealthInfoRequest}>
-                            <div className="abdm-m3-row-between" style={{ marginBottom: 10 }}>
-                                <h4 style={{ margin: 0, fontSize: '0.94rem' }}>Initiate Health Information Request</h4>
-                                <span className={`abdm-m3-badge ${fideliusReady ? 'abdm-m3-badge-granted' : 'abdm-m3-badge-warn'}`}>
-                                    {fideliusReady ? 'M3-E Fidelius Wei25519 Active' : 'M3-E Crypto Fail-Closed'}
-                                </span>
-                            </div>
+            {(() => {
+                const showOperationalTabs = !isM3Disabled && !platformNeedsFacilitySelection;
+                const navItems = [
+                    ...(showOperationalTabs ? [
+                        { id: 'overview', label: 'Overview', group: 'Workspace', icon: <FiGrid /> },
+                        { id: 'consents', label: 'Consent Management', count: consents.length, group: 'Workspace', icon: <FiFileText /> },
+                        ...(!isPatientRole ? [{ id: 'patients', label: 'Patient Search', group: 'Workspace', icon: <FiUsers /> }] : []),
+                        { id: 'health-info', label: 'Health Info Requests', count: hiRequests.length, group: 'Clinical Exchange', icon: <FiActivity /> },
+                        { id: 'records', label: 'Received Records', count: records.length, group: 'Clinical Exchange', icon: <FiFolder /> },
+                        { id: 'viewer', label: 'Health Info Viewer', group: 'Clinical Exchange', icon: <FiEye /> },
+                        { id: 'monitoring', label: 'Data Exchange Monitor', group: 'Operations', icon: <FiServer /> },
+                    ] : []),
+                    ...(canInspectAudit ? [
+                        ...(showOperationalTabs ? [{ id: 'audit', label: 'Audit & Readiness', count: auditEvents.length, group: 'Operations', icon: <FiList /> }] : []),
+                        { id: 'config', label: 'Configuration', group: 'Operations', icon: <FiSettings /> },
+                    ] : []),
+                ];
+                if (navItems.length === 0) return null;
+                const effectiveTab = navItems.some((n) => n.id === activeTab) ? activeTab : navItems[0].id;
 
-                            {hiSubmitError && (
-                                <div className="abdm-m3-banner abdm-m3-banner-error">
-                                    <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
-                                    <div>
-                                        <strong>{hiSubmitError.code}:</strong> {hiSubmitError.message}
-                                    </div>
-                                </div>
-                            )}
-
-                            <div className="abdm-m3-form-grid">
-                                <div className="abdm-m3-field">
-                                    <label>Granted Consent Artefact ID *</label>
-                                    {activeGrantedArtefacts.length > 0 ? (
-                                        <select
-                                            value={hiForm.consentId}
-                                            onChange={(e) => {
-                                                const art = artefactByConsentId.get(e.target.value);
-                                                if (art) {
-                                                    prefillHealthInfoFormFromArtefact(art);
-                                                } else {
-                                                    setHiForm((p) => ({ ...p, consentId: e.target.value }));
-                                                }
-                                            }}
-                                            required
-                                        >
-                                            <option value="">Select granted consent artefact...</option>
-                                            {activeGrantedArtefacts.map((a) => (
-                                                <option key={a.consentId} value={a.consentId}>
-                                                    {a.consentId.slice(0, 14)}... ({a.hip?.name || a.hip?.id || 'HIP'} • {a.permission?.accessMode})
-                                                </option>
-                                            ))}
-                                        </select>
-                                    ) : (
-                                        <input
-                                            type="text"
-                                            value={hiForm.consentId}
-                                            onChange={(e) => setHiForm((p) => ({ ...p, consentId: e.target.value }))}
-                                            placeholder="Granted consentId UUID"
-                                            required
-                                        />
-                                    )}
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Consented HIP ID</label>
-                                    <input
-                                        type="text"
-                                        value={hiForm.hipId}
-                                        onChange={(e) => setHiForm((p) => ({ ...p, hipId: e.target.value }))}
-                                        placeholder="Optional if on artefact"
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Narrowed Date From</label>
-                                    <input
-                                        type="date"
-                                        value={hiForm.dateFrom}
-                                        onChange={(e) => setHiForm((p) => ({ ...p, dateFrom: e.target.value }))}
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Narrowed Date To</label>
-                                    <input
-                                        type="date"
-                                        value={hiForm.dateTo}
-                                        onChange={(e) => setHiForm((p) => ({ ...p, dateTo: e.target.value }))}
-                                    />
-                                </div>
-                                <div className="abdm-m3-field">
-                                    <label>Care Context References (comma-separated)</label>
-                                    <input
-                                        type="text"
-                                        value={hiForm.careContextRefsText}
-                                        onChange={(e) => setHiForm((p) => ({ ...p, careContextRefsText: e.target.value }))}
-                                        placeholder="Optional narrow subset"
-                                    />
-                                </div>
-                            </div>
-
-                            <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-                                <button
-                                    type="submit"
-                                    className="abdm-m3-btn abdm-m3-btn-primary"
-                                    disabled={actionBusy}
-                                >
-                                    <FiSend /> {actionBusy ? 'Submitting...' : 'Submit Health Info Request'}
-                                </button>
-                            </div>
-                        </form>
-                    )}
-
-                    <div className="abdm-m3-filter-bar">
-                        <div className="abdm-m3-search-wrap">
-                            <FiSearch className="abdm-m3-search-icon" />
-                            <input
-                                type="text"
-                                value={hiSearch}
-                                onChange={(e) => { setHiSearch(e.target.value); setHiPage(1); }}
-                                placeholder="Search Transaction ID, Consent ID, HIP, Status..."
-                                className="abdm-m3-search-input"
-                            />
-                        </div>
-                        <div className="abdm-m3-filter-pills">
-                            {[
-                                { key: 'ALL', label: 'All' },
-                                { key: 'ATTENTION', label: 'Incomplete / Attention' },
-                                { key: 'RETRYABLE', label: 'Pending Retry' },
-                                { key: 'COMPLETED', label: 'Completed' },
-                            ].map((flt) => (
-                                <button
-                                    key={flt.key}
-                                    type="button"
-                                    className={`abdm-m3-pill-btn ${hiFilter === flt.key ? 'active' : ''}`}
-                                    onClick={() => { setHiFilter(flt.key); setHiPage(1); }}
-                                >
-                                    {flt.label}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-
-                    <div className="abdm-m3-split">
-                        <div>
-                            <div className="abdm-m3-list">
-                                {pagedHiRequests.length === 0 ? (
-                                    <div className="abdm-m3-empty">No Health Information requests match the current filters.</div>
-                                ) : (
-                                    pagedHiRequests.map((r) => {
-                                        const key = r.requestId || r.transactionId || r._id || r.id;
-                                        const isSelected = selectedHiKey === key;
-                                        const receivedCount = Array.isArray(r.receivedPages) ? r.receivedPages.length : 0;
-                                        return (
-                                            <div
-                                                key={key}
-                                                className={`abdm-m3-list-item ${isSelected ? 'selected' : ''}`}
-                                                onClick={() => setSelectedHiKey(key)}
-                                            >
-                                                <div className="abdm-m3-row-between">
-                                                    <span className="abdm-m3-mono" style={{ fontWeight: 700 }}>
-                                                        {r.transactionId ? `Txn:${String(r.transactionId).slice(0, 14)}` : `Req:${String(r.requestId || key).slice(0, 14)}`}
-                                                    </span>
-                                                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                                        <span className={statusBadgeClass(r.status)}>{r.status}</span>
-                                                        {r.receiptStatus && r.receiptStatus !== 'NOT_SENT' && (
-                                                            <span className={statusBadgeClass(r.receiptStatus)}>
-                                                                {r.receiptStatus}
-                                                            </span>
-                                                        )}
-                                                    </div>
-                                                </div>
-                                                <div style={{ fontSize: '0.78rem', color: '#475569', marginTop: 5 }}>
-                                                    Consent: <span className="abdm-m3-mono">{String(r.consentId || '').slice(0, 16)}</span>
-                                                    {' • '}
-                                                    HIP: <strong>{r.hipId || '—'}</strong>
-                                                </div>
-                                                <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: 3 }}>
-                                                    Pages: <strong>{receivedCount}{r.expectedPageCount ? ` / ${r.expectedPageCount}` : ''}</strong>
-                                                    {' • '}
-                                                    Requested: {formatDateTime(r.createdAt)}
-                                                    {r.errorCode ? ` • Error: ${r.errorCode}` : ''}
-                                                </div>
-                                            </div>
-                                        );
-                                    })
-                                )}
-                            </div>
-                            {hiTotalPages > 1 && (
-                                <div className="abdm-m3-pagination">
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={hiPage <= 1} onClick={() => setHiPage((p) => p - 1)}>Prev</button>
-                                    <span>Page {hiPage} / {hiTotalPages}</span>
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={hiPage >= hiTotalPages} onClick={() => setHiPage((p) => p + 1)}>Next</button>
-                                </div>
-                            )}
-                        </div>
-
-                        <div className="abdm-m3-card">
-                            {!selectedHiKey ? (
-                                <div className="abdm-m3-empty">Select a Health Info request to inspect page transfer progress, receipt status, and completion actions.</div>
-                            ) : hiDetailLoading ? (
-                                <div className="abdm-m3-empty">Loading Health Info request detail...</div>
-                            ) : !hiDetail ? (
-                                <div className="abdm-m3-empty">Health Info request detail unavailable.</div>
-                            ) : (() => {
-                                const completionGate = canTriggerCompletionOrRetry(hiDetail, { canInitiate, fideliusReady });
-                                return (
-                                    <div>
-                                        <div className="abdm-m3-row-between">
-                                            <div>
-                                                <h4 style={{ margin: 0, fontSize: '0.94rem' }}>Health Info Transfer &amp; Receipt Tracker</h4>
-                                                <span className="abdm-m3-mono" style={{ color: '#64748b' }}>
-                                                    Txn: {hiDetail.transactionId || 'Awaiting hiu/on-request'}
-                                                </span>
-                                            </div>
-                                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                                <span className={statusBadgeClass(hiDetail.status)}>{hiDetail.status}</span>
-                                                <span className={statusBadgeClass(hiDetail.receiptStatus || 'NOT_SENT')}>
-                                                    Receipt: {hiDetail.receiptStatus || 'NOT_SENT'}
-                                                </span>
-                                            </div>
-                                        </div>
-
-                                        <div className="abdm-m3-meta-grid">
-                                            <div className="abdm-m3-meta-cell">
-                                                <span className="abdm-m3-meta-label">Consent Artefact</span>
-                                                <span className="abdm-m3-meta-val abdm-m3-mono">{hiDetail.consentReference?.consentId || '—'}</span>
-                                            </div>
-                                            <div className="abdm-m3-meta-cell">
-                                                <span className="abdm-m3-meta-label">Source HIP</span>
-                                                <span className="abdm-m3-meta-val">{hiDetail.hip?.name || hiDetail.hip?.id || '—'}</span>
-                                            </div>
-                                            <div className="abdm-m3-meta-cell">
-                                                <span className="abdm-m3-meta-label">Date Range</span>
-                                                <span className="abdm-m3-meta-val">
-                                                    {formatDateTime(hiDetail.dateRange?.from)} → {formatDateTime(hiDetail.dateRange?.to)}
-                                                </span>
-                                            </div>
-                                            <div className="abdm-m3-meta-cell">
-                                                <span className="abdm-m3-meta-label">Completed / Receipt Sent</span>
-                                                <span className="abdm-m3-meta-val">
-                                                    {hiDetail.completedAt ? formatDateTime(hiDetail.completedAt) : (hiDetail.receiptSentAt ? formatDateTime(hiDetail.receiptSentAt) : 'Not sent yet')}
-                                                </span>
-                                            </div>
-                                        </div>
-
-                                        <div className="abdm-m3-meta-grid">
-                                            <div className="abdm-m3-meta-cell">
-                                                <span className="abdm-m3-meta-label">Receipt Session / Retries</span>
-                                                <span className="abdm-m3-meta-val">
-                                                    {hiDetail.receiptSessionStatus || '—'} • Retries: {hiDetail.receiptRetryCount || 0}
-                                                </span>
-                                            </div>
-                                            <div className="abdm-m3-meta-cell">
-                                                <span className="abdm-m3-meta-label">Verified / Failed Entries</span>
-                                                <span className="abdm-m3-meta-val">
-                                                    {hiDetail.pageProgress?.processedEntryCount || 0} valid • {hiDetail.pageProgress?.failedEntryCount || 0} failed
-                                                </span>
-                                            </div>
-                                        </div>
-
-                                        {hiDetail.failure && (
-                                            <div className="abdm-m3-banner abdm-m3-banner-error">
-                                                <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
-                                                <div>
-                                                    <strong>{hiDetail.failure.errorCode || 'TRANSFER_ERROR'}:</strong> {hiDetail.failure.errorMessage}
-                                                </div>
-                                            </div>
+                const renderNavButtons = (vertical = false) => {
+                    if (!vertical) {
+                        return (
+                            <div className="abdm-m3-tabs" role="tablist">
+                                {navItems.map((item) => (
+                                    <button
+                                        key={item.id}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={effectiveTab === item.id}
+                                        className={`abdm-m3-tab-btn ${effectiveTab === item.id ? 'active' : ''}`}
+                                        onClick={() => setActiveTab(item.id)}
+                                    >
+                                        {item.icon} {item.label}
+                                        {item.count !== undefined && (
+                                            <span className="abdm-m3-count-pill">{item.count}</span>
                                         )}
-
-                                        <div style={{ margin: '10px 0' }}>
-                                            <div className="abdm-m3-row-between" style={{ fontSize: '0.8rem' }}>
-                                                <span><strong>Page Push Progress</strong></span>
-                                                <span>
-                                                    {hiDetail.pageProgress?.receivedCount || 0}
-                                                    {hiDetail.pageProgress?.expectedPageCount ? ` / ${hiDetail.pageProgress.expectedPageCount}` : ' pages received'}
-                                                </span>
-                                            </div>
-                                            <div className="abdm-m3-progress-track">
-                                                <div
-                                                    className="abdm-m3-progress-fill"
-                                                    style={{
-                                                        width: hiDetail.pageProgress?.expectedPageCount
-                                                            ? `${Math.min(100, Math.round(((hiDetail.pageProgress.receivedCount || 0) / hiDetail.pageProgress.expectedPageCount) * 100))}%`
-                                                            : '0%',
-                                                    }}
-                                                />
-                                            </div>
-                                        </div>
-
-                                        {(hiDetail.pageProgress?.stagedPages || []).length > 0 && (
-                                            <div className="abdm-m3-table-wrap" style={{ marginTop: 8 }}>
-                                                <table className="abdm-m3-table">
-                                                    <thead>
-                                                        <tr>
-                                                            <th>Page</th>
-                                                            <th>Entries</th>
-                                                            <th>Crypto State</th>
-                                                            <th>Expires At</th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody>
-                                                        {hiDetail.pageProgress.stagedPages.map((pg, idx) => (
-                                                            <tr key={`${pg.pageNumber}-${idx}`}>
-                                                                <td>{pg.pageNumber}{pg.pageCount ? ` / ${pg.pageCount}` : ''}</td>
-                                                                <td>{pg.entryCount}</td>
-                                                                <td><span className={statusBadgeClass(pg.decryptionStatus)}>{pg.decryptionStatus}</span></td>
-                                                                <td>{formatDateTime(pg.expiresAt)}</td>
-                                                            </tr>
-                                                        ))}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        )}
-
-                                        <div className="abdm-m3-completion-box">
-                                            {canInitiate && hiDetail.transactionId && (
-                                                <>
-                                                    {completionGate.allowed ? (
-                                                        <div className="abdm-m3-completion-row">
-                                                            <input
-                                                                type="text"
-                                                                value={correlationIdInput}
-                                                                onChange={(e) => setCorrelationIdInput(e.target.value)}
-                                                                placeholder="Optional UUID correlationId (blank = server UUID)"
-                                                                className="abdm-m3-corr-input"
-                                                            />
-                                                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                                                                <button
-                                                                    type="button"
-                                                                    className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
-                                                                    disabled={actionBusy}
-                                                                    onClick={() => handlePrepareReceipt(hiDetail.transactionId)}
-                                                                >
-                                                                    Check Receipt Readiness
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    data-testid="abdm-hiu-complete-btn"
-                                                                    className="abdm-m3-btn abdm-m3-btn-primary abdm-m3-btn-sm"
-                                                                    disabled={actionBusy}
-                                                                    onClick={() => handleCompleteOrRetryTransfer(hiDetail)}
-                                                                >
-                                                                    <FiCheckCircle />{' '}
-                                                                    {completionGate.mode === 'RETRY'
-                                                                        ? 'Retry Receipt Notify'
-                                                                        : 'Complete & Send Receipt'}
-                                                                </button>
-                                                            </div>
-                                                        </div>
-                                                    ) : (
-                                                        <div style={{ fontSize: '0.77rem', color: '#64748b' }}>
-                                                            <strong>Receipt / Completion Status:</strong> {completionGate.reason}
-                                                        </div>
-                                                    )}
-                                                </>
-                                            )}
-
-                                            {['COMPLETED', 'PARTIAL_RECEIVED'].includes(hiDetail.status) && hiDetail.transactionId && (
-                                                <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
-                                                    <button
-                                                        type="button"
-                                                        className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm"
-                                                        onClick={() => {
-                                                            setRecordTxnFilter(hiDetail.transactionId);
-                                                            setRecordPage(1);
-                                                            setActiveTab('records');
-                                                        }}
-                                                    >
-                                                        <FiFolder /> View Retrieved Records for Transaction
-                                                    </button>
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
-                                );
-                            })()}
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* ======================== TAB 3: RETRIEVED HEALTH RECORDS & VIEWER ======================== */}
-            {activeTab === 'records' && (
-                <div data-testid="abdm-hiu-records-tab">
-                    <div className="abdm-m3-filter-bar">
-                        <div className="abdm-m3-search-wrap">
-                            <FiSearch className="abdm-m3-search-icon" />
-                            <input
-                                type="text"
-                                value={recordSearch}
-                                onChange={(e) => { setRecordSearch(e.target.value); setRecordPage(1); }}
-                                placeholder="Search title, doctor, encounter, HIP, care context..."
-                                className="abdm-m3-search-input"
-                            />
-                        </div>
-                        <div className="abdm-m3-filter-controls">
-                            <select
-                                value={recordHiTypeFilter}
-                                onChange={(e) => { setRecordHiTypeFilter(e.target.value); setRecordPage(1); }}
-                                className="abdm-m3-select-sm"
-                                aria-label="Filter by HI Type"
-                            >
-                                <option value="ALL">All HI Types</option>
-                                {ALL_HI_TYPE_FILTERS.map((t) => (
-                                    <option key={t} value={t}>{t}</option>
+                                    </button>
                                 ))}
-                            </select>
-                            <select
-                                value={recordAccessFilter}
-                                onChange={(e) => { setRecordAccessFilter(e.target.value); setRecordPage(1); }}
-                                className="abdm-m3-select-sm"
-                                aria-label="Filter by Access State"
-                            >
-                                <option value="ALL">All Records</option>
-                                <option value="ACCESSIBLE">Accessible Only</option>
-                                <option value="REDACTED">Redacted / Expired</option>
-                            </select>
-                            {canPurge && (
-                                <button
-                                    type="button"
-                                    className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
-                                    disabled={actionBusy}
-                                    onClick={handlePurgeExpiredRecords}
-                                >
-                                    <FiTrash2 /> Purge Expired
-                                </button>
-                            )}
-                        </div>
-                    </div>
-
-                    {recordTxnFilter && (
-                        <div className="abdm-m3-banner abdm-m3-banner-info" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                            <span>
-                                Filtered by Transaction ID: <span className="abdm-m3-mono">{recordTxnFilter}</span>
-                            </span>
-                            <button
-                                type="button"
-                                className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm"
-                                onClick={() => setRecordTxnFilter('')}
-                            >
-                                Clear Filter
-                            </button>
-                        </div>
-                    )}
-
-                    {pagedRecords.length === 0 ? (
-                        <div className="abdm-m3-empty">
-                            {loading ? 'Loading retrieved records...' : 'No retrieved ABDM clinical records found for the current filters.'}
-                        </div>
-                    ) : (
-                        <>
-                            <div className="abdm-m3-table-wrap">
-                                <table className="abdm-m3-table" data-testid="abdm-hiu-records-table">
-                                    <thead>
-                                        <tr>
-                                            <th>Record / Context</th>
-                                            <th>Patient</th>
-                                            <th>HI Type</th>
-                                            <th>Author / Encounter</th>
-                                            <th>Received / Clinical Date</th>
-                                            <th>Consent &amp; Expiry</th>
-                                            <th>Status</th>
-                                            <th>Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {pagedRecords.map((rec) => {
-                                            const recId = rec._id || rec.id;
-                                            const accessible = Boolean(rec.accessible);
-                                            const art = rec.consentId ? artefactByConsentId.get(String(rec.consentId)) : null;
-                                            const dlGate = canDownloadRecord(rec, art, { canDecrypt, fideliusReady });
-                                            const patientLabel = patient?.name
-                                                ? patient.name
-                                                : (consentMaskedAbhaByPatientId.get(String(rec.patientId || '')) || (rec.patientId ? `Patient …${String(rec.patientId).slice(-6)}` : '—'));
-
-                                            return (
-                                                <tr key={recId}>
-                                                    <td>
-                                                        <div style={{ fontWeight: 700, color: accessible ? '#0f172a' : '#991b1b' }}>
-                                                            {accessible ? (rec.summary?.title || `${rec.hiType} Bundle`) : 'Redacted / Inaccessible Record'}
-                                                        </div>
-                                                        <div style={{ fontSize: '0.73rem', color: '#64748b' }}>
-                                                            HIP: {rec.sourceHipName || rec.sourceHipId || '—'} • Ctx: <span className="abdm-m3-mono">{rec.careContextReference}</span>
-                                                        </div>
-                                                    </td>
-                                                    <td>{patientLabel}</td>
-                                                    <td><span className="abdm-m3-chip">{rec.hiType}</span></td>
-                                                    <td>
-                                                        {accessible ? (
-                                                            <div>
-                                                                <div>{rec.summary?.authorName || '—'}</div>
-                                                                <div style={{ fontSize: '0.72rem', color: '#64748b' }}>
-                                                                    {rec.summary?.encounterType || 'Clinical Encounter'}
-                                                                    {rec.summary?.resourceCount ? ` • ${rec.summary.resourceCount} entries` : ''}
-                                                                </div>
-                                                            </div>
-                                                        ) : (
-                                                            <span style={{ color: '#991b1b', fontSize: '0.76rem' }}>Hidden (Consent / Retention)</span>
-                                                        )}
-                                                    </td>
-                                                    <td>{formatDateTime(rec.clinicalDate || rec.createdAt)}</td>
-                                                    <td>
-                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                                                            <span className={statusBadgeClass(rec.consentValid === false ? 'REVOKED' : 'GRANTED')}>
-                                                                {rec.consentValid === false ? 'Consent Invalid' : 'Consent Valid'}
-                                                            </span>
-                                                            <span style={{ fontSize: '0.72rem', color: rec.expired ? '#b91c1c' : '#64748b' }}>
-                                                                Erase: {formatDateTime(rec.dataEraseAt)}
-                                                            </span>
-                                                        </div>
-                                                    </td>
-                                                    <td>
-                                                        <span className={statusBadgeClass(accessible ? 'ACCESSIBLE' : 'REDACTED')}>
-                                                            {accessible ? 'Accessible' : (rec.purgedAt ? 'Purged' : 'Redacted')}
-                                                        </span>
-                                                    </td>
-                                                    <td>
-                                                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                                            {!accessible ? (
-                                                                <span className="abdm-m3-badge abdm-m3-badge-danger">
-                                                                    <FiLock /> Unavailable
-                                                                </span>
-                                                            ) : !canDecrypt ? (
-                                                                <span className="abdm-m3-badge abdm-m3-badge-neutral" title="FHIR decryption restricted to clinical roles">
-                                                                    <FiLock /> Clinical Only
-                                                                </span>
-                                                            ) : (
-                                                                <>
-                                                                    <button
-                                                                        type="button"
-                                                                        className="abdm-m3-btn abdm-m3-btn-primary abdm-m3-btn-sm"
-                                                                        onClick={() => handleOpenRecordViewer(rec)}
-                                                                    >
-                                                                        <FiEye /> View FHIR
-                                                                    </button>
-                                                                    <button
-                                                                        type="button"
-                                                                        className="abdm-m3-btn abdm-m3-btn-outline abdm-m3-btn-sm"
-                                                                        disabled={!dlGate.allowed || viewerDownloading}
-                                                                        title={dlGate.allowed ? 'Download verified FHIR JSON' : dlGate.reason}
-                                                                        onClick={() => handleDownloadRecordJson(recId)}
-                                                                    >
-                                                                        <FiDownload />
-                                                                    </button>
-                                                                </>
-                                                            )}
-                                                        </div>
-                                                    </td>
-                                                </tr>
-                                            );
-                                        })}
-                                    </tbody>
-                                </table>
                             </div>
-                            {recordTotalPages > 1 && (
-                                <div className="abdm-m3-pagination">
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={recordPage <= 1} onClick={() => setRecordPage((p) => p - 1)}>Prev</button>
-                                    <span>Page {recordPage} / {recordTotalPages}</span>
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={recordPage >= recordTotalPages} onClick={() => setRecordPage((p) => p + 1)}>Next</button>
-                                </div>
-                            )}
-                        </>
-                    )}
-                </div>
-            )}
+                        );
+                    }
 
-            {/* ======================== TAB 4: AUDIT EVENTS & READINESS ======================== */}
-            {activeTab === 'audit' && canInspectAudit && (
-                <div>
-                    {readiness && (
-                        <div style={{ marginBottom: 14 }}>
-                            <div className="abdm-m3-meta-grid">
-                                <div className="abdm-m3-meta-cell">
-                                    <span className="abdm-m3-meta-label">M3 Environment / Status</span>
-                                    <span className="abdm-m3-meta-val">
-                                        {String(readiness.env || 'sandbox').toUpperCase()} • {readiness.readyForLiveHiuTraffic ? 'LIVE READY' : 'GATE RESTRICTED'}
-                                    </span>
-                                </div>
-                                <div className="abdm-m3-meta-cell">
-                                    <span className="abdm-m3-meta-label">Facility HIU Scope</span>
-                                    <span className="abdm-m3-meta-val">
-                                        {readiness.hiuIdConfigured ? `Configured (${readiness.hiuIdSource || 'tenant'})` : 'Not Registered'}
-                                    </span>
-                                </div>
-                                <div className="abdm-m3-meta-cell">
-                                    <span className="abdm-m3-meta-label">Fidelius Interop (M3-E)</span>
-                                    <span className="abdm-m3-meta-val">{readiness.fideliusInteropVerified ? 'VERIFIED' : 'BLOCKED'}</span>
-                                </div>
-                                <div className="abdm-m3-meta-cell">
-                                    <span className="abdm-m3-meta-label">Peer Push Auth / Guard</span>
-                                    <span className="abdm-m3-meta-val">
-                                        {readiness.dataPushAuthConfigured ? 'JWT/JWKS Verified' : 'Unconfigured'} • {readiness.outboundGuardBlocked ? 'Outbound Blocked' : 'Outbound Permitted'}
-                                    </span>
-                                </div>
-                            </div>
-                            {Array.isArray(readiness.blockers) && readiness.blockers.length > 0 && (
-                                <div className="abdm-m3-banner abdm-m3-banner-warn" style={{ marginTop: 8 }}>
-                                    <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
-                                    <div>
-                                        <strong>Configuration / Sandbox Blockers:</strong> {readiness.blockers.join(' • ')}
-                                    </div>
-                                </div>
-                            )}
-                        </div>
-                    )}
-
-                    <div className="abdm-m3-filter-bar">
-                        <div className="abdm-m3-search-wrap">
-                            <FiSearch className="abdm-m3-search-icon" />
-                            <input
-                                type="text"
-                                value={auditSearch}
-                                onChange={(e) => { setAuditSearch(e.target.value); setAuditPage(1); }}
-                                placeholder="Search audit action, role, transactionId, reason..."
-                                className="abdm-m3-search-input"
-                            />
-                        </div>
-                        <div className="abdm-m3-filter-pills">
-                            {['ALL', 'SUCCESS', 'DENIED', 'FAILURE'].map((out) => (
-                                <button
-                                    key={out}
-                                    type="button"
-                                    className={`abdm-m3-pill-btn ${auditOutcomeFilter === out ? 'active' : ''}`}
-                                    onClick={() => { setAuditOutcomeFilter(out); setAuditPage(1); }}
-                                >
-                                    {out}
-                                </button>
+                    const groups = Array.from(new Set(navItems.map((n) => n.group)));
+                    return (
+                        <nav className="abdm-m3-sidebar" aria-label="ABDM M3 HIU Sections">
+                            {groups.map((grp) => (
+                                <React.Fragment key={grp}>
+                                    <div className="abdm-m3-nav-group-label">{grp}</div>
+                                    {navItems.filter((n) => n.group === grp).map((item) => (
+                                        <button
+                                            key={item.id}
+                                            type="button"
+                                            className={`abdm-m3-nav-item ${effectiveTab === item.id ? 'active' : ''}`}
+                                            onClick={() => setActiveTab(item.id)}
+                                        >
+                                            <span className="abdm-m3-nav-item-left">
+                                                {item.icon}
+                                                <span>{item.label}</span>
+                                            </span>
+                                            {item.count !== undefined && (
+                                                <span className="abdm-m3-count-pill">{item.count}</span>
+                                            )}
+                                        </button>
+                                    ))}
+                                </React.Fragment>
                             ))}
+                        </nav>
+                    );
+                };
+
+                return (
+                    <div className={compact ? '' : 'abdm-m3-shell'}>
+                        {!compact ? renderNavButtons(true) : null}
+                        <div className="abdm-m3-main">
+                            {compact ? renderNavButtons(false) : null}
+
+                            {/* ======================== 1. OVERVIEW ======================== */}
+                            {showOperationalTabs && effectiveTab === 'overview' && (
+                                <AbdmHiuOverviewPanel
+                                    metrics={metrics}
+                                    overviewData={overviewData}
+                                    overviewLoading={overviewLoading}
+                                    overviewError={overviewError}
+                                    dateRangeFilter={dateRangeFilter}
+                                    onChangeDateRangeFilter={handleChangeDateRangeFilter}
+                                    customDateFrom={customDateFrom}
+                                    customDateTo={customDateTo}
+                                    onChangeCustomDateFrom={(val) => {
+                                        setCustomDateFrom(val);
+                                        overviewFilterRef.current = { ...overviewFilterRef.current, from: val };
+                                    }}
+                                    onChangeCustomDateTo={(val) => {
+                                        setCustomDateTo(val);
+                                        overviewFilterRef.current = { ...overviewFilterRef.current, to: val };
+                                    }}
+                                    onApplyCustomDateRange={() => loadOverviewStats('custom', customDateFrom, customDateTo)}
+                                    onRefreshOverview={() => loadOverviewStats(dateRangeFilter, customDateFrom, customDateTo)}
+                                    hiRequests={hiRequests}
+                                    records={records}
+                                    consents={consents}
+                                    fideliusReady={fideliusReady}
+                                    canDecrypt={canDecrypt}
+                                    canInitiate={canInitiate}
+                                    formatDateTime={formatDateTime}
+                                    statusBadgeClass={statusBadgeClass}
+                                    onNavigateTab={handleOverviewNavigate}
+                                    onSelectHiRequest={(req) => {
+                                        const k = typeof req === 'string' ? req : (req?.requestId || req?.transactionId || req?._id || '');
+                                        setSelectedHiKey(k);
+                                        setActiveTab('monitoring');
+                                    }}
+                                    onSelectConsent={(c) => {
+                                        const k = typeof c === 'string' ? c : (c?.consentRequestId || c?.requestId || c?._id || '');
+                                        setSelectedConsentKey(k);
+                                        setActiveTab('consents');
+                                    }}
+                                    onOpenRecord={(recOrId) => {
+                                        const rec = typeof recOrId === 'string'
+                                            ? records.find((r) => String(r._id || r.id) === recOrId) || { _id: recOrId, accessible: true }
+                                            : recOrId;
+                                        setActiveTab('records');
+                                        handleOpenRecordViewer(rec);
+                                    }}
+                                />
+                            )}
+
+                            {/* ======================== 2. CONSENT MANAGEMENT ======================== */}
+                            {showOperationalTabs && effectiveTab === 'consents' && (
+                                <AbdmHiuConsentsPanel
+                                    patient={activePatientContext}
+                                    canInitiate={canInitiate}
+                                    showCreateForm={showCreateForm}
+                                    setShowCreateForm={setShowCreateForm}
+                                    consentForm={consentForm}
+                                    setConsentForm={setConsentForm}
+                                    handleCreateConsent={handleCreateConsent}
+                                    actionBusy={actionBusy}
+                                    PURPOSE_OPTIONS={PURPOSE_OPTIONS}
+                                    ACCESS_MODES={ACCESS_MODES}
+                                    FREQUENCY_UNITS={FREQUENCY_UNITS}
+                                    ALL_HI_TYPE_FILTERS={ALL_HI_TYPE_FILTERS}
+                                    CLINICAL_HI_TYPES={CLINICAL_HI_TYPES}
+                                    toggleAllowInvoice={toggleAllowInvoice}
+                                    toggleHiType={toggleHiType}
+                                    applyConsentPreset={applyConsentPreset}
+                                    consentSearch={consentSearch}
+                                    setConsentSearch={setConsentSearch}
+                                    consentStatusFilter={consentStatusFilter}
+                                    setConsentStatusFilter={setConsentStatusFilter}
+                                    consentPurposeFilter={consentPurposeFilter}
+                                    setConsentPurposeFilter={setConsentPurposeFilter}
+                                    consentDateFrom={consentDateFrom}
+                                    setConsentDateFrom={setConsentDateFrom}
+                                    consentDateTo={consentDateTo}
+                                    setConsentDateTo={setConsentDateTo}
+                                    setConsentPage={setConsentPage}
+                                    consentPage={consentPage}
+                                    consentTotalPages={consentTotalPages}
+                                    pagedConsents={pagedConsents}
+                                    loading={loading}
+                                    selectedConsentKey={selectedConsentKey}
+                                    setSelectedConsentKey={setSelectedConsentKey}
+                                    detailLoading={detailLoading}
+                                    consentDetail={consentDetail}
+                                    handleSyncConsent={handleSyncConsent}
+                                    handleFetchArtefact={handleFetchArtefact}
+                                    prefillHealthInfoFormFromArtefact={prefillHealthInfoFormFromArtefact}
+                                    formatDateTime={formatDateTime}
+                                    statusBadgeClass={statusBadgeClass}
+                                />
+                            )}
+
+                            {/* ======================== 3. PATIENT SEARCH ======================== */}
+                            {showOperationalTabs && effectiveTab === 'patients' && !isPatientRole && (
+                                <AbdmHiuPatientSearchPanel
+                                    hospitalIdOverride={hospitalIdOverride}
+                                    apiRequestOptions={apiRequestOptions}
+                                    canInitiate={canInitiate}
+                                    onSelectPatientForConsent={handleSelectPatientForConsent}
+                                    onSelectPatientForHiRequest={handleSelectPatientForHiRequest}
+                                    statusBadgeClass={statusBadgeClass}
+                                    initialSelectedPatient={activePatientContext}
+                                />
+                            )}
+
+                            {/* ======================== 4. HEALTH INFO REQUESTS (GUIDED 8-STEP) ======================== */}
+                            {showOperationalTabs && effectiveTab === 'health-info' && (
+                                <AbdmHiuRequestWorkflowPanel
+                                    canInitiate={canInitiate}
+                                    fideliusReady={fideliusReady}
+                                    actionBusy={actionBusy}
+                                    patient={activePatientContext}
+                                    activeGrantedArtefacts={activeGrantedArtefacts}
+                                    artefactByConsentId={artefactByConsentId}
+                                    hiForm={hiForm}
+                                    setHiForm={setHiForm}
+                                    hiSubmitError={hiSubmitError}
+                                    prefillHealthInfoFormFromArtefact={prefillHealthInfoFormFromArtefact}
+                                    toggleRequestedHiType={toggleRequestedHiType}
+                                    handleSubmitHealthInfoRequest={handleSubmitHealthInfoRequest}
+                                    ALL_HI_TYPE_FILTERS={ALL_HI_TYPE_FILTERS}
+                                    hiRequests={hiRequests}
+                                    selectedHiKey={selectedHiKey}
+                                    setSelectedHiKey={setSelectedHiKey}
+                                    hiDetail={hiDetail}
+                                    onNavigateTab={setActiveTab}
+                                    formatDateTime={formatDateTime}
+                                    statusBadgeClass={statusBadgeClass}
+                                />
+                            )}
+
+                            {/* ======================== 5. RECEIVED HEALTH RECORDS ======================== */}
+                            {showOperationalTabs && effectiveTab === 'records' && (
+                                <AbdmHiuRecordsPanel
+                                    patient={activePatientContext}
+                                    canDecrypt={canDecrypt}
+                                    canPurge={canPurge}
+                                    fideliusReady={fideliusReady}
+                                    actionBusy={actionBusy}
+                                    viewerDownloading={viewerDownloading}
+                                    loading={loading}
+                                    ALL_HI_TYPE_FILTERS={ALL_HI_TYPE_FILTERS}
+                                    recordSearch={recordSearch}
+                                    setRecordSearch={setRecordSearch}
+                                    recordHiTypeFilter={recordHiTypeFilter}
+                                    setRecordHiTypeFilter={setRecordHiTypeFilter}
+                                    recordValidationFilter={recordValidationFilter}
+                                    setRecordValidationFilter={setRecordValidationFilter}
+                                    recordHipFilter={recordHipFilter}
+                                    setRecordHipFilter={setRecordHipFilter}
+                                    recordAccessFilter={recordAccessFilter}
+                                    setRecordAccessFilter={setRecordAccessFilter}
+                                    recordTxnFilter={recordTxnFilter}
+                                    setRecordTxnFilter={setRecordTxnFilter}
+                                    recordPage={recordPage}
+                                    setRecordPage={setRecordPage}
+                                    recordTotalPages={recordTotalPages}
+                                    pagedRecords={pagedRecords}
+                                    artefactByConsentId={artefactByConsentId}
+                                    consentMaskedAbhaByPatientId={consentMaskedAbhaByPatientId}
+                                    canDownloadRecord={canDownloadRecord}
+                                    handlePurgeExpiredRecords={handlePurgeExpiredRecords}
+                                    handleOpenRecordViewer={handleOpenRecordViewer}
+                                    handleDownloadRecordJson={handleDownloadRecordJson}
+                                    formatDateTime={formatDateTime}
+                                    statusBadgeClass={statusBadgeClass}
+                                />
+                            )}
+
+                            {/* ======================== 6. CLINICAL FHIR VIEWER WORKSPACE ======================== */}
+                            {showOperationalTabs && effectiveTab === 'viewer' && (
+                                <AbdmHiuViewerWorkspace
+                                    records={records}
+                                    viewerDetail={viewerDetail}
+                                    viewerLoading={viewerLoading}
+                                    viewerError={viewerError}
+                                    viewerDownloading={viewerDownloading}
+                                    artefactByConsentId={artefactByConsentId}
+                                    canDecrypt={canDecrypt}
+                                    fideliusReady={fideliusReady}
+                                    formatDateTime={formatDateTime}
+                                    handleOpenRecordViewer={handleOpenRecordViewer}
+                                    handleOpenModalViewer={viewerDetail ? () => setViewerOpen(true) : null}
+                                    handleDownloadRecordJson={handleDownloadRecordJson}
+                                    onNavigateTab={setActiveTab}
+                                />
+                            )}
+
+                            {/* ======================== 7. DATA EXCHANGE MONITORING & FIDELIUS PIPELINE ======================== */}
+                            {showOperationalTabs && effectiveTab === 'monitoring' && (
+                                <AbdmHiuMonitoringPanel
+                                    canInitiate={canInitiate}
+                                    fideliusReady={fideliusReady}
+                                    actionBusy={actionBusy}
+                                    hiSearch={hiSearch}
+                                    setHiSearch={setHiSearch}
+                                    hiFilter={hiFilter}
+                                    setHiFilter={setHiFilter}
+                                    hiPage={hiPage}
+                                    setHiPage={setHiPage}
+                                    hiTotalPages={hiTotalPages}
+                                    pagedHiRequests={pagedHiRequests}
+                                    selectedHiKey={selectedHiKey}
+                                    setSelectedHiKey={setSelectedHiKey}
+                                    hiDetailLoading={hiDetailLoading}
+                                    hiDetail={hiDetail}
+                                    auditEvents={auditEvents}
+                                    correlationIdInput={correlationIdInput}
+                                    setCorrelationIdInput={setCorrelationIdInput}
+                                    canTriggerCompletionOrRetry={canTriggerCompletionOrRetry}
+                                    handlePrepareReceipt={handlePrepareReceipt}
+                                    handleCompleteOrRetryTransfer={handleCompleteOrRetryTransfer}
+                                    onOpenRecordsForTransaction={(txnId) => {
+                                        setRecordTxnFilter(txnId);
+                                        setRecordPage(1);
+                                        setActiveTab('records');
+                                    }}
+                                    onNavigateTab={setActiveTab}
+                                    formatDateTime={formatDateTime}
+                                    statusBadgeClass={statusBadgeClass}
+                                />
+                            )}
+
+                            {/* ======================== 8. AUDIT & ACTIVITY LOGS ======================== */}
+                            {showOperationalTabs && effectiveTab === 'audit' && canInspectAudit && (
+                                <AbdmHiuAuditPanel
+                                    auditSearch={auditSearch}
+                                    setAuditSearch={setAuditSearch}
+                                    auditOutcomeFilter={auditOutcomeFilter}
+                                    setAuditOutcomeFilter={setAuditOutcomeFilter}
+                                    auditActionFilter={auditActionFilter}
+                                    setAuditActionFilter={setAuditActionFilter}
+                                    auditDateFrom={auditDateFrom}
+                                    setAuditDateFrom={setAuditDateFrom}
+                                    auditDateTo={auditDateTo}
+                                    setAuditDateTo={setAuditDateTo}
+                                    auditPage={auditPage}
+                                    setAuditPage={setAuditPage}
+                                    auditTotalPages={auditTotalPages}
+                                    pagedAuditEvents={pagedAuditEvents}
+                                    allFilteredAuditEvents={filteredAuditEvents}
+                                    formatDateTime={formatDateTime}
+                                    statusBadgeClass={statusBadgeClass}
+                                />
+                            )}
+
+                            {/* ======================== 9. CONFIGURATION & READINESS ======================== */}
+                            {effectiveTab === 'config' && canInspectAudit && (
+                                <AbdmHiuConfigPanel
+                                    readiness={readiness}
+                                    m3Status={m3Status}
+                                    isHospitalAdmin={roleProfile.isHospitalAdmin}
+                                    isPlatformAdmin={roleProfile.isPlatformAdmin}
+                                    selectedHospitalId={hospitalIdOverride}
+                                />
+                            )}
                         </div>
                     </div>
-
-                    {pagedAuditEvents.length === 0 ? (
-                        <div className="abdm-m3-empty">No M3 audit events match the current filters.</div>
-                    ) : (
-                        <>
-                            <div className="abdm-m3-table-wrap">
-                                <table className="abdm-m3-table">
-                                    <thead>
-                                        <tr>
-                                            <th>Timestamp</th>
-                                            <th>Action</th>
-                                            <th>Outcome</th>
-                                            <th>Actor Role</th>
-                                            <th>Correlation</th>
-                                            <th>Reason / Context</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {pagedAuditEvents.map((ev, idx) => (
-                                            <tr key={ev._id || idx}>
-                                                <td>{formatDateTime(ev.occurredAt || ev.createdAt)}</td>
-                                                <td className="abdm-m3-mono">{ev.action}</td>
-                                                <td><span className={statusBadgeClass(ev.outcome)}>{ev.outcome}</span></td>
-                                                <td>{ev.actorRole || '—'}</td>
-                                                <td className="abdm-m3-mono">{ev.transactionId || ev.consentId || ev.consentRequestId || '—'}</td>
-                                                <td>{ev.reason || '—'}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                            {auditTotalPages > 1 && (
-                                <div className="abdm-m3-pagination">
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={auditPage <= 1} onClick={() => setAuditPage((p) => p - 1)}>Prev</button>
-                                    <span>Page {auditPage} / {auditTotalPages}</span>
-                                    <button type="button" className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm" disabled={auditPage >= auditTotalPages} onClick={() => setAuditPage((p) => p + 1)}>Next</button>
-                                </div>
-                            )}
-                        </>
-                    )}
-                </div>
-            )}
+                );
+            })()}
 
             <AbdmHiuFhirViewer
                 open={viewerOpen}

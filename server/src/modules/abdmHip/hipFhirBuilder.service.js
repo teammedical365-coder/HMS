@@ -1,10 +1,31 @@
 'use strict';
+const fs = require('fs');
+const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const {
     HI_TYPES,
     HI_TYPE_TO_FHIR_DOC_NAME,
     formatAbdmTimestamp,
 } = require('./hipConstants');
+
+const UPLOADS_ROOT_DIR = path.resolve(__dirname, '../../../uploads');
+const MAX_LOCAL_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB memory safety cap
+
+function readSafeLocalAttachmentBase64(rawPathOrFilename) {
+    const cleanRaw = String(rawPathOrFilename || '').trim();
+    if (!cleanRaw || /^https?:\/\//i.test(cleanRaw)) return null;
+    const rel = cleanRaw.replace(/^\/+/, '').replace(/^uploads[\\/]+/i, '');
+    const candidate = path.resolve(UPLOADS_ROOT_DIR, rel);
+    if (!candidate.startsWith(UPLOADS_ROOT_DIR + path.sep)) return null;
+    try {
+        if (!fs.existsSync(candidate)) return null;
+        const stat = fs.statSync(candidate);
+        if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_LOCAL_ATTACHMENT_BYTES) return null;
+        return fs.readFileSync(candidate).toString('base64');
+    } catch (_) {
+        return null;
+    }
+}
 
 class FhirValidationError extends Error {
     constructor(message, details = []) {
@@ -38,7 +59,7 @@ const NRCES_PROFILES = Object.freeze({
     HealthDocumentRecord: 'https://nrces.in/ndhm/fhir/r4/StructureDefinition/HealthDocumentRecord',
     WellnessRecord: 'https://nrces.in/ndhm/fhir/r4/StructureDefinition/WellnessRecord',
     ImmunizationRecord: 'https://nrces.in/ndhm/fhir/r4/StructureDefinition/ImmunizationRecord',
-    InvoiceRecord: 'https://nrces.in/ndhm/fhir/r4/StructureDefinition/HealthDocumentRecord',
+    InvoiceRecord: 'https://nrces.in/ndhm/fhir/r4/StructureDefinition/InvoiceRecord',
 });
 
 function toFhirGender(raw) {
@@ -258,6 +279,7 @@ const VITAL_LOINC_MAP = Object.freeze({
     bmi: { code: '39156-5', display: 'Body mass index', unit: 'kg/m2' },
     rr: { code: '9279-1', display: 'Respiratory rate', unit: '/min' },
     respiratoryRate: { code: '9279-1', display: 'Respiratory rate', unit: '/min' },
+    bloodGlucose: { code: '2339-0', display: 'Glucose [Mass/volume] in Blood', unit: 'mg/dL' },
 });
 
 function buildVitalObservations(entries, vitalsObj, { patientRef, encounterRef }) {
@@ -343,13 +365,21 @@ function buildCarePlanEntry(entries, { title, description, patientRef, encounter
 }
 
 function buildDocumentReferenceEntry(entries, { title, url, contentType = 'application/pdf', textSummary = '', dataBase64 = null, patientRef, encounterRef }) {
+    let resolvedBase64 = dataBase64 ? String(dataBase64) : null;
+    if (!resolvedBase64 && url) {
+        resolvedBase64 = readSafeLocalAttachmentBase64(url);
+    }
     const attachment = {
-        contentType: dataBase64 ? contentType : (url ? contentType : 'text/plain'),
+        contentType: resolvedBase64 ? contentType : (url ? contentType : 'text/plain'),
         title: String(title || 'Clinical Document'),
     };
-    if (dataBase64) attachment.data = String(dataBase64);
-    else if (url) attachment.url = String(url);
-    else attachment.data = Buffer.from(String(textSummary || title || 'Document'), 'utf8').toString('base64');
+    if (resolvedBase64) {
+        attachment.data = resolvedBase64;
+    } else if (url) {
+        attachment.url = String(url);
+    } else {
+        attachment.data = Buffer.from(String(textSummary || title || 'Document'), 'utf8').toString('base64');
+    }
 
     return addResourceEntry(entries, {
         resourceType: 'DocumentReference',
@@ -525,10 +555,12 @@ function buildSectionsForDiagnosticReport(entries, sourceRecord, ctx) {
             result: obsRefs.map((reference) => ({ reference })),
             conclusion: test.overallRemarks || snap.overallInterpretation || snap.clinicalNotes || undefined,
         };
-        if (snap.pdfUrl || (snap.reportFile && snap.reportFile.url)) {
+        const pdfCandidateUrl = snap.pdfUrl || (snap.reportFile && snap.reportFile.url) || null;
+        if (pdfCandidateUrl) {
+            const pdfB64 = readSafeLocalAttachmentBase64(pdfCandidateUrl);
             diagReport.presentedForm = [{
                 contentType: 'application/pdf',
-                url: snap.pdfUrl || snap.reportFile.url,
+                ...(pdfB64 ? { data: pdfB64 } : { url: pdfCandidateUrl }),
                 title: snap.reportNumber || 'Diagnostic Report PDF',
             }];
         }
@@ -548,10 +580,12 @@ function buildSectionsForDiagnosticReport(entries, sourceRecord, ctx) {
             encounter: ctx.encounterRef ? { reference: ctx.encounterRef } : undefined,
             conclusion: snap.notes || snap.overallInterpretation || 'Finalized report',
         };
-        if (snap.url || (snap.reportFile && snap.reportFile.url)) {
+        const candidateUrl = snap.url || (snap.reportFile && snap.reportFile.url) || null;
+        if (candidateUrl) {
+            const drB64 = readSafeLocalAttachmentBase64(candidateUrl);
             dr.presentedForm = [{
                 contentType: snap.mimeType || 'application/pdf',
-                url: snap.url || snap.reportFile.url,
+                ...(drB64 ? { data: drB64 } : { url: candidateUrl }),
                 title: testNamesText,
             }];
         }
@@ -698,23 +732,28 @@ function buildSectionsForInvoice(entries, sourceRecord, ctx) {
             ? sourceRecord.items
             : (Array.isArray(sourceRecord.selectedFacilities) && sourceRecord.selectedFacilities.length
                 ? sourceRecord.selectedFacilities
-                : [{ name: sourceRecord.serviceName || 'Medical Consultation', amount: sourceRecord.totalAmount ?? sourceRecord.amount ?? 0 }]));
+                : [{
+                    name: sourceRecord.description || sourceRecord.serviceName || sourceRecord.department || 'Medical Service Invoice',
+                    amount: sourceRecord.netPayable ?? sourceRecord.grandTotal ?? sourceRecord.totalAmount ?? sourceRecord.amount ?? 0,
+                }]));
 
     const lineItem = rawItems.map((it, idx) => ({
         sequence: idx + 1,
         chargeItemCodeableConcept: {
-            text: String(it.medicineName || it.facilityName || it.name || it.description || `Item ${idx + 1}`),
+            text: String(it.medicineName || it.facilityName || it.name || it.description || it.code || `Item ${idx + 1}`),
         },
         priceComponent: [{
             type: 'base',
             amount: {
-                value: Number(it.totalAmount ?? it.price ?? it.amount ?? 0),
+                value: Number(it.totalAmount ?? it.price ?? it.amount ?? it.unitPrice ?? 0),
                 currency: 'INR',
             },
         }],
     }));
 
     const gross = Number(
+        sourceRecord.netPayable ??
+        sourceRecord.grandTotal ??
         sourceRecord.totalAmount ??
         sourceRecord.totalCost ??
         sourceRecord.amount ??
@@ -726,8 +765,9 @@ function buildSectionsForInvoice(entries, sourceRecord, ctx) {
         resourceType: 'Invoice',
         meta: { profile: [NRCES_PROFILES.Invoice] },
         status: 'issued',
+        type: sourceRecord.invoiceNumber ? { text: `Invoice ${sourceRecord.invoiceNumber}` } : { text: 'Healthcare Invoice' },
         subject: { reference: ctx.patientRef },
-        date: formatAbdmTimestamp(sourceRecord.createdAt || sourceRecord.recordDate || new Date()),
+        date: formatAbdmTimestamp(sourceRecord.paymentDate || sourceRecord.createdAt || sourceRecord.recordDate || new Date()),
         issuer: { reference: ctx.orgRef },
         lineItem,
         totalNet: { value: gross, currency: 'INR' },

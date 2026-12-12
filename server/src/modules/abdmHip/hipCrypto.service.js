@@ -19,6 +19,16 @@ const H = 8n;
 // prime-field:    1.2.840.10045.1.1 -> 06 07 2A 86 48 CE 3D 01 01
 const OID_ID_EC_PUBLIC_KEY = Buffer.from([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
 const OID_PRIME_FIELD = Buffer.from([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x01]);
+const DER_OID_X25519 = Buffer.from([0x06, 0x03, 0x2b, 0x65, 0x6e]);
+const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const HEX_MD5_REGEX = /^[0-9a-f]{32}$/i;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function zeroizeBuffer(buf) {
+    if (Buffer.isBuffer(buf)) {
+        buf.fill(0);
+    }
+}
 
 function mod(val, m = P) {
     const r = val % m;
@@ -156,13 +166,9 @@ function pointAdd(P1, P2) {
     return toAffine(sumJac);
 }
 
-/**
- * Scalar multiplication k * point in Short Weierstrass Curve25519.
- * Rejects invalid scalars and off-curve or infinity points.
- */
-function scalarMul(k, point) {
-    if (typeof k !== 'bigint' || k <= 0n || k >= N) {
-        throw new Error('Scalar must satisfy 0 < k < n');
+function scalarMulJacobian(k, point) {
+    if (typeof k !== 'bigint' || k <= 0n || k > N * H) {
+        throw new Error('Scalar must satisfy 0 < k <= n*h');
     }
     if (!point || !verifyCurveEquation(point.x, point.y)) {
         throw new Error('Point does not lie on Curve25519 Short Weierstrass curve');
@@ -183,6 +189,18 @@ function scalarMul(k, point) {
         }
     }
 
+    return R0;
+}
+
+/**
+ * Scalar multiplication k * point in Short Weierstrass Curve25519.
+ * Rejects invalid scalars and off-curve or infinity points.
+ */
+function scalarMul(k, point) {
+    if (typeof k !== 'bigint' || k <= 0n || k >= N) {
+        throw new Error('Scalar must satisfy 0 < k < n');
+    }
+    const R0 = scalarMulJacobian(k, point);
     const affine = toAffine(R0);
     if (!verifyCurveEquation(affine.x, affine.y)) {
         throw new Error('Resulting ECDH point failed curve equation check');
@@ -323,11 +341,18 @@ function decodePublicKey(encodedKey) {
     if (/^(?:04)[0-9a-f]{128}$/i.test(clean)) {
         rawBuf = Buffer.from(clean, 'hex');
     } else {
+        if (clean.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(clean)) {
+            throw new Error('Public key is not valid canonical Base64 or 65-byte uncompressed hex');
+        }
         rawBuf = Buffer.from(clean, 'base64');
     }
 
     if (!rawBuf || rawBuf.length === 0) {
         throw new Error('Public key decoded to empty buffer');
+    }
+
+    if (rawBuf.includes(DER_OID_X25519)) {
+        throw new Error('Montgomery X25519 (OID 1.3.101.110) is unsupported for ABDM Fidelius Curve25519');
     }
 
     let pointBytes = null;
@@ -350,9 +375,18 @@ function decodePublicKey(encodedKey) {
         if (!algOidTlv.value.equals(OID_ID_EC_PUBLIC_KEY.subarray(2))) {
             throw new Error('Unsupported public key OID (expected id-ecPublicKey 1.2.840.10045.2.1)');
         }
+        const paramsSlice = algIdTlv.value.subarray(algOidTlv.nextOffset);
+        if (!paramsSlice.equals(CURVE25519_EC_PARAMS_DER)) {
+            throw new Error('Unsupported SPKI curve parameters (expected explicit BouncyCastle Curve25519 ECParameters)');
+        }
 
         const bitStrTlv = readDerTlv(outer.value, algIdTlv.nextOffset);
-        if (bitStrTlv.tag !== 0x03 || bitStrTlv.value.length < 2 || bitStrTlv.value[0] !== 0x00) {
+        if (
+            bitStrTlv.nextOffset !== outer.value.length ||
+            bitStrTlv.tag !== 0x03 ||
+            bitStrTlv.value.length !== 66 ||
+            bitStrTlv.value[0] !== 0x00
+        ) {
             throw new Error('Malformed SPKI subjectPublicKey BIT STRING');
         }
         pointBytes = bitStrTlv.value.subarray(1);
@@ -371,13 +405,22 @@ function decodePublicKey(encodedKey) {
         throw new Error('Decoded Curve25519 public point failed on-curve equation check');
     }
 
-    return { x, y };
+    const pt = { x, y };
+    if (isInfinityJacobian(scalarMulJacobian(H, pt))) {
+        throw new Error('Decoded Curve25519 public point lies in small cofactor subgroup');
+    }
+    if (!isInfinityJacobian(scalarMulJacobian(N, pt))) {
+        throw new Error('Decoded Curve25519 public point failed prime-order subgroup check');
+    }
+
+    return pt;
 }
 
 function generateRandomScalar() {
     while (true) {
         const bytes = crypto.randomBytes(32);
         const candidate = bufferToBigInt(bytes);
+        bytes.fill(0);
         if (candidate >= 1n && candidate < N) {
             return candidate;
         }
@@ -436,35 +479,60 @@ function deriveSessionKeyAndIv({
 
     const peerPoint = decodePublicKey(peerPublicKeyBase64);
     const sharedPoint = scalarMul(priv, peerPoint);
-    const sharedSecret = bigIntToFixedBuffer(sharedPoint.x, 32);
+    let sharedSecret = null;
+    let senderNonce = null;
+    let receiverNonce = null;
+    let xorNonce = null;
+    let aesKey = null;
 
-    const senderNonce = Buffer.from(String(senderNonceBase64 || '').trim(), 'base64');
-    const receiverNonce = Buffer.from(String(receiverNonceBase64 || '').trim(), 'base64');
-    if (senderNonce.length !== 32 || receiverNonce.length !== 32) {
-        throw new Error('Both sender and receiver nonces must decode to exactly 32 bytes');
+    try {
+        sharedSecret = bigIntToFixedBuffer(sharedPoint.x, 32);
+
+        const sClean = String(senderNonceBase64 || '').trim();
+        const rClean = String(receiverNonceBase64 || '').trim();
+        if (!sClean || sClean.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(sClean)) {
+            throw new Error('senderNonceBase64 must be valid canonical Base64');
+        }
+        if (!rClean || rClean.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(rClean)) {
+            throw new Error('receiverNonceBase64 must be valid canonical Base64');
+        }
+        senderNonce = Buffer.from(sClean, 'base64');
+        receiverNonce = Buffer.from(rClean, 'base64');
+        if (senderNonce.length !== 32 || receiverNonce.length !== 32) {
+            throw new Error('Both sender and receiver nonces must decode to exactly 32 bytes');
+        }
+
+        xorNonce = Buffer.alloc(32);
+        for (let i = 0; i < 32; i += 1) {
+            xorNonce[i] = senderNonce[i] ^ receiverNonce[i];
+        }
+
+        const salt = xorNonce.subarray(0, 20);
+        const iv = xorNonce.subarray(20, 32);
+        aesKey = Buffer.from(crypto.hkdfSync('sha256', sharedSecret, salt, Buffer.alloc(0), 32));
+
+        return {
+            sharedSecret,
+            xorNonce,
+            salt,
+            iv,
+            aesKey,
+        };
+    } catch (err) {
+        zeroizeBuffer(sharedSecret);
+        zeroizeBuffer(xorNonce);
+        zeroizeBuffer(aesKey);
+        throw err;
+    } finally {
+        zeroizeBuffer(senderNonce);
+        zeroizeBuffer(receiverNonce);
     }
-
-    const xorNonce = Buffer.alloc(32);
-    for (let i = 0; i < 32; i += 1) {
-        xorNonce[i] = senderNonce[i] ^ receiverNonce[i];
-    }
-
-    const salt = xorNonce.subarray(0, 20);
-    const iv = xorNonce.subarray(20, 32);
-    const aesKey = Buffer.from(crypto.hkdfSync('sha256', sharedSecret, salt, Buffer.alloc(0), 32));
-
-    return {
-        sharedSecret,
-        xorNonce,
-        salt,
-        iv,
-        aesKey,
-    };
 }
 
 /**
  * Encrypts FHIR JSON string/object with AES-256-GCM (no AAD),
- * returning base64(ciphertext || 16B tag) and SHA-256 hex checksum.
+ * returning base64(ciphertext || 16B tag) and official lowercase hex MD5 checksum
+ * of raw unencrypted UTF-8 plaintext bytes.
  */
 function encryptFhirPayload({
     plaintext,
@@ -477,30 +545,40 @@ function encryptFhirPayload({
         ? plaintext
         : JSON.stringify(plaintext === undefined ? '' : plaintext);
     const plaintextBuf = Buffer.from(rawStr, 'utf8');
+    let session = null;
 
-    const { aesKey, iv } = deriveSessionKeyAndIv({
-        privateKeyHex: senderPrivateKeyHex,
-        peerPublicKeyBase64: receiverPublicKeyBase64,
-        senderNonceBase64,
-        receiverNonceBase64,
-    });
+    try {
+        const checksum = crypto.createHash('md5').update(plaintextBuf).digest('hex');
 
-    const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv, { authTagLength: 16 });
-    const ciphertext = Buffer.concat([cipher.update(plaintextBuf), cipher.final()]);
-    const authTag = cipher.getAuthTag();
-    const combined = Buffer.concat([ciphertext, authTag]);
+        session = deriveSessionKeyAndIv({
+            privateKeyHex: senderPrivateKeyHex,
+            peerPublicKeyBase64: receiverPublicKeyBase64,
+            senderNonceBase64,
+            receiverNonceBase64,
+        });
 
-    const encryptedBase64 = combined.toString('base64');
-    const checksum = crypto.createHash('sha256').update(combined).digest('hex');
+        const cipher = crypto.createCipheriv('aes-256-gcm', session.aesKey, session.iv, { authTagLength: 16 });
+        const ciphertext = Buffer.concat([cipher.update(plaintextBuf), cipher.final()]);
+        const authTag = cipher.getAuthTag();
+        const combined = Buffer.concat([ciphertext, authTag]);
 
-    return {
-        encryptedBase64,
-        checksum,
-    };
+        return {
+            encryptedBase64: combined.toString('base64'),
+            checksum,
+        };
+    } finally {
+        zeroizeBuffer(plaintextBuf);
+        if (session) {
+            zeroizeBuffer(session.sharedSecret);
+            zeroizeBuffer(session.aesKey);
+            zeroizeBuffer(session.xorNonce);
+        }
+    }
 }
 
 /**
- * Decrypts AES-256-GCM Fidelius ciphertext (verifies 16-byte GCM auth tag, no AAD).
+ * Decrypts AES-256-GCM Fidelius ciphertext (verifies 16-byte GCM auth tag, optional MD5 checksum,
+ * fatal UTF-8 validation, and secret-buffer zeroization).
  */
 function decryptFhirPayload({
     encryptedBase64,
@@ -508,8 +586,23 @@ function decryptFhirPayload({
     receiverNonceBase64,
     senderPublicKeyBase64,
     senderNonceBase64,
+    expectedChecksum = null,
+    checksum = null,
 } = {}) {
-    const combined = Buffer.from(String(encryptedBase64 || '').trim(), 'base64');
+    const expected = expectedChecksum !== null && expectedChecksum !== undefined ? expectedChecksum : checksum;
+    let cleanExpected = null;
+    if (expected !== null && expected !== undefined) {
+        cleanExpected = String(expected).trim().toLowerCase();
+        if (!HEX_MD5_REGEX.test(cleanExpected)) {
+            throw new Error('Expected checksum must be a 32-character hexadecimal MD5 digest');
+        }
+    }
+
+    const cleanedCipher = String(encryptedBase64 || '').trim();
+    if (!cleanedCipher || cleanedCipher.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(cleanedCipher)) {
+        throw new Error('Encrypted payload is not valid canonical Base64');
+    }
+    const combined = Buffer.from(cleanedCipher, 'base64');
     if (combined.length < 16) {
         throw new Error('Encrypted payload too short to contain GCM authentication tag');
     }
@@ -517,17 +610,38 @@ function decryptFhirPayload({
     const ciphertext = combined.subarray(0, combined.length - 16);
     const authTag = combined.subarray(combined.length - 16);
 
-    const { aesKey, iv } = deriveSessionKeyAndIv({
-        privateKeyHex: receiverPrivateKeyHex,
-        peerPublicKeyBase64: senderPublicKeyBase64,
-        senderNonceBase64,
-        receiverNonceBase64,
-    });
+    let session = null;
+    let plainBuf = null;
+    try {
+        session = deriveSessionKeyAndIv({
+            privateKeyHex: receiverPrivateKeyHex,
+            peerPublicKeyBase64: senderPublicKeyBase64,
+            senderNonceBase64,
+            receiverNonceBase64,
+        });
 
-    const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, iv, { authTagLength: 16 });
-    decipher.setAuthTag(authTag);
-    const plainBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return plainBuf.toString('utf8');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', session.aesKey, session.iv, { authTagLength: 16 });
+        decipher.setAuthTag(authTag);
+        plainBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+
+        if (cleanExpected !== null) {
+            const actualMd5 = crypto.createHash('md5').update(plainBuf).digest('hex');
+            const expectedBuf = Buffer.from(cleanExpected, 'utf8');
+            const actualBuf = Buffer.from(actualMd5, 'utf8');
+            if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+                throw new Error('Decrypted FHIR payload MD5 checksum mismatch');
+            }
+        }
+
+        return UTF8_FATAL_DECODER.decode(plainBuf);
+    } finally {
+        zeroizeBuffer(plainBuf);
+        if (session) {
+            zeroizeBuffer(session.sharedSecret);
+            zeroizeBuffer(session.aesKey);
+            zeroizeBuffer(session.xorNonce);
+        }
+    }
 }
 
 function createCryptoProvider({ mode = 'native', cliPath = null } = {}) {

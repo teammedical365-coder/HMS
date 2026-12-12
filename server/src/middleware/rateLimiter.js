@@ -1,41 +1,52 @@
+const path = require('path');
 const rateLimit = require('express-rate-limit');
 
-// Login — 10 attempts per 15 minutes per IP
-const loginLimiter = rateLimit({
+const cachedAppLimiters = {};
+
+// General / App Limiters lazily created so shared Redis / external stores can be registered or configured cleanly
+const getLoginLimiter = () => getOrCreateAbdmLimiter('app_login', 'app_login', () => ({
     windowMs: 15 * 60 * 1000,
     max: 10,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many login attempts. Please try again after 15 minutes.' },
     skipSuccessfulRequests: true,
-});
+}), { allowFallback: true });
+const loginLimiter = (req, res, next) => getLoginLimiter()(req, res, next);
+loginLimiter.resetKey = (key) => getLoginLimiter().resetKey(key);
 
-// Signup — 5 registrations per hour per IP (prevents account spam)
-const signupLimiter = rateLimit({
+const getSignupLimiter = () => getOrCreateAbdmLimiter('app_signup', 'app_signup', () => ({
     windowMs: 60 * 60 * 1000,
     max: 5,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many accounts created from this IP. Try again after an hour.' },
-});
+}), { allowFallback: true });
+const signupLimiter = (req, res, next) => getSignupLimiter()(req, res, next);
+signupLimiter.resetKey = (key) => getSignupLimiter().resetKey(key);
 
-// OTP requests — 3 per hour per IP
-const otpLimiter = rateLimit({
+const getOtpLimiter = () => getOrCreateAbdmLimiter('app_otp', 'app_otp', () => ({
     windowMs: 60 * 60 * 1000,
     max: 3,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many OTP requests. Please try again after an hour.' },
-});
+}), { allowFallback: true });
+const otpLimiter = (req, res, next) => getOtpLimiter()(req, res, next);
+otpLimiter.resetKey = (key) => getOtpLimiter().resetKey(key);
 
-// General API — generous limit per IP (DoS protection)
-// In development the frontend makes many rapid calls (branding, auth-config, tenant-config, pings etc.)
-// so we keep this high. Public health/config endpoints are skipped entirely.
-const generalLimiter = rateLimit({
+// General API — tenant & IP scoped per cluster/instance
+const getGeneralLimiter = () => getOrCreateAbdmLimiter('app_general', 'app_general', () => ({
     windowMs: 15 * 60 * 1000,
     max: process.env.NODE_ENV === 'production' ? 2500 : 5000,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: (req) => {
+        const hosp = req.user?.hospitalId ? `hosp:${String(req.user.hospitalId)}` : 'global';
+        const actor = req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : (req.ip || 'unknown');
+        return `${hosp}:${actor}`;
+    },
+    validate: { keyGeneratorIpFallback: false },
     message: { success: false, message: 'Too many requests. Please slow down.' },
     // Skip rate-limiting for lightweight public config endpoints that the frontend polls frequently
     skip: (req) => {
@@ -44,92 +55,109 @@ const generalLimiter = rateLimit({
             '/api/public/branding',
             '/api/public/tenant-config',
         ];
-        return skipPaths.some(p => req.originalUrl.startsWith(p));
+        return skipPaths.some(p => (req.originalUrl || '').startsWith(p));
     },
-});
+}), { allowFallback: true });
+const generalLimiter = (req, res, next) => getGeneralLimiter()(req, res, next);
+generalLimiter.resetKey = (key) => getGeneralLimiter().resetKey(key);
 
-// Email OTP send — skip successful logins so legitimate users and test suites are not blocked
-const emailOtpSendLimiter = rateLimit({
+const getEmailOtpSendLimiter = () => getOrCreateAbdmLimiter('app_email_otp_send', 'app_email_otp_send', () => ({
     windowMs: 15 * 60 * 1000,
     max: process.env.NODE_ENV === 'production' && process.env.AUTH_OTP_ENABLED !== 'false' ? 25 : 150,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many login attempts. Please try again after 15 minutes.' },
     skipSuccessfulRequests: true,
-});
+}), { allowFallback: true });
+const emailOtpSendLimiter = (req, res, next) => getEmailOtpSendLimiter()(req, res, next);
+emailOtpSendLimiter.resetKey = (key) => getEmailOtpSendLimiter().resetKey(key);
 
-// Email OTP verify — 10 attempts per 15 min per IP
-const emailOtpVerifyLimiter = rateLimit({
+const getEmailOtpVerifyLimiter = () => getOrCreateAbdmLimiter('app_email_otp_verify', 'app_email_otp_verify', () => ({
     windowMs: 15 * 60 * 1000,
     max: 10,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many verification attempts. Please try again after 15 minutes.' },
-});
+}), { allowFallback: true });
+const emailOtpVerifyLimiter = (req, res, next) => getEmailOtpVerifyLimiter()(req, res, next);
+emailOtpVerifyLimiter.resetKey = (key) => getEmailOtpVerifyLimiter().resetKey(key);
 
-// Password recovery — 5 attempts per 15 min per IP
-const passwordRecoveryLimiter = rateLimit({
+const getPasswordRecoveryLimiter = () => getOrCreateAbdmLimiter('app_pwd_recovery', 'app_pwd_recovery', () => ({
     windowMs: 15 * 60 * 1000,
     max: 5,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many password recovery attempts. Please try again after 15 minutes.' },
-});
+}), { allowFallback: true });
+const passwordRecoveryLimiter = (req, res, next) => getPasswordRecoveryLimiter()(req, res, next);
+passwordRecoveryLimiter.resetKey = (key) => getPasswordRecoveryLimiter().resetKey(key);
 
-// Dedicated Public Configuration Limiter — 300 requests per 5 min per IP
-// Protects /branding, /tenant-config, /auth-config against flood/scraping while allowing normal frontend polling
-const publicConfigLimiter = rateLimit({
+const getPublicConfigLimiter = () => getOrCreateAbdmLimiter('app_public_cfg', 'app_public_cfg', () => ({
     windowMs: 5 * 60 * 1000,
     max: 300,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many configuration requests. Please slow down.' },
-});
+}), { allowFallback: true });
+const publicConfigLimiter = (req, res, next) => getPublicConfigLimiter()(req, res, next);
+publicConfigLimiter.resetKey = (key) => getPublicConfigLimiter().resetKey(key);
 
-// Heavy AI Processing Limiter — 60 requests per 15 min per User/IP
-const aiWalletLimiter = rateLimit({
+const getAiWalletLimiter = () => getOrCreateAbdmLimiter('app_ai_wallet', 'app_ai_wallet', () => ({
     windowMs: 15 * 60 * 1000,
     max: 60,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => (req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip),
+    keyGenerator: (req) => {
+        const hosp = req.user?.hospitalId ? `hosp:${String(req.user.hospitalId)}:` : '';
+        return `${hosp}${req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip}`;
+    },
     validate: { keyGeneratorIpFallback: false },
     message: { success: false, message: 'AI generation limit reached. Please wait a few moments.' },
-});
+}), { allowFallback: true });
+const aiWalletLimiter = (req, res, next) => getAiWalletLimiter()(req, res, next);
+aiWalletLimiter.resetKey = (key) => getAiWalletLimiter().resetKey(key);
 
-// File Upload Limiter — 40 uploads per 10 min per User/IP
-const uploadLimiter = rateLimit({
+const getUploadLimiter = () => getOrCreateAbdmLimiter('app_upload', 'app_upload', () => ({
     windowMs: 10 * 60 * 1000,
     max: 40,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => (req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip),
+    keyGenerator: (req) => {
+        const hosp = req.user?.hospitalId ? `hosp:${String(req.user.hospitalId)}:` : '';
+        return `${hosp}${req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip}`;
+    },
     validate: { keyGeneratorIpFallback: false },
     message: { success: false, message: 'Upload limit reached. Please wait a few moments before trying again.' },
-});
+}), { allowFallback: true });
+const uploadLimiter = (req, res, next) => getUploadLimiter()(req, res, next);
+uploadLimiter.resetKey = (key) => getUploadLimiter().resetKey(key);
 
-// Global Search Limiter — 120 searches per 5 min per User/IP
-const searchLimiter = rateLimit({
+const getSearchLimiter = () => getOrCreateAbdmLimiter('app_search', 'app_search', () => ({
     windowMs: 5 * 60 * 1000,
     max: 120,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => (req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip),
+    keyGenerator: (req) => {
+        const hosp = req.user?.hospitalId ? `hosp:${String(req.user.hospitalId)}:` : '';
+        return `${hosp}${req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip}`;
+    },
     validate: { keyGeneratorIpFallback: false },
     message: { success: false, message: 'Too many search queries. Please wait a moment.' },
-});
+}), { allowFallback: true });
+const searchLimiter = (req, res, next) => getSearchLimiter()(req, res, next);
+searchLimiter.resetKey = (key) => getSearchLimiter().resetKey(key);
 
-// Pacific Demo Login Limiter — 30 demo logins per 15 min per IP
-const pacificDemoLoginLimiter = rateLimit({
+const getPacificDemoLoginLimiter = () => getOrCreateAbdmLimiter('app_demo_login', 'app_demo_login', () => ({
     windowMs: 15 * 60 * 1000,
     max: process.env.NODE_ENV === 'production' ? 30 : 120,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many demo login requests. Please wait a few minutes and try again.' },
-});
+}), { allowFallback: true });
+const pacificDemoLoginLimiter = (req, res, next) => getPacificDemoLoginLimiter()(req, res, next);
+pacificDemoLoginLimiter.resetKey = (key) => getPacificDemoLoginLimiter().resetKey(key);
 
-// Pacific Demo Role Switch Limiter — 60 role switches per 15 min per session/IP
-const pacificDemoSwitchLimiter = rateLimit({
+const getPacificDemoSwitchLimiter = () => getOrCreateAbdmLimiter('app_demo_switch', 'app_demo_switch', () => ({
     windowMs: 15 * 60 * 1000,
     max: process.env.NODE_ENV === 'production' ? 60 : 200,
     standardHeaders: true,
@@ -137,9 +165,9 @@ const pacificDemoSwitchLimiter = rateLimit({
     keyGenerator: (req) => (req.user?.id || req.user?.userId ? String(req.user.id || req.user.userId) : req.ip),
     validate: { keyGeneratorIpFallback: false },
     message: { success: false, message: 'Demo role switch rate limit reached. Please wait a few moments.' },
-});
-
-const path = require('path');
+}), { allowFallback: true });
+const pacificDemoSwitchLimiter = (req, res, next) => getPacificDemoSwitchLimiter()(req, res, next);
+pacificDemoSwitchLimiter.resetKey = (key) => getPacificDemoSwitchLimiter().resetKey(key);
 
 const sanitizeErrorText = (msg) => String(msg || 'Configuration error')
     .replace(/(redis|rediss|mongodb|mongodb\+srv|postgres|postgresql|mysql|amqps?):\/\/[^@\s]+@/gi, '$1://***@')
@@ -269,6 +297,9 @@ function clearCachedAbdmLimiters() {
     for (const key of Object.keys(cachedAbdmLimiters)) {
         cachedAbdmLimiters[key] = null;
     }
+    for (const key of Object.keys(cachedAppLimiters)) {
+        delete cachedAppLimiters[key];
+    }
     for (const listener of abdmStoreResetListeners) {
         try {
             listener(abdmStoreEpoch);
@@ -352,25 +383,38 @@ function assertValidExternalDescriptorInterface(exported, label) {
     }
 }
 
-function buildAbdmStore(prefix) {
+function hasRedisUrlConfigured() {
+    return Boolean(String(process.env.ABDM_REDIS_URL || process.env.REDIS_URL || '').trim());
+}
+
+function resolveConfiguredStoreModulePath() {
+    const explicitMod = String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim();
+    if (explicitMod) return explicitMod;
+    if (hasRedisUrlConfigured()) {
+        return path.join(__dirname, '../modules/abdm/abdm.redisStore.js');
+    }
+    return '';
+}
+
+function buildAbdmStore(prefix, storeOptions) {
     try {
         let store;
         if (abdmExternalStoreFactory) {
             assertValidExternalDescriptorInterface(abdmExternalStoreFactory, 'Registered ABDM store factory');
-            store = abdmExternalStoreFactory(prefix);
+            store = storeOptions !== undefined ? abdmExternalStoreFactory(prefix, storeOptions) : abdmExternalStoreFactory(prefix);
         } else {
-            const modPath = String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim();
+            const modPath = resolveConfiguredStoreModulePath();
             if (!modPath) {
                 if (isAbdmMultiInstanceProd()) {
                     throw new Error(
-                        '[ABDM RateLimiter Config Error] Multi-instance production deployment requires a shared ABDM rate-limit store (set ABDM_RATE_LIMIT_STORE_MODULE or register setAbdmRateLimitStoreFactory); in-memory stores are not cluster-safe.'
+                        '[ABDM RateLimiter Config Error] Multi-instance production deployment requires a shared ABDM rate-limit store (set REDIS_URL / ABDM_REDIS_URL / ABDM_RATE_LIMIT_STORE_MODULE or register setAbdmRateLimitStoreFactory); in-memory stores are not cluster-safe.'
                     );
                 }
                 return undefined; // Defaults to express-rate-limit MemoryStore for single-instance dev/standalone runs
             }
             const mod = loadExternalStoreModule(modPath);
-            if (typeof mod === 'function') store = mod(prefix);
-            else if (mod && typeof mod.createStore === 'function') store = mod.createStore(prefix);
+            if (typeof mod === 'function') store = storeOptions !== undefined ? mod(prefix, storeOptions) : mod(prefix);
+            else if (mod && typeof mod.createStore === 'function') store = storeOptions !== undefined ? mod.createStore(prefix, storeOptions) : mod.createStore(prefix);
         }
 
         assertValidAbdmStoreInterface(store, prefix);
@@ -398,6 +442,9 @@ function validateExternalStoreConfiguration(modPath) {
             );
         }
         assertValidExternalDescriptorInterface(mod, 'ABDM_RATE_LIMIT_STORE_MODULE');
+        if (typeof mod.validateRedisConfig === 'function' && hasRedisUrlConfigured()) {
+            mod.validateRedisConfig({ requireConfigured: true });
+        }
         return true;
     } catch (err) {
         throw new Error(sanitizeErrorText(err.message));
@@ -410,38 +457,50 @@ function validateAbdmRateLimiterConfig() {
         String(process.env.ABDM_MULTI_INSTANCE || '').toLowerCase() === 'true' ||
         Number(process.env.WEB_CONCURRENCY) > 1 ||
         (process.env.NODE_APP_INSTANCE !== undefined && Number(process.env.NODE_APP_INSTANCE) > 0);
-    const modPath = String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim();
+    const modPath = resolveConfiguredStoreModulePath();
     const hasSharedStore = Boolean(abdmExternalStoreFactory || modPath);
 
     if (isProd && isMultiInstance && !hasSharedStore) {
         throw new Error(
-            '[ABDM RateLimiter Config Error] Multi-instance production deployment requires a shared ABDM rate-limit store (set ABDM_RATE_LIMIT_STORE_MODULE or register setAbdmRateLimitStoreFactory); in-memory stores are not cluster-safe.'
+            '[ABDM RateLimiter Config Error] Multi-instance production deployment requires a shared ABDM rate-limit store (set REDIS_URL / ABDM_REDIS_URL / ABDM_RATE_LIMIT_STORE_MODULE or register setAbdmRateLimitStoreFactory); in-memory stores are not cluster-safe.'
         );
     }
     if (hasSharedStore) {
         validateExternalStoreConfiguration(modPath);
     }
-    return { ok: true, isProd, isMultiInstance, hasSharedStore };
+    return {
+        ok: true,
+        isProd,
+        isMultiInstance,
+        hasSharedStore,
+        storeSource: abdmExternalStoreFactory
+            ? 'external_factory'
+            : (String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim()
+                ? 'ABDM_RATE_LIMIT_STORE_MODULE'
+                : (hasRedisUrlConfigured() ? 'REDIS_URL' : 'memory')),
+    };
 }
 
-function getOrCreateAbdmLimiter(slotKey, prefix, buildOptions) {
-    const current = cachedAbdmLimiters[slotKey];
+function getOrCreateAbdmLimiter(slotKey, prefix, buildOptions, storeOptions = undefined) {
+    const isAppSlot = Object.prototype.hasOwnProperty.call(cachedAppLimiters, slotKey) || !Object.prototype.hasOwnProperty.call(cachedAbdmLimiters, slotKey);
+    const targetCache = isAppSlot ? cachedAppLimiters : cachedAbdmLimiters;
+    const current = targetCache[slotKey];
     if (current && current.epoch === abdmStoreEpoch) {
         return current.instance;
     }
     const opts = buildOptions();
     const instance = rateLimit({
         ...opts,
-        store: buildAbdmStore(prefix),
+        store: buildAbdmStore(prefix, storeOptions),
         validate: {
             ...(opts.validate || {}),
             creationStack: false,
         },
     });
-    cachedAbdmLimiters[slotKey] = {
+    targetCache[slotKey] = {
         epoch: abdmStoreEpoch,
         instance,
-        hasSharedStore: Boolean(abdmExternalStoreFactory || String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || '').trim()),
+        hasSharedStore: Boolean(abdmExternalStoreFactory || resolveConfiguredStoreModulePath()),
     };
     return instance;
 }

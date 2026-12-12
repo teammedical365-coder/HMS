@@ -463,9 +463,11 @@ async function main() {
             const authApp = express();
             authApp.use(express.json());
             const { verifyToken } = require('../src/middleware/auth.middleware');
+            const abhaRoutes = require('../src/modules/abdm/abha.routes');
             authApp.get('/check/:patientId', verifyToken, abhaController.authorizeAbhaAccess, (req, res) => {
                 return res.json({ allowed: true, effectiveHospitalId: req.effectiveHospitalId || null });
             });
+            authApp.use('/api/abdm/abha', abhaRoutes);
             const srv = await new Promise((resolve) => {
                 const s = authApp.listen(0, '127.0.0.1', () => resolve(s));
             });
@@ -587,6 +589,61 @@ async function main() {
                     () => { directStatus = 200; }
                 );
                 assert.strictEqual(directStatus, 403, 'Direct authorizeAbhaAccess without DB _roleData must fail closed with 403');
+
+                // P0-3: Patient role must receive 403 on facility lookup, address search, mobile search, audit-mappings & reviews (even with own patientId)
+                const patientTok = jwt.sign(
+                    { userId: String(p1), role: 'patient', hospitalId: String(h1), tv: 0, jti: 'p03-patient-neg' },
+                    EPHEMERAL_JWT_SECRET
+                );
+                const patientHeaders = { Authorization: `Bearer ${patientTok}` };
+                const pNegEndpoints = [
+                    ['post', '/api/abdm/abha/address/search', { abhaAddress: 'alice@sbx', patientId: String(p1) }],
+                    ['post', '/api/abdm/abha/find-mobile/search', { mobile: '9876543210', patientId: String(p1) }],
+                    ['post', '/api/abdm/abha/lookup', { abhaAddress: 'alice@sbx', patientId: String(p1) }],
+                    ['get', `/api/abdm/abha/audit-mappings?patientId=${String(p1)}`],
+                    ['get', `/api/abdm/abha/reviews?patientId=${String(p1)}`],
+                    ['post', `/api/abdm/abha/reviews/${String(new mongoose.Types.ObjectId())}/resolve`, { action: 'APPROVE', patientId: String(p1) }],
+                ];
+                for (const [method, urlPath, body] of pNegEndpoints) {
+                    const negRes = method === 'post'
+                        ? await axios.post(`${base}${urlPath}`, body, { headers: patientHeaders, validateStatus: () => true })
+                        : await axios.get(`${base}${urlPath}`, { headers: patientHeaders, validateStatus: () => true });
+                    assert.strictEqual(
+                        negRes.status,
+                        403,
+                        `P0-3 Expected HTTP 403 for patient role on ${method.toUpperCase()} ${urlPath}, got ${negRes.status}`
+                    );
+                }
+
+                // Authorized staff (receptionist) is permitted past authorizeAbhaFacilityStaffOnly
+                const staffRoleDoc = { _id: new mongoose.Types.ObjectId(), hospitalId: h1, name: 'receptionist', permissions: [] };
+                const staffId = new mongoose.Types.ObjectId();
+                roleRegistry.set(String(staffRoleDoc._id), staffRoleDoc);
+                userRegistry.set(String(staffId), {
+                    _id: staffId,
+                    name: 'Receptionist P03',
+                    role: staffRoleDoc._id,
+                    hospitalId: h1,
+                    isActive: true,
+                    tokenVersion: 0,
+                });
+                const staffTok = jwt.sign(
+                    { userId: String(staffId), role: String(staffRoleDoc._id), hospitalId: String(h1), tv: 0, jti: 'p03-staff-ok' },
+                    EPHEMERAL_JWT_SECRET
+                );
+                const abhaService = require('../src/modules/abdm/abha.service');
+                const origLookup = abhaService.lookupPatientByAbha;
+                abhaService.lookupPatientByAbha = async () => ({ found: false, patient: null });
+                try {
+                    const staffLookupRes = await axios.post(
+                        `${base}/api/abdm/abha/lookup`,
+                        { abhaAddress: 'alice@sbx' },
+                        { headers: { Authorization: `Bearer ${staffTok}` }, validateStatus: () => true }
+                    );
+                    assert.strictEqual(staffLookupRes.status, 200, `Expected staff lookup 200, got ${staffLookupRes.status}`);
+                } finally {
+                    abhaService.lookupPatientByAbha = origLookup;
+                }
             } finally {
                 await new Promise((resolve) => srv.close(resolve));
             }

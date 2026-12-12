@@ -1,16 +1,138 @@
 'use strict';
+const net = require('net');
 const https = require('https');
 const axios = require('axios');
+const { v4: uuidv4 } = require('uuid');
 const defaultConfig = require('../abdm/abdm.config');
 const defaultAbdmClient = require('../abdm/abdm.client');
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
 const {
     HIP_V3_PATHS,
     HI_TYPE_SET,
+    UUID_REGEX,
+    ABDM_TEXT_REGEX,
+    ABDM_PHONE_E164_REGEX,
+    formatAbdmTimestamp,
     buildGatewayHeaders,
     validateGenerateTokenPayload,
     validateLinkCareContextPayload,
 } = require('./hipConstants');
+
+const FORBIDDEN_DATA_PUSH_HOSTS = new Set([
+    'localhost',
+    'localhost.localdomain',
+    'metadata',
+    'metadata.google.internal',
+    'instance-data',
+]);
+const FORBIDDEN_DATA_PUSH_SUFFIXES = Object.freeze([
+    '.local',
+    '.internal',
+    '.localhost',
+    '.localdomain',
+    '.home',
+    '.lan',
+    '.arpa',
+    '.corp',
+    '.intranet',
+    '.private',
+]);
+
+function validateDataPushUrl(rawUrl, { allowTestLoopback = true } = {}) {
+    const url = String(rawUrl || '').trim();
+    if (!url) {
+        const err = new Error('HIU dataPushUrl is required');
+        err.status = 400;
+        err.code = 'INVALID_DATA_PUSH_URL';
+        throw err;
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(url);
+    } catch (_) {
+        const err = new Error(`Invalid HIU dataPushUrl: '${url}'`);
+        err.status = 400;
+        err.code = 'INVALID_DATA_PUSH_URL';
+        throw err;
+    }
+
+    if (parsed.username || parsed.password) {
+        const err = new Error('HIU dataPushUrl must not contain embedded userinfo credentials');
+        err.status = 400;
+        err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+        throw err;
+    }
+
+    const cleanHost = String(parsed.hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    const isTestEnv = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'test';
+    const portNum = parsed.port ? Number(parsed.port) : null;
+    const isTestLoopbackTarget =
+        allowTestLoopback &&
+        isTestEnv &&
+        parsed.protocol === 'http:' &&
+        cleanHost === '127.0.0.1' &&
+        Number.isInteger(portNum) &&
+        portNum >= 1024 &&
+        portNum <= 65535;
+
+    if (isTestLoopbackTarget) {
+        return { parsed, url, isTestLoopback: true };
+    }
+
+    if (parsed.protocol !== 'https:') {
+        const err = new Error(`HIU dataPushUrl must use https:// (got '${parsed.protocol}')`);
+        err.status = 400;
+        err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+        throw err;
+    }
+
+    if (parsed.port && parsed.port !== '443') {
+        const err = new Error('HIU dataPushUrl must use standard HTTPS port 443');
+        err.status = 400;
+        err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+        throw err;
+    }
+
+    if (!cleanHost || cleanHost.endsWith('.') || !cleanHost.includes('.')) {
+        const err = new Error(`SSRF protection blocked invalid/non-public HIU dataPushUrl host '${cleanHost}'`);
+        err.status = 400;
+        err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+        throw err;
+    }
+
+    if (FORBIDDEN_DATA_PUSH_HOSTS.has(cleanHost)) {
+        const err = new Error(`SSRF protection blocked forbidden HIU dataPushUrl host '${cleanHost}'`);
+        err.status = 400;
+        err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+        throw err;
+    }
+
+    for (const suffix of FORBIDDEN_DATA_PUSH_SUFFIXES) {
+        if (cleanHost === suffix.slice(1) || cleanHost.endsWith(suffix)) {
+            const err = new Error(`SSRF protection blocked internal domain suffix '${suffix}' in dataPushUrl`);
+            err.status = 400;
+            err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+            throw err;
+        }
+    }
+
+    const ipFamily = net.isIP(cleanHost);
+    if (
+        ipFamily !== 0 ||
+        /^\d+$/.test(cleanHost) ||
+        /^0x[0-9a-f]+$/i.test(cleanHost) ||
+        /^0[0-7]+\./.test(cleanHost) ||
+        cleanHost.split('.').every((seg) => /^0x[0-9a-f]+$|^\d+$/i.test(seg))
+    ) {
+        const err = new Error('SSRF protection blocked raw/numeric IP literal in HIU dataPushUrl');
+        err.status = 400;
+        err.code = 'SSRF_BLOCKED_DATA_PUSH_URL';
+        throw err;
+    }
+
+    return { parsed, url, isTestLoopback: false };
+}
 
 const stripTrailingSlash = (s) => String(s || '').replace(/\/+$/, '');
 
@@ -35,6 +157,34 @@ function isMockCareContextLinkEnabled(abdmConfig = defaultConfig) {
     const rawFlag = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
     if (rawFlag !== undefined && String(rawFlag).trim() !== '') {
         return rawFlag === 'true';
+    }
+    return isMockLinkTokenEnabled(abdmConfig);
+}
+
+function hasConfiguredGatewayCredentials(abdmConfig = defaultConfig) {
+    if (abdmConfig && typeof abdmConfig.isConfigured === 'function') {
+        return Boolean(abdmConfig.isConfigured());
+    }
+    return Boolean(
+        abdmConfig &&
+        String(abdmConfig.clientId || '').trim() &&
+        String(abdmConfig.clientSecret || '').trim()
+    );
+}
+
+function isMockSmsNotifyEnabled(abdmConfig = defaultConfig) {
+    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    const cfgEnv = String(process.env.ABDM_ENV || (abdmConfig && abdmConfig.env) || '').trim().toLowerCase();
+    if (nodeEnv === 'production' || cfgEnv === 'production' || (abdmConfig && abdmConfig.env === 'production')) {
+        return false;
+    }
+    const rawFlag = process.env.ABDM_MOCK_SMS_NOTIFY;
+    if (rawFlag !== undefined && String(rawFlag).trim() !== '') {
+        return rawFlag.trim().toLowerCase() === 'true';
+    }
+    // Never let ABDM_MOCK_LINK_TOKEN=true hijack SMS Deep-Link when ABDM Gateway credentials are configured
+    if (hasConfiguredGatewayCredentials(abdmConfig)) {
+        return false;
     }
     return isMockLinkTokenEnabled(abdmConfig);
 }
@@ -81,7 +231,7 @@ function logUpstreamHttpError(err, {
     if (!hasUpstreamHttp && !includeOutboundRequest) return;
 
     const status = err.response ? err.response.status : err.status;
-    const headers = err.response ? err.response.headers : undefined;
+    const headers = err.response && err.response.headers ? sanitizeHeaders(err.response.headers) : undefined;
     const data = err.response ? err.response.data : err.abdmDetails;
     const reqMethod = (err.config && err.config.method ? String(err.config.method).toUpperCase() : null)
         || (err.abdmDiagnostics && err.abdmDiagnostics.method)
@@ -266,6 +416,7 @@ class HipGatewayAdapter {
         }
 
         const isGenerateToken = path === HIP_V3_PATHS.GENERATE_LINK_TOKEN;
+        const shouldLogSanitizedOutbound = isGenerateToken || path === HIP_V3_PATHS.SMS_NOTIFY;
         let headers;
         let retriedAuth = false;
 
@@ -282,12 +433,22 @@ class HipGatewayAdapter {
                     omitHipIdHeader,
                 });
 
-                if (isGenerateToken) {
+                if (shouldLogSanitizedOutbound) {
+                    const logData = path === HIP_V3_PATHS.SMS_NOTIFY && body && body.notification
+                        ? {
+                            notification: {
+                                phoneNo: body.notification.phoneNo
+                                    ? `******${String(body.notification.phoneNo).slice(-4)}`
+                                    : null,
+                                hip: body.notification.hip,
+                            },
+                        }
+                        : body;
                     console.log('[ABDM-HIP Gateway] Outbound request:', {
                         method: 'POST',
                         url,
                         headers: sanitizeHeaders(headers),
-                        data: body,
+                        data: logData,
                     });
                 }
 
@@ -318,9 +479,9 @@ class HipGatewayAdapter {
                     method: 'POST',
                     url,
                     requestUrl: url,
-                    requestHeaders: isGenerateToken ? headers : undefined,
-                    requestData: isGenerateToken ? body : undefined,
-                    includeOutboundRequest: isGenerateToken,
+                    requestHeaders: shouldLogSanitizedOutbound ? headers : undefined,
+                    requestData: shouldLogSanitizedOutbound && path !== HIP_V3_PATHS.SMS_NOTIFY ? body : undefined,
+                    includeOutboundRequest: shouldLogSanitizedOutbound,
                 });
                 throw err;
             }
@@ -465,11 +626,19 @@ class HipGatewayAdapter {
             if (!n || typeof n !== 'object' || Array.isArray(n)) {
                 throw new Error("sendSmsNotify requires a 'notification' payload object");
             }
-            if (!n.phoneNo || typeof n.phoneNo !== 'string' || !n.phoneNo.trim()) {
-                throw new Error('sendSmsNotify requires notification.phoneNo');
+            if (!n.phoneNo || typeof n.phoneNo !== 'string' || !ABDM_PHONE_E164_REGEX.test(n.phoneNo.trim())) {
+                throw new Error('sendSmsNotify requires notification.phoneNo in valid E.164 format (+91XXXXXXXXXX)');
             }
             if (!n.hip || typeof n.hip.id !== 'string' || !n.hip.id.trim()) {
                 throw new Error('sendSmsNotify requires notification.hip.id');
+            }
+            if (n.hip.name !== undefined && n.hip.name !== null) {
+                if (typeof n.hip.name !== 'string' || !ABDM_TEXT_REGEX.test(n.hip.name.trim())) {
+                    const err = new Error('sendSmsNotify notification.hip.name contains invalid characters or exceeds 255 characters');
+                    err.status = 400;
+                    err.code = 'INVALID_HIP_NAME';
+                    throw err;
+                }
             }
             if (Object.prototype.hasOwnProperty.call(n, 'careContextInfo') ||
                 Object.prototype.hasOwnProperty.call(n, 'receiverName')) {
@@ -477,7 +646,7 @@ class HipGatewayAdapter {
             }
         };
 
-        if (isMockLinkTokenEnabled(this.config)) {
+        if (isMockSmsNotifyEnabled(this.config)) {
             return this._mockGatewayPost({
                 path: HIP_V3_PATHS.SMS_NOTIFY,
                 hipId,
@@ -486,8 +655,8 @@ class HipGatewayAdapter {
                 timestamp,
                 omitHipIdHeader: true,
                 validator: validateSmsNotifyPayload,
-                note: 'Local development mock sms/notify2 response (ABDM_MOCK_LINK_TOKEN=true); outbound HTTP call skipped.',
-                mockData: { status: 'MOCK_ACKNOWLEDGED', mocked: true },
+                note: 'Local simulation mock sms/notify2 response; outbound ABDM HTTP call skipped.',
+                mockData: { status: 'MOCK_QUEUED', mocked: true, deliveryMode: 'LOCAL_MOCK' },
             });
         }
 
@@ -592,19 +761,10 @@ class HipGatewayAdapter {
 
     /**
      * Pushes Fidelius-encrypted health information directly to the HIU's `dataPushUrl`
-     * WITHOUT sending the ABDM gateway Bearer Authorization header.
+     * with HTTPS/SSRF enforcement, ABDM correlation headers, and NEVER attaching Gateway tokens.
      */
     async pushEncryptedHealthInfo(dataPushUrl, payload, extraHeaders = {}) {
-        const url = String(dataPushUrl || '').trim();
-        let parsed;
-        try {
-            parsed = new URL(url);
-        } catch (_) {
-            throw new Error(`Invalid HIU dataPushUrl: '${url}'`);
-        }
-        if (!['http:', 'https:'].includes(parsed.protocol)) {
-            throw new Error(`Unsupported dataPushUrl protocol: '${parsed.protocol}'`);
-        }
+        const { url } = validateDataPushUrl(dataPushUrl, { allowTestLoopback: true });
 
         assertOutboundAllowed({
             url,
@@ -621,8 +781,35 @@ class HipGatewayAdapter {
             Accept: 'application/json',
         };
         for (const [k, v] of Object.entries(extraHeaders || {})) {
-            if (/^authorization$/i.test(k)) continue;
+            if (v === undefined || v === null) continue;
+            // Never forward ABDM Gateway routing/session identity headers to a third-party HIU
+            if (/^(x-cm-id|x-hip-id)$/i.test(k)) continue;
+            if (/^authorization$/i.test(k)) {
+                const trimmedAuth = String(v).trim();
+                if (trimmedAuth) {
+                    headers.Authorization = trimmedAuth;
+                }
+                continue;
+            }
+            if (/^request-id$/i.test(k)) {
+                headers['REQUEST-ID'] = String(v).trim();
+                continue;
+            }
+            if (/^timestamp$/i.test(k)) {
+                headers.TIMESTAMP = String(v).trim();
+                continue;
+            }
             headers[k] = v;
+        }
+
+        if (!headers['REQUEST-ID']) {
+            headers['REQUEST-ID'] = uuidv4();
+        } else if (!UUID_REGEX.test(headers['REQUEST-ID'])) {
+            throw new Error(`REQUEST-ID must be a valid UUID string (got '${headers['REQUEST-ID']}')`);
+        }
+
+        if (!headers.TIMESTAMP) {
+            headers.TIMESTAMP = formatAbdmTimestamp();
         }
 
         const response = await this._dispatchPost(url, payload, headers);
@@ -641,6 +828,8 @@ module.exports = defaultAdapter;
 module.exports.HipGatewayAdapter = HipGatewayAdapter;
 module.exports.AbdmOutboundBlockedError = AbdmOutboundBlockedError;
 module.exports.assertOutboundAllowed = assertOutboundAllowed;
+module.exports.validateDataPushUrl = validateDataPushUrl;
 module.exports.sanitizeHeaders = sanitizeHeaders;
 module.exports.isMockLinkTokenEnabled = isMockLinkTokenEnabled;
 module.exports.isMockCareContextLinkEnabled = isMockCareContextLinkEnabled;
+module.exports.isMockSmsNotifyEnabled = isMockSmsNotifyEnabled;

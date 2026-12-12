@@ -16,8 +16,10 @@ const AbdmM3ConsentRequest = require('../../../models/abdmM3ConsentRequest.model
 const AbdmM3ConsentArtefact = require('../../../models/abdmM3ConsentArtefact.model');
 const AbdmM3HealthInfoRequest = require('../../../models/abdmM3HealthInfoRequest.model');
 const AbdmM3DataPushTxn = require('../../../models/abdmM3DataPushTxn.model');
+const AbdmM3RetrievedRecord = require('../../../models/abdmM3RetrievedRecord.model');
 const AbdmM3AuditEvent = require('../../../models/abdmM3AuditEvent.model');
 const abdmClient = require('../abdm.client');
+const abdmRedisStore = require('../abdm.redisStore');
 const m3Config = require('./m3.config');
 const m3DataFlow = require('./m3.dataflow.service');
 const m3Gateway = require('./m3.gateway.service');
@@ -56,6 +58,8 @@ async function getJose() {
 }
 
 async function buildDataPushRemoteJwks(jwksUrl, forceReset = false) {
+    const crypto = require('crypto');
+    const abdmConfig = require('../abdm.config');
     const jose = await getJose();
     abdmClient.assertOutboundAllowed(jwksUrl, { method: 'GET', operation: 'm3DataPushJwksFetch' });
     if (forceReset || !cachedDataPushJwks || cachedDataPushJwksUrl !== jwksUrl) {
@@ -75,6 +79,21 @@ async function buildDataPushRemoteJwks(jwksUrl, forceReset = false) {
                 if (err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
                     throw err;
                 }
+            }
+            if (jose.customFetch) {
+                options[jose.customFetch] = async (fetchUrl, fetchInit = {}) => {
+                    const hdrs = new Headers(fetchInit.headers || {});
+                    hdrs.set('REQUEST-ID', crypto.randomUUID());
+                    hdrs.set('TIMESTAMP', new Date().toISOString());
+                    hdrs.set('X-CM-ID', abdmConfig.xCmId || 'sbx');
+                    if (abdmClient.isConfigured()) {
+                        try {
+                            const freshTok = await abdmClient.getGatewayToken();
+                            if (freshTok) hdrs.set('Authorization', `Bearer ${freshTok}`);
+                        } catch (_) {}
+                    }
+                    return fetch(fetchUrl, { ...fetchInit, headers: hdrs });
+                };
             }
         }
         cachedDataPushJwks = jose.createRemoteJWKSet(new URL(jwksUrl), options);
@@ -288,6 +307,7 @@ async function verifyDataPushBearerToken(rawAuthHeader) {
 
     // Opt-in single-use jti replay deduplication (enabled when ABDM_M3_DATA_PUSH_ENFORCE_JTI=true after Sandbox confirmation)
     const tokenJti = trimOrNull(verified.payload.jti, 128);
+    let jtiReplayMode = 'DISABLED';
     if (authCfg.enforceSingleUseJti) {
         if (!tokenJti) {
             throw createCallbackError('Data push Bearer JWT missing required jti claim under single-use JTI mode', {
@@ -296,15 +316,49 @@ async function verifyDataPushBearerToken(rawAuthHeader) {
             });
         }
         const nowMs = Date.now();
-        pruneDataPushJtiCache(nowMs);
-        const existingExpMs = dataPushJtiReplayCache.get(tokenJti);
-        if (existingExpMs && existingExpMs > nowMs) {
-            throw createCallbackError('Replayed peer data-push Bearer JWT jti detected', {
-                status: 401,
-                code: 'DATA_PUSH_TOKEN_REPLAYED',
+        const ttlMs = Math.max(60000, verified.payload.exp * 1000 + 60000 - nowMs);
+        const jtiDigestKey = crypto.createHash('sha256').update(tokenJti).digest('hex');
+
+        if (abdmRedisStore.isRedisConfigured()) {
+            let claimed;
+            try {
+                claimed = await abdmRedisStore.acquireReplayNonce({
+                    namespace: 'm3:jti',
+                    key: jtiDigestKey,
+                    ttlMs,
+                    value: String(verified.payload.exp),
+                });
+            } catch (_) {
+                throw createCallbackError('Cluster-safe Redis JTI replay protection store is unavailable', {
+                    status: 503,
+                    code: 'DATA_PUSH_REPLAY_STORE_UNAVAILABLE',
+                });
+            }
+            if (!claimed || !claimed.acquired) {
+                throw createCallbackError('Replayed peer data-push Bearer JWT jti detected', {
+                    status: 401,
+                    code: 'DATA_PUSH_TOKEN_REPLAYED',
+                });
+            }
+            jtiReplayMode = 'REDIS_CLUSTER';
+        } else if (abdmRedisStore.isMultiInstanceCluster()) {
+            // Fail closed in multi-instance PM2/cluster mode when shared Redis replay store is absent
+            throw createCallbackError('Shared Redis JTI replay store is required in multi-instance cluster mode', {
+                status: 503,
+                code: 'DATA_PUSH_REPLAY_STORE_UNAVAILABLE',
             });
+        } else {
+            pruneDataPushJtiCache(nowMs);
+            const existingExpMs = dataPushJtiReplayCache.get(tokenJti);
+            if (existingExpMs && existingExpMs > nowMs) {
+                throw createCallbackError('Replayed peer data-push Bearer JWT jti detected', {
+                    status: 401,
+                    code: 'DATA_PUSH_TOKEN_REPLAYED',
+                });
+            }
+            dataPushJtiReplayCache.set(tokenJti, Math.max(nowMs + 60000, verified.payload.exp * 1000 + 60000));
+            jtiReplayMode = 'SINGLE_INSTANCE_MEMORY';
         }
-        dataPushJtiReplayCache.set(tokenJti, Math.max(nowMs + 60000, verified.payload.exp * 1000 + 60000));
     }
 
     const result = {
@@ -314,6 +368,7 @@ async function verifyDataPushBearerToken(rawAuthHeader) {
         aud: verified.payload.aud || null,
         clientId: tokenClientId || null,
         jti: tokenJti || null,
+        jtiReplayMode,
         exp: verified.payload.exp,
     };
     return result;
@@ -349,32 +404,61 @@ async function purgeKeyVaultForHiReq({ hospitalId, healthInfoRequestId, reason =
 async function purgeKeyVaultsForConsentIds({ hospitalId, consentIds = [], reason = 'CONSENT_TERMINATED' }) {
     const cleanIds = Array.isArray(consentIds) ? consentIds.filter(Boolean) : [];
     if (!hospitalId || cleanIds.length === 0) return;
-    if (!hasLiveOrMockedQuery(AbdmM3HealthInfoRequest, 'find') || !hasLiveOrMockedQuery(AbdmM3DataPushTxn, 'updateMany')) {
-        return;
-    }
-    const q = AbdmM3HealthInfoRequest.find({
-        hospitalId,
-        consentId: { $in: cleanIds },
-    });
-    const reqDocs = q && typeof q.select === 'function' ? await q.select('_id').lean() : await q;
-    const reqIds = Array.isArray(reqDocs) ? reqDocs.map((d) => d && d._id).filter(Boolean) : [];
-    if (reqIds.length === 0) return;
-    await AbdmM3DataPushTxn.updateMany(
-        {
+
+    const purgeNow = new Date();
+    if (hasLiveOrMockedQuery(AbdmM3HealthInfoRequest, 'find') && hasLiveOrMockedQuery(AbdmM3DataPushTxn, 'updateMany')) {
+        const q = AbdmM3HealthInfoRequest.find({
             hospitalId,
-            healthInfoRequestId: { $in: reqIds },
-            recordType: 'EPHEMERAL_KEY_VAULT',
-            decryptionStatus: { $ne: 'PURGED' },
-        },
-        {
-            $set: {
-                ephemeralPrivateKeyEncrypted: null,
-                receiverNonceEncrypted: null,
-                decryptionStatus: 'PURGED',
-                processingError: reason,
-            },
+            consentId: { $in: cleanIds },
+        });
+        const reqDocs = q && typeof q.select === 'function' ? await q.select('_id').lean() : await q;
+        const reqIds = Array.isArray(reqDocs) ? reqDocs.map((d) => d && d._id).filter(Boolean) : [];
+        if (reqIds.length > 0) {
+            await AbdmM3DataPushTxn.updateMany(
+                {
+                    hospitalId,
+                    healthInfoRequestId: { $in: reqIds },
+                    recordType: { $in: ['EPHEMERAL_KEY_VAULT', 'DATA_PUSH_PAGE'] },
+                    decryptionStatus: { $ne: 'PURGED' },
+                },
+                {
+                    $set: {
+                        ephemeralPrivateKeyEncrypted: null,
+                        receiverNonceEncrypted: null,
+                        encryptedPayloadVault: null,
+                        decryptionStatus: 'PURGED',
+                        processingError: reason,
+                    },
+                }
+            ).catch(() => {});
         }
-    ).catch(() => {});
+    }
+
+    if (hasLiveOrMockedQuery(AbdmM3RetrievedRecord, 'updateMany')) {
+        await AbdmM3RetrievedRecord.updateMany(
+            {
+                hospitalId,
+                consentId: { $in: cleanIds },
+                purgedAt: null,
+            },
+            {
+                $set: {
+                    encryptedFhirBundle: null,
+                    checksumMd5: null,
+                    fhirBundleId: null,
+                    purgedAt: purgeNow,
+                    purgeReason: reason,
+                    summary: {
+                        title: '',
+                        documentCount: 0,
+                        authorNames: [],
+                        sectionTitles: [],
+                        chiefComplaint: '',
+                    },
+                },
+            }
+        ).catch(() => {});
+    }
 }
 
 function trimOrNull(v, max = 128) {
@@ -607,6 +691,13 @@ async function onConsentStatus({ hiuId = null, body = {} } = {}) {
                     lastGatewayCallbackAt: now,
                 },
             };
+            if (body.timestamp && !Number.isNaN(new Date(body.timestamp).getTime())) {
+                updateDoc.$set.lastGatewayTimestamp = new Date(body.timestamp);
+            }
+            if (nextStatus === 'GRANTED' && !reqDoc.grantedAt) updateDoc.$set.grantedAt = now;
+            if (nextStatus === 'DENIED' && !reqDoc.deniedAt) updateDoc.$set.deniedAt = now;
+            if (nextStatus === 'REVOKED' && !reqDoc.revokedAt) updateDoc.$set.revokedAt = now;
+            if (nextStatus === 'EXPIRED' && !reqDoc.expiredAt) updateDoc.$set.expiredAt = now;
             if (incomingArtefactIds.length > 0) {
                 updateDoc.$addToSet = { artefactIds: { $each: incomingArtefactIds } };
             }
@@ -625,24 +716,138 @@ async function onConsentStatus({ hiuId = null, body = {} } = {}) {
             if (updated) {
                 reqDoc = updated;
             } else {
+                const timestampSyncSet = {
+                    lastStatusSyncedAt: now,
+                    lastGatewayCallbackAt: now,
+                };
+                if (body.timestamp && !Number.isNaN(new Date(body.timestamp).getTime())) {
+                    timestampSyncSet.lastGatewayTimestamp = new Date(body.timestamp);
+                }
                 await AbdmM3ConsentRequest.updateOne(
                     { _id: reqDoc._id, hospitalId: reqDoc.hospitalId },
-                    updateDoc
+                    {
+                        $set: timestampSyncSet,
+                        ...(updateDoc.$addToSet ? { $addToSet: updateDoc.$addToSet } : {}),
+                    }
                 ).catch(() => {});
-                if (incomingArtefactIds.length > 0) {
+                const reloaded = await AbdmM3ConsentRequest.findOne({ _id: reqDoc._id, hospitalId: reqDoc.hospitalId });
+                if (reloaded) {
+                    reqDoc = reloaded;
+                } else if (incomingArtefactIds.length > 0) {
                     reqDoc.artefactIds = [...new Set([...(reqDoc.artefactIds || []), ...incomingArtefactIds])];
                 }
             }
         } else {
             if (m3Validation.canTransitionConsentStatus(reqDoc.status, nextStatus)) {
                 reqDoc.status = nextStatus;
+                if (nextStatus === 'GRANTED' && !reqDoc.grantedAt) reqDoc.grantedAt = now;
+                if (nextStatus === 'DENIED' && !reqDoc.deniedAt) reqDoc.deniedAt = now;
+                if (nextStatus === 'REVOKED' && !reqDoc.revokedAt) reqDoc.revokedAt = now;
+                if (nextStatus === 'EXPIRED' && !reqDoc.expiredAt) reqDoc.expiredAt = now;
             }
             if (incomingArtefactIds.length > 0) {
                 reqDoc.artefactIds = [...new Set([...(reqDoc.artefactIds || []), ...incomingArtefactIds])];
             }
+            if (body.timestamp && !Number.isNaN(new Date(body.timestamp).getTime())) {
+                reqDoc.lastGatewayTimestamp = new Date(body.timestamp);
+            }
             reqDoc.lastStatusSyncedAt = now;
             reqDoc.lastGatewayCallbackAt = now;
             await reqDoc.save();
+        }
+
+        if (nextStatus === 'GRANTED' && incomingArtefactIds.length > 0 && !['REVOKED', 'EXPIRED', 'DENIED'].includes(reqDoc.status)) {
+            const useAtomicArtUpsert = hasLiveOrMockedQuery(AbdmM3ConsentArtefact, 'findOneAndUpdate');
+            const hospitalDoc = await Hospital.findOne({ _id: reqDoc.hospitalId }).select('_id abdm').lean().catch(() => null);
+            const effectiveHiuId = trimOrNull(
+                (hospitalDoc && hospitalDoc.abdm && (hospitalDoc.abdm.hiuId || hospitalDoc.abdm.hipId)) || reqDoc.hiuId
+            );
+            for (const cId of incomingArtefactIds) {
+                try {
+                    let artRecord = null;
+                    if (useAtomicArtUpsert) {
+                        artRecord = await AbdmM3ConsentArtefact.findOneAndUpdate(
+                            {
+                                hospitalId: reqDoc.hospitalId,
+                                consentId: cId,
+                                status: { $nin: ['REVOKED', 'EXPIRED', 'DENIED'] },
+                                revokedAt: null,
+                            },
+                            {
+                                $set: {
+                                    status: 'GRANTED',
+                                    revokedAt: null,
+                                    lastNotifiedAt: now,
+                                },
+                                $setOnInsert: {
+                                    hospitalId: reqDoc.hospitalId,
+                                    clinicType: reqDoc.clinicType,
+                                    patientId: reqDoc.patientId || null,
+                                    patientModel: reqDoc.patientModel || 'User',
+                                    consentRequestRef: reqDoc._id,
+                                    consentRequestId: reqDoc.consentRequestId || gatewayCrId,
+                                    consentId: cId,
+                                    patientAbhaAddress: reqDoc.patientAbhaAddress,
+                                    hiu: { id: reqDoc.hiuId },
+                                    purpose: reqDoc.purpose,
+                                    hiTypes: reqDoc.hiTypes,
+                                    permission: reqDoc.permission,
+                                    grantedAt: reqDoc.grantedAt || now,
+                                },
+                            },
+                            { upsert: true, new: true }
+                        );
+                    } else {
+                        artRecord = await AbdmM3ConsentArtefact.findOne({ hospitalId: reqDoc.hospitalId, consentId: cId });
+                        if (!artRecord) {
+                            artRecord = new AbdmM3ConsentArtefact({
+                                hospitalId: reqDoc.hospitalId,
+                                clinicType: reqDoc.clinicType,
+                                patientId: reqDoc.patientId || null,
+                                patientModel: reqDoc.patientModel || 'User',
+                                consentRequestRef: reqDoc._id,
+                                consentRequestId: reqDoc.consentRequestId || gatewayCrId,
+                                consentId: cId,
+                                patientAbhaAddress: reqDoc.patientAbhaAddress,
+                                hiu: { id: reqDoc.hiuId },
+                                purpose: reqDoc.purpose,
+                                hiTypes: reqDoc.hiTypes,
+                                permission: reqDoc.permission,
+                                status: 'GRANTED',
+                                grantedAt: reqDoc.grantedAt || now,
+                                lastNotifiedAt: now,
+                            });
+                            await artRecord.save();
+                        }
+                    }
+
+                    if (
+                        artRecord &&
+                        !artRecord.fetchedAt &&
+                        effectiveHiuId &&
+                        m3Config.isM3Enabled() &&
+                        process.env.ABDM_M3_AUTO_FETCH_ON_GRANT !== 'false' &&
+                        typeof m3Gateway.fetchConsentArtefact === 'function'
+                    ) {
+                        const fetchCorrId = crypto.randomUUID();
+                        await m3Gateway.fetchConsentArtefact({
+                            hiuId: effectiveHiuId,
+                            consentId: cId,
+                            correlationId: fetchCorrId,
+                        }).catch(() => {});
+                        if (hasLiveOrMockedQuery(AbdmM3ConsentArtefact, 'updateOne')) {
+                            await AbdmM3ConsentArtefact.updateOne(
+                                { hospitalId: reqDoc.hospitalId, consentId: cId },
+                                { $set: { fetchRequestId: fetchCorrId } }
+                            ).catch(() => {});
+                        }
+                    }
+                } catch (err) {
+                    if (!err || err.code !== 11000) {
+                        // Non-fatal: manual Fetch Artefact remains available if polling hydration fails
+                    }
+                }
+            }
         }
 
         if (['REVOKED', 'EXPIRED', 'DENIED'].includes(nextStatus)) {
@@ -662,6 +867,8 @@ async function onConsentStatus({ hiuId = null, body = {} } = {}) {
                 : { ...baseMatchFilter, status: { $ne: 'REVOKED' }, revokedAt: null };
             const updateSet = { status: nextStatus, lastNotifiedAt: now };
             if (nextStatus === 'REVOKED') updateSet.revokedAt = now;
+            if (nextStatus === 'EXPIRED') updateSet.expiredAt = now;
+            if (nextStatus === 'DENIED') updateSet.deniedAt = now;
             await AbdmM3ConsentArtefact.updateMany(artefactUpdateFilter, { $set: updateSet });
 
             let affectedArtefacts = [];
@@ -741,6 +948,20 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
         if (!existingArtefact && safeHiu) {
             existingArtefact = await AbdmM3ConsentArtefact.findOne({ consentId: artefactIds[0] });
         }
+        // Fallback correlation when Gateway notification omits n.consentRequestId (common on standalone REVOKED/EXPIRED alerts)
+        if (existingArtefact) {
+            if (existingArtefact.consentRequestRef) {
+                reqDoc = await AbdmM3ConsentRequest.findOne({
+                    _id: existingArtefact.consentRequestRef,
+                    hospitalId: existingArtefact.hospitalId,
+                });
+            } else if (existingArtefact.consentRequestId) {
+                reqDoc = await AbdmM3ConsentRequest.findOne({
+                    consentRequestId: existingArtefact.consentRequestId,
+                    hospitalId: existingArtefact.hospitalId,
+                });
+            }
+        }
     }
 
     const anchorRecord = reqDoc || existingArtefact;
@@ -752,15 +973,52 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
 
     const hospitalId = anchorRecord.hospitalId;
     const now = new Date();
+    const gwTimestamp = (body.timestamp && !Number.isNaN(new Date(body.timestamp).getTime()))
+        ? new Date(body.timestamp)
+        : null;
+    const statusTimestampPatch = {};
+    if (status === 'GRANTED') statusTimestampPatch.grantedAt = now;
+    if (status === 'DENIED') statusTimestampPatch.deniedAt = now;
+    if (status === 'REVOKED') statusTimestampPatch.revokedAt = now;
+    if (status === 'EXPIRED') statusTimestampPatch.expiredAt = now;
 
     if (reqDoc) {
+        const priorStatus = reqDoc.status;
+        const priorArtefactIds = Array.isArray(reqDoc.artefactIds) ? [...reqDoc.artefactIds] : [];
+        const hasVersionEditChange = Boolean(
+            priorStatus === 'GRANTED' &&
+            status === 'GRANTED' &&
+            artefactIds.length > 0 &&
+            priorArtefactIds.length > 0 &&
+            artefactIds.some((id) => !priorArtefactIds.includes(id))
+        );
         const useAtomicReq = hasLiveOrMockedQuery(AbdmM3ConsentRequest, 'findOneAndUpdate');
         if (useAtomicReq) {
             const updateReq = { $set: { lastGatewayCallbackAt: now } };
+            if (gwTimestamp) updateReq.$set.lastGatewayTimestamp = gwTimestamp;
             if (artefactIds.length > 0) {
                 updateReq.$addToSet = { artefactIds: { $each: artefactIds } };
             }
+            if (hasVersionEditChange) {
+                updateReq.$inc = { version: 1 };
+                updateReq.$push = {
+                    previousVersions: {
+                        version: reqDoc.version || 1,
+                        modifiedAt: now,
+                        status: priorStatus,
+                        hiTypes: reqDoc.hiTypes || [],
+                        permission: reqDoc.permission || null,
+                        artefactIds: priorArtefactIds,
+                        reason: 'PHR_CONSENT_MODIFIED_NOTIFY',
+                    },
+                };
+            }
             if (TERMINAL_CONSENT_STATES.has(status) || status === 'FAILED') {
+                const terminalSet = { ...updateReq.$set, status };
+                if (status === 'GRANTED' && !reqDoc.grantedAt) terminalSet.grantedAt = now;
+                if (status === 'DENIED' && !reqDoc.deniedAt) terminalSet.deniedAt = now;
+                if (status === 'REVOKED' && !reqDoc.revokedAt) terminalSet.revokedAt = now;
+                if (status === 'EXPIRED' && !reqDoc.expiredAt) terminalSet.expiredAt = now;
                 const updated = await AbdmM3ConsentRequest.findOneAndUpdate(
                     {
                         _id: reqDoc._id,
@@ -769,7 +1027,7 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
                     },
                     {
                         ...updateReq,
-                        $set: { ...updateReq.$set, status },
+                        $set: terminalSet,
                     },
                     { new: true }
                 );
@@ -805,10 +1063,28 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
             if ((TERMINAL_CONSENT_STATES.has(status) || status === 'FAILED') &&
                 m3Validation.canTransitionConsentStatus(reqDoc.status, status)) {
                 reqDoc.status = status;
+                if (status === 'GRANTED' && !reqDoc.grantedAt) reqDoc.grantedAt = now;
+                if (status === 'DENIED' && !reqDoc.deniedAt) reqDoc.deniedAt = now;
+                if (status === 'REVOKED' && !reqDoc.revokedAt) reqDoc.revokedAt = now;
+                if (status === 'EXPIRED' && !reqDoc.expiredAt) reqDoc.expiredAt = now;
+            }
+            if (hasVersionEditChange) {
+                reqDoc.previousVersions = Array.isArray(reqDoc.previousVersions) ? reqDoc.previousVersions : [];
+                reqDoc.previousVersions.push({
+                    version: reqDoc.version || 1,
+                    modifiedAt: now,
+                    status: priorStatus,
+                    hiTypes: reqDoc.hiTypes || [],
+                    permission: reqDoc.permission || null,
+                    artefactIds: priorArtefactIds,
+                    reason: 'PHR_CONSENT_MODIFIED_NOTIFY',
+                });
+                reqDoc.version = (reqDoc.version || 1) + 1;
             }
             if (artefactIds.length > 0) {
                 reqDoc.artefactIds = [...new Set([...(reqDoc.artefactIds || []), ...artefactIds])];
             }
+            if (gwTimestamp) reqDoc.lastGatewayTimestamp = gwTimestamp;
             reqDoc.lastGatewayCallbackAt = now;
             await reqDoc.save();
             const reloadedReq = await AbdmM3ConsentRequest.findOne({ _id: reqDoc._id, hospitalId });
@@ -842,6 +1118,7 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
                                 $set: {
                                     status: 'GRANTED',
                                     revokedAt: null,
+                                    grantedAt: now,
                                     lastNotifiedAt: now,
                                 },
                                 $setOnInsert: {
@@ -944,6 +1221,8 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
             : { ...baseArtefactMatch, status: { $ne: 'REVOKED' }, revokedAt: null };
         const updateSet = { status, lastNotifiedAt: now };
         if (status === 'REVOKED') updateSet.revokedAt = now;
+        if (status === 'EXPIRED') updateSet.expiredAt = now;
+        if (status === 'DENIED') updateSet.deniedAt = now;
         await AbdmM3ConsentArtefact.updateMany(updateFilter, { $set: updateSet });
 
         const fq = AbdmM3ConsentArtefact.find(baseArtefactMatch);
@@ -995,6 +1274,36 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
             callbackRequestId: requestId,
             acknowledgement: artefactIds.map((cId) => ({ status: 'OK', consentId: cId })),
         });
+    }
+
+    // Best-effort auto-fetch of granted artefacts on real Gateway callbacks so careContexts & signatures hydrate immediately
+    if (
+        autoAck &&
+        requestId &&
+        status === 'GRANTED' &&
+        artefactIds.length > 0 &&
+        effectiveHiuId &&
+        m3Config.isM3Enabled() &&
+        process.env.ABDM_M3_AUTO_FETCH_ON_GRANT !== 'false'
+    ) {
+        for (const cId of artefactIds) {
+            try {
+                const fetchCorrId = crypto.randomUUID();
+                await m3Gateway.fetchConsentArtefact({
+                    hiuId: effectiveHiuId,
+                    consentId: cId,
+                    correlationId: fetchCorrId,
+                });
+                if (hasLiveOrMockedQuery(AbdmM3ConsentArtefact, 'updateOne')) {
+                    await AbdmM3ConsentArtefact.updateOne(
+                        { hospitalId, consentId: cId },
+                        { $set: { fetchRequestId: fetchCorrId } }
+                    ).catch(() => {});
+                }
+            } catch (_) {
+                // Non-fatal: manual Fetch Artefact in dashboard remains available if auto-fetch fails
+            }
+        }
     }
 
     return {
@@ -1050,6 +1359,14 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
         hiuId,
         action: 'CONSENT_ON_FETCH',
     });
+
+    if (!reqDoc && artefact) {
+        if (artefact.consentRequestRef) {
+            reqDoc = await AbdmM3ConsentRequest.findOne({ _id: artefact.consentRequestRef, hospitalId: artefact.hospitalId });
+        } else if (artefact.consentRequestId) {
+            reqDoc = await AbdmM3ConsentRequest.findOne({ consentRequestId: artefact.consentRequestId, hospitalId: artefact.hospitalId });
+        }
+    }
     const detailHiuId = trimOrNull(detail.hiu && detail.hiu.id, 80);
     if (detailHiuId && effectiveHiuId && detailHiuId.toLowerCase() !== effectiveHiuId.toLowerCase()) {
         await assertHiuTenantConsistency({
@@ -1097,7 +1414,79 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
     } else {
         doc.status = nextStatus;
     }
+    if (doc.status === 'GRANTED' && !doc.grantedAt) doc.grantedAt = new Date();
     if (doc.status === 'REVOKED' && !doc.revokedAt) doc.revokedAt = new Date();
+    if (doc.status === 'EXPIRED' && !doc.expiredAt) doc.expiredAt = new Date();
+    if (doc.status === 'DENIED' && !doc.deniedAt) doc.deniedAt = new Date();
+
+    const nowFetch = new Date();
+    const sameHiTypesSet = (a = [], b = []) => {
+        const sa = new Set(Array.isArray(a) ? a : []);
+        const sb = new Set(Array.isArray(b) ? b : []);
+        if (sa.size !== sb.size) return false;
+        for (const t of sa) {
+            if (!sb.has(t)) return false;
+        }
+        return true;
+    };
+    const isRefetchEdit = Boolean(artefact && artefact.fetchedAt);
+    const baselineHiTypes = isRefetchEdit
+        ? (Array.isArray(doc.hiTypes) ? doc.hiTypes : [])
+        : (Array.isArray(reqDoc && reqDoc.requestedHiTypes) && reqDoc.requestedHiTypes.length > 0
+            ? reqDoc.requestedHiTypes
+            : (Array.isArray(reqDoc && reqDoc.hiTypes) && reqDoc.hiTypes.length > 0
+                ? reqDoc.hiTypes
+                : (Array.isArray(doc.hiTypes) ? doc.hiTypes : [])));
+    const baselinePermission = isRefetchEdit
+        ? (doc.permission || null)
+        : ((reqDoc && (reqDoc.requestedPermission || reqDoc.permission)) || doc.permission || null);
+
+    const incomingHiTypes = Array.isArray(detail.hiTypes) ? detail.hiTypes : baselineHiTypes;
+    const baseFrom = baselinePermission && baselinePermission.dateRange && baselinePermission.dateRange.from ? new Date(baselinePermission.dateRange.from).getTime() : null;
+    const baseTo = baselinePermission && baselinePermission.dateRange && baselinePermission.dateRange.to ? new Date(baselinePermission.dateRange.to).getTime() : null;
+    const baseErase = baselinePermission && baselinePermission.dataEraseAt ? new Date(baselinePermission.dataEraseAt).getTime() : null;
+    const baseFreq = (baselinePermission && baselinePermission.frequency) || {};
+
+    const incomingFrom = detail.permission && detail.permission.dateRange && detail.permission.dateRange.from ? new Date(detail.permission.dateRange.from).getTime() : baseFrom;
+    const incomingTo = detail.permission && detail.permission.dateRange && detail.permission.dateRange.to ? new Date(detail.permission.dateRange.to).getTime() : baseTo;
+    const incomingErase = detail.permission && detail.permission.dataEraseAt ? new Date(detail.permission.dataEraseAt).getTime() : baseErase;
+    const incomingFreq = (detail.permission && detail.permission.frequency) || baseFreq;
+
+    const hiTypesChanged = Array.isArray(detail.hiTypes) && detail.hiTypes.length > 0 && !sameHiTypesSet(baselineHiTypes, incomingHiTypes);
+    const accessModeChanged = Boolean(
+        detail.permission && detail.permission.accessMode && baselinePermission && detail.permission.accessMode !== baselinePermission.accessMode
+    );
+    const dateRangeChanged = Boolean(
+        (incomingFrom !== null && baseFrom !== null && incomingFrom !== baseFrom) ||
+        (incomingTo !== null && baseTo !== null && incomingTo !== baseTo)
+    );
+    const dataEraseAtChanged = Boolean(incomingErase !== null && baseErase !== null && incomingErase !== baseErase);
+    const frequencyChanged = Boolean(
+        detail.permission && detail.permission.frequency && (
+            String(incomingFreq.unit || 'HOUR').toUpperCase() !== String(baseFreq.unit || 'HOUR').toUpperCase() ||
+            Number(incomingFreq.value ?? 1) !== Number(baseFreq.value ?? 1) ||
+            Number(incomingFreq.repeats ?? 0) !== Number(baseFreq.repeats ?? 0)
+        )
+    );
+    const permissionChanged = Boolean(accessModeChanged || dateRangeChanged || dataEraseAtChanged || frequencyChanged);
+    const hasEditDiff = Boolean(hiTypesChanged || permissionChanged);
+    const editReason = isRefetchEdit ? 'PHR_CONSENT_EDITED_ON_FETCH' : 'PHR_CONSENT_EDITED_ON_INITIAL_GRANT';
+
+    if (hasEditDiff) {
+        doc.previousVersions = Array.isArray(doc.previousVersions) ? doc.previousVersions : [];
+        doc.previousVersions.push({
+            version: doc.version || 1,
+            modifiedAt: nowFetch,
+            status: (artefact && artefact.status) || 'REQUESTED',
+            hiTypes: baselineHiTypes,
+            permission: baselinePermission,
+            careContextsCount: Array.isArray(artefact && artefact.careContexts) ? artefact.careContexts.length : 0,
+            reason: editReason,
+        });
+        doc.version = (doc.version || 1) + 1;
+        doc.lastModifiedAt = nowFetch;
+    }
+
     if (corrRequestId) doc.fetchRequestId = corrRequestId;
     if (detail.patient && detail.patient.id) doc.patientAbhaAddress = String(detail.patient.id).trim().toLowerCase();
     if (detail.hip) {
@@ -1134,7 +1523,7 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
         if (!doc.signaturePresent) doc.signatureVerificationStatus = 'NONE';
     }
     doc.setRawArtefact(consentPayload);
-    doc.fetchedAt = new Date();
+    doc.fetchedAt = nowFetch;
     const hasConnectedDb = Boolean(mongoose.connection && mongoose.connection.readyState === 1);
     if (artefact && hasConnectedDb && doc.status === 'GRANTED') {
         const guardedUpdate = await AbdmM3ConsentArtefact.findOneAndUpdate(
@@ -1147,12 +1536,16 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
             {
                 $set: {
                     status: 'GRANTED',
+                    grantedAt: doc.grantedAt || nowFetch,
                     fetchRequestId: doc.fetchRequestId || null,
                     patientAbhaAddress: doc.patientAbhaAddress,
                     hip: doc.hip,
                     hiTypes: doc.hiTypes,
                     careContexts: doc.careContexts,
                     permission: doc.permission,
+                    version: doc.version || 1,
+                    previousVersions: doc.previousVersions || [],
+                    lastModifiedAt: doc.lastModifiedAt || null,
                     artefactSignature: doc.artefactSignature || null,
                     signaturePresent: Boolean(doc.signaturePresent),
                     signatureVerificationStatus: doc.signatureVerificationStatus,
@@ -1170,6 +1563,89 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
         }
     } else {
         await doc.save();
+    }
+
+    // Supersede older GRANTED artefacts for the SAME HIP + ConsentRequest if PHR generated a replacement consentId
+    if (
+        doc.status === 'GRANTED' &&
+        doc.consentRequestRef &&
+        doc.hip &&
+        doc.hip.id &&
+        hasLiveOrMockedQuery(AbdmM3ConsentArtefact, 'updateMany')
+    ) {
+        await AbdmM3ConsentArtefact.updateMany(
+            {
+                hospitalId,
+                consentRequestRef: doc.consentRequestRef,
+                'hip.id': doc.hip.id,
+                consentId: { $ne: doc.consentId },
+                status: 'GRANTED',
+                revokedAt: null,
+            },
+            {
+                $set: {
+                    status: 'EXPIRED',
+                    expiredAt: nowFetch,
+                    supersededByConsentId: doc.consentId,
+                    lastModifiedAt: nowFetch,
+                },
+            }
+        ).catch(() => {});
+    }
+
+    // Sync edited scope onto parent ConsentRequest safely without dropping originally requested or previous versions
+    if (hasEditDiff && reqDoc && hasLiveOrMockedQuery(AbdmM3ConsentRequest, 'updateOne')) {
+        const preserveRequestedHiTypes = (Array.isArray(reqDoc.requestedHiTypes) && reqDoc.requestedHiTypes.length > 0)
+            ? reqDoc.requestedHiTypes
+            : (reqDoc.hiTypes || []);
+        const preserveRequestedPerm = reqDoc.requestedPermission || reqDoc.permission || null;
+        await AbdmM3ConsentRequest.updateOne(
+            { _id: reqDoc._id, hospitalId, status: { $nin: ['REVOKED', 'EXPIRED', 'DENIED'] } },
+            {
+                $set: {
+                    hiTypes: doc.hiTypes,
+                    permission: doc.permission,
+                    requestedHiTypes: preserveRequestedHiTypes,
+                    requestedPermission: preserveRequestedPerm,
+                    lastGatewayCallbackAt: nowFetch,
+                },
+                $inc: { version: 1 },
+                $push: {
+                    previousVersions: {
+                        version: reqDoc.version || 1,
+                        modifiedAt: nowFetch,
+                        status: reqDoc.status,
+                        hiTypes: reqDoc.hiTypes || [],
+                        permission: reqDoc.permission || null,
+                        artefactIds: reqDoc.artefactIds || [],
+                        reason: editReason,
+                    },
+                },
+            }
+        ).catch(() => {});
+
+        const baseSet = new Set(baselineHiTypes || []);
+        const incSet = new Set(doc.hiTypes || []);
+        await safeRecordAudit({
+            hospitalId,
+            patientId: doc.patientId || null,
+            patientModel: doc.patientModel || 'User',
+            action: 'CONSENT_EDITED',
+            consentRequestId: doc.consentRequestId || null,
+            consentId: doc.consentId,
+            outcome: 'SUCCESS',
+            reason: `Patient modified consent scope in PHR (${editReason})`,
+            metadata: {
+                version: doc.version || 2,
+                initialGrantEdit: !isRefetchEdit,
+                addedHiTypes: Array.from(incSet).filter((t) => !baseSet.has(t)),
+                removedHiTypes: Array.from(baseSet).filter((t) => !incSet.has(t)),
+                accessModeChanged,
+                dateRangeChanged,
+                dataEraseAtChanged,
+                frequencyChanged,
+            },
+        });
     }
 
     await safeRecordAudit({
@@ -1276,6 +1752,12 @@ async function onHealthInfoHiuRequest({ hiuId = null, body = {} } = {}) {
  * - Step 5: Pre-M3-E staging ONLY (decryptionStatus/status = 'STAGED_UNVERIFIED', NEVER 'RECEIVED'/'COMPLETED').
  */
 async function handleDataPush({ headers = {}, body = {}, correlationRequestId = null, _verifiedAuth = null } = {}) {
+    if (!m3Config.isM3Enabled()) {
+        throw createCallbackError('ABDM M3 HIU data-push endpoint is disabled in this environment', {
+            status: 503,
+            code: 'ABDM_M3_DISABLED',
+        });
+    }
     let verifiedAuth;
     if (_verifiedAuth && _verifiedAuth[DATA_PUSH_AUTH_SYMBOL] === true) {
         verifiedAuth = _verifiedAuth;
@@ -1657,10 +2139,15 @@ async function handleDataPush({ headers = {}, body = {}, correlationRequestId = 
     };
 }
 
+function clearDataPushJtiReplayCache() {
+    dataPushJtiReplayCache.clear();
+}
+
 module.exports = {
     extractSafeHiuId,
     assertHiuTenantConsistency,
     verifyDataPushBearerToken,
+    clearDataPushJtiReplayCache,
     onConsentInit,
     onConsentStatus,
     onConsentHiuNotify,
