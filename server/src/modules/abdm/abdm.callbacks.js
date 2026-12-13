@@ -24,6 +24,9 @@ const {
 // Suffix routing happens in abdm.inbox.processor.js.
 const ABDM_CALLBACK_PATH = /^\/(?:(?:api\/)?(?:(?:callbacks|hiecm)\/)?(?:v3\/|v0\.5\/|hip\/|hiu\/|user-initiated-linking\/|consent\/v3\/|data-flow\/|patient-share\/))/;
 const PATIENT_SHARE_CALLBACK_SUFFIX = /(?:\/patient\/share|\/patient-share\/v3\/share|\/patients\/profile\/share)$/i;
+// Official ABDM HIE-CM v3 async response callbacks (including /api/v3/patients/sms/on-notify)
+// may be sent by ABDM Gateway with REQUEST-ID, TIMESTAMP, X-HIP-ID and Bearer JWT while omitting X-CM-ID.
+const OPTIONAL_X_CM_ID_CALLBACK_PATH = /\/(?:patients\/sms\/on-notify|links\/context\/on-notify|token\/on-generate-token|hip\/v3\/links\/link\/token|on[-_]carecontext)$/i;
 
 // Ensure cluster rate-limiter configuration fails closed even if this module is mounted standalone
 validateAbdmRateLimiterConfig();
@@ -263,9 +266,30 @@ async function verifyAbdmCallback(req, res, next) {
     try {
         if (!config.isConfigured()) return deny(res, 503, 'ABDM is not configured on this server', reqMeta);
 
-        // 1. X-CM-ID is REQUIRED and must match
-        const cm = String(req.get('X-CM-ID') || '').trim().toLowerCase();
-        if (!cm || cm !== config.xCmId.toLowerCase()) return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
+        // 1. X-CM-ID validation (case-insensitive header lookup).
+        // If X-CM-ID is supplied on ANY callback, it MUST match config.xCmId strictly.
+        // Only verified HIE-CM v3 async response callbacks where ABDM omits X-CM-ID
+        // (e.g. /api/v3/patients/sms/on-notify) may omit X-CM-ID, and must still pass JWT/correlation checks.
+        const rawCmHeader = req.get('X-CM-ID');
+        const cmHeaderPresent = rawCmHeader !== undefined;
+        const cm = String(rawCmHeader || '').trim().toLowerCase();
+        const allowOmittedCmHeader = !cmHeaderPresent && OPTIONAL_X_CM_ID_CALLBACK_PATH.test(String(req.path || ''));
+        if (cmHeaderPresent) {
+            if (!cm || cm !== config.xCmId.toLowerCase()) {
+                return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
+            }
+        } else if (!allowOmittedCmHeader) {
+            return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
+        } else {
+            const hasCorrelationProof = Boolean(
+                String(req.get('X-HIP-ID') || '').trim() ||
+                (req.body && ((req.body.response && req.body.response.requestId) || (req.body.resp && req.body.resp.requestId)))
+            );
+            const hasAuthBearer = /^Bearer\s+\S+/i.test(String(req.get('Authorization') || ''));
+            if (!hasAuthBearer && !hasCorrelationProof) {
+                return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
+            }
+        }
 
         // 2. Cryptographic signature verification (JWKS or configured public key)
         const isProductionOrStaging =

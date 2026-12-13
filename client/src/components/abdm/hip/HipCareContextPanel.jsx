@@ -526,8 +526,9 @@ const HipCareContextPanel = ({
             } else if (res?.mocked) {
                 setTokenStatus((prev) => ({
                     ...(prev || {}),
-                    status: 'READY',
-                    isUsable: true,
+                    status: 'MOCKED',
+                    mocked: true,
+                    isUsable: false,
                     abhaAddress: res?.abhaAddress || prev?.abhaAddress || null,
                     requestId: res?.requestId || null,
                     issuedAt: res?.issuedAt || new Date().toISOString(),
@@ -854,7 +855,7 @@ const HipCareContextPanel = ({
                         type="button"
                         className="abdm-hip-btn abdm-hip-btn--secondary abdm-hip-btn--sm"
                         disabled={generatingToken}
-                        onClick={() => handleGenerateToken(Boolean(tokenIsUsable))}
+                        onClick={() => handleGenerateToken(Boolean(tokenIsUsable || tokenStatus?.mocked))}
                     >
                         {generatingToken
                             ? 'Requesting...'

@@ -824,6 +824,168 @@ async function runTest(id, description, fn) {
         assert.ok(viewer.buildSafeAttachmentHref({ data: Buffer.from('%PDF').toString('base64'), contentType: 'application/pdf' }).href.startsWith('data:application/pdf;base64,'));
     });
 
+    await runTest('GAP-M3-06', 'onConsentStatus imports Hospital cleanly & replacement PHR edit back to original HI types updates ConsentRequest without double-versioning', async () => {
+        const m3Gateway = require('../src/modules/abdm/m3/m3.gateway.service');
+        const m3CbSrc = fs.readFileSync(path.join(__dirname, '../src/modules/abdm/m3/m3.callback.service.js'), 'utf8');
+        assert.ok(/require\(['"].*hospital\.model['"]\)/.test(m3CbSrc), 'm3.callback.service must import Hospital model');
+
+        const hiuDashSrc = fs.readFileSync(path.join(__dirname, '../../client/src/components/abdm/m3/AbdmHiuDashboard.jsx'), 'utf8');
+        assert.ok(/patientAbhaAddress:\s*pat\.abhaAddress\s*\|\|\s*''/.test(hiuDashSrc), 'handleSelectPatientForConsent must never carry over prev patientAbhaAddress');
+
+        const viewerMod = await import(pathToFileURL(path.join(__dirname, '../../client/src/utils/m3FhirViewer.js')).href);
+        const stages = viewerMod.deriveSecurityStagesFallback({
+            hiDetail: { request: { transactionId: 'tx-sec-1', status: 'FAILED', receiptStatus: 'PERMANENT_FAILED' } },
+            auditEvents: [{ action: 'DATA_PUSH_REPLAY_REJECTED', outcome: 'FAILURE', correlation: { transactionId: 'tx-sec-1' } }],
+        });
+        assert.strictEqual(stages.find((s) => s.key === 'SENDER_AUTH').status, 'FAILED');
+        assert.strictEqual(stages.find((s) => s.key === 'RECEIPT_NOTIFICATION').status, 'FAILED');
+
+        const hospId = new mongoose.Types.ObjectId();
+        const patId = new mongoose.Types.ObjectId();
+        const reqOid = new mongoose.Types.ObjectId();
+        const origHospFindOne = Hospital.findOne;
+        const origReqFindOne = AbdmM3ConsentRequest.findOne;
+        const origReqFindOneAndUpdate = AbdmM3ConsentRequest.findOneAndUpdate;
+        const origReqUpdateOne = AbdmM3ConsentRequest.updateOne;
+        const origArtFindOne = AbdmM3ConsentArtefact.findOne;
+        const origArtFindOneAndUpdate = AbdmM3ConsentArtefact.findOneAndUpdate;
+        const origArtUpdateMany = AbdmM3ConsentArtefact.updateMany;
+        const origAuditCreate = AbdmM3AuditEvent.create;
+        const origFetch = m3Consent.fetchConsentArtefact;
+        const origOnNotify = m3Gateway.sendConsentHiuOnNotify;
+
+        try {
+            Hospital.findOne = () => ({ select: () => ({ lean: async () => ({ _id: hospId, abdm: { hiuId: 'IN0810041464' } }) }) });
+            AbdmM3AuditEvent.create = async (d) => d;
+            m3Consent.fetchConsentArtefact = async () => ({ skipped: true });
+            m3Gateway.sendConsentHiuOnNotify = async () => ({ status: 202 });
+
+            const reqDoc = {
+                _id: reqOid,
+                hospitalId: hospId,
+                clinicType: 'hospital',
+                patientId: patId,
+                patientModel: 'User',
+                patientAbhaAddress: 'patient@sbx',
+                hiuId: 'IN0810041464',
+                requestId: 'req-m3-edit-orig',
+                consentRequestId: 'cr-m3-edit-orig',
+                status: 'REQUESTED',
+                requestedHiTypes: ['Prescription', 'DiagnosticReport'],
+                hiTypes: ['Prescription', 'DiagnosticReport'],
+                requestedPermission: { accessMode: 'VIEW', dateRange: { from: new Date('2026-09-01T00:00:00Z'), to: new Date('2026-12-01T00:00:00Z') }, dataEraseAt: new Date(Date.now() + 86400000), frequency: { unit: 'HOUR', value: 1, repeats: 0 } },
+                permission: { accessMode: 'VIEW', dateRange: { from: new Date('2026-09-01T00:00:00Z'), to: new Date('2026-12-01T00:00:00Z') }, dataEraseAt: new Date(Date.now() + 86400000), frequency: { unit: 'HOUR', value: 1, repeats: 0 } },
+                artefactIds: [],
+                version: 1,
+                previousVersions: [],
+                save: async () => reqDoc,
+            };
+            const artStore = new Map();
+            const makeArtDoc = (data) => ({
+                ...data,
+                setRawArtefact(obj) { this.rawArtefactEncrypted = JSON.stringify(obj); },
+                save: async function () { artStore.set(this.consentId, this); return this; },
+            });
+
+            // 1. onConsentStatus GRANTED executes without ReferenceError: Hospital is not defined
+            AbdmM3ConsentRequest.findOne = async () => reqDoc;
+            AbdmM3ConsentArtefact.findOne = async (q) => (q && q.consentId ? (artStore.get(q.consentId) || null) : null);
+            AbdmM3ConsentArtefact.findOneAndUpdate = async (q, u) => {
+                const existing = artStore.get(q.consentId);
+                const merged = makeArtDoc({ ...(u.$setOnInsert || {}), ...(existing || {}), ...(u.$set || {}) });
+                artStore.set(q.consentId, merged);
+                return merged;
+            };
+            AbdmM3ConsentArtefact.updateMany = async () => ({ modifiedCount: 1 });
+            AbdmM3ConsentRequest.findOneAndUpdate = async (_q, u) => {
+                if (u.$set) Object.assign(reqDoc, u.$set);
+                if (u.$addToSet && u.$addToSet.artefactIds && u.$addToSet.artefactIds.$each) {
+                    reqDoc.artefactIds = [...new Set([...(reqDoc.artefactIds || []), ...u.$addToSet.artefactIds.$each])];
+                }
+                if (u.$inc && u.$inc.version) reqDoc.version = (reqDoc.version || 1) + u.$inc.version;
+                if (u.$push && u.$push.previousVersions) reqDoc.previousVersions.push(u.$push.previousVersions);
+                return reqDoc;
+            };
+            AbdmM3ConsentRequest.updateOne = async (_q, u) => {
+                if (u.$set) Object.assign(reqDoc, u.$set);
+                if (u.$inc && u.$inc.version) reqDoc.version = (reqDoc.version || 1) + u.$inc.version;
+                if (u.$push && u.$push.previousVersions) reqDoc.previousVersions.push(u.$push.previousVersions);
+                return { modifiedCount: 1 };
+            };
+
+            await m3Callbacks.onConsentStatus({
+                hiuId: 'IN0810041464',
+                body: {
+                    response: { requestId: 'status-req-1' },
+                    consentRequest: { id: 'cr-m3-edit-orig', status: 'GRANTED', consentArtefacts: [{ id: 'art-1' }] },
+                },
+            });
+            assert.strictEqual(reqDoc.status, 'GRANTED');
+            assert.ok(artStore.get('art-1'));
+
+            // Initial fetch narrows patient consent to [Prescription] (version 2)
+            await m3Callbacks.onConsentFetch({
+                hiuId: 'IN0810041464',
+                body: {
+                    response: { requestId: 'fetch-1' },
+                    consent: {
+                        status: 'GRANTED',
+                        consentDetail: {
+                            consentId: 'art-1',
+                            patient: { id: 'patient@sbx' },
+                            hip: { id: 'HIP-1', name: 'HIP 1' },
+                            hiu: { id: 'IN0810041464' },
+                            hiTypes: ['Prescription'],
+                            permission: reqDoc.requestedPermission,
+                        },
+                    },
+                },
+            });
+            assert.deepStrictEqual(reqDoc.hiTypes, ['Prescription']);
+            assert.strictEqual(reqDoc.version, 2);
+
+            // Replacement consent art-2 via hiu/notify + on-fetch restores [Prescription, DiagnosticReport]
+            await m3Callbacks.onConsentHiuNotify({
+                hiuId: 'IN0810041464',
+                body: {
+                    notification: { consentRequestId: 'cr-m3-edit-orig', status: 'GRANTED', consentArtefacts: [{ id: 'art-2' }] },
+                },
+            });
+            assert.strictEqual(reqDoc.version, 3);
+
+            await m3Callbacks.onConsentFetch({
+                hiuId: 'IN0810041464',
+                body: {
+                    response: { requestId: 'fetch-2' },
+                    consent: {
+                        status: 'GRANTED',
+                        consentDetail: {
+                            consentId: 'art-2',
+                            patient: { id: 'patient@sbx' },
+                            hip: { id: 'HIP-1', name: 'HIP 1' },
+                            hiu: { id: 'IN0810041464' },
+                            hiTypes: ['Prescription', 'DiagnosticReport'],
+                            permission: reqDoc.requestedPermission,
+                        },
+                    },
+                },
+            });
+            assert.deepStrictEqual(reqDoc.hiTypes, ['Prescription', 'DiagnosticReport']);
+            assert.strictEqual(reqDoc.version, 3, 'Replacement PHR edit must not double-increment ConsentRequest version');
+        } finally {
+            Hospital.findOne = origHospFindOne;
+            AbdmM3ConsentRequest.findOne = origReqFindOne;
+            AbdmM3ConsentRequest.findOneAndUpdate = origReqFindOneAndUpdate;
+            AbdmM3ConsentRequest.updateOne = origReqUpdateOne;
+            AbdmM3ConsentArtefact.findOne = origArtFindOne;
+            AbdmM3ConsentArtefact.findOneAndUpdate = origArtFindOneAndUpdate;
+            AbdmM3ConsentArtefact.updateMany = origArtUpdateMany;
+            AbdmM3AuditEvent.create = origAuditCreate;
+            m3Consent.fetchConsentArtefact = origFetch;
+            m3Gateway.sendConsentHiuOnNotify = origOnNotify;
+        }
+    });
+
     console.log('\n=====================================================================');
     console.log(` Demo Gap Fixes Summary: ${passed} PASS, ${failed} FAIL, 0 SKIPPED`);
     console.log('=====================================================================\n');

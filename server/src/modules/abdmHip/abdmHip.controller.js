@@ -409,8 +409,14 @@ function createAbdmHipController({
                 forceRefresh,
             });
 
+            const deliveryMode = result.mocked ? 'LOCAL_MOCK' : 'LIVE_GATEWAY';
+            const responseStatus = result.mocked
+                ? 'MOCK_ACCEPTED'
+                : (result.reused ? 'REUSED' : 'GATEWAY_ACCEPTED');
             return res.status(result.reused || result.mocked ? 200 : 202).json({
                 success: true,
+                deliveryMode,
+                responseStatus,
                 ...result,
             });
         } catch (err) {
@@ -442,12 +448,16 @@ function createAbdmHipController({
             if (result.mocked) {
                 return res.status(200).json({
                     success: true,
+                    deliveryMode: 'LOCAL_MOCK',
+                    responseStatus: 'MOCK_LINKED',
                     linkStatus: result.linkStatus || 'LINKED',
                     ...result,
                 });
             }
             return res.status(202).json({
                 success: true,
+                deliveryMode: 'LIVE_GATEWAY',
+                responseStatus: 'GATEWAY_ACCEPTED',
                 linkStatus: 'LINK_REQUESTED',
                 ...result,
             });

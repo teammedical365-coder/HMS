@@ -1106,9 +1106,12 @@ export function deriveSecurityStagesFallback({ hiDetail = null, auditEvents = []
     const relevantAudits = Array.isArray(auditEvents)
         ? auditEvents.filter((ev) => !txId || String(ev?.correlation?.transactionId || ev?.transactionId || '') === txId)
         : [];
-    const hasAudit = (actionName, outcome) => relevantAudits.some(
-        (ev) => ev?.action === actionName && (!outcome || ev?.outcome === outcome)
-    );
+    const hasAudit = (actionName, outcome) => {
+        const wanted = Array.isArray(actionName) ? actionName : [actionName];
+        return relevantAudits.some(
+            (ev) => wanted.includes(ev?.action) && (!outcome || ev?.outcome === outcome)
+        );
+    };
 
     const hasPages = Number(req.receivedPages || 0) > 0 || stagedPages.length > 0;
     const isCompleted = status === 'COMPLETED';
@@ -1125,7 +1128,7 @@ export function deriveSecurityStagesFallback({ hiDetail = null, auditEvents = []
         {
             key: 'SENDER_AUTH',
             label: 'Peer Sender JWT / JWKS Auth',
-            status: hasAudit('M3_DATA_PUSH_AUTH_FAILED', 'FAILURE')
+            status: hasAudit(['DATA_PUSH_REPLAY_REJECTED', 'DATA_PUSH_REJECTED', 'M3_DATA_PUSH_AUTH_FAILED'], 'FAILURE')
                 ? 'FAILED'
                 : (hasPages || isCompleted ? 'PASSED' : 'PENDING'),
             detail: hasPages || isCompleted ? 'Verified against trusted ABDM / peer JWKS' : 'Awaiting peer bearer JWT check',
@@ -1150,7 +1153,7 @@ export function deriveSecurityStagesFallback({ hiDetail = null, auditEvents = []
         {
             key: 'FIDELIUS_DECRYPTION',
             label: 'Fidelius ECDH + AES-GCM + MD5',
-            status: hasAudit('M3_DECRYPTION_FAILED', 'FAILURE') || req.failureCode?.includes('DECRYPT') || req.failureCode?.includes('CHECKSUM')
+            status: hasAudit(['DATA_PUSH_DECRYPTION_FAILED', 'M3_DECRYPTION_FAILED'], 'FAILURE') || req.failureCode?.includes('DECRYPT') || req.failureCode?.includes('CHECKSUM')
                 ? 'FAILED'
                 : (isCompleted || status === 'RECEIVED' ? 'PASSED' : 'PENDING'),
             detail: isCompleted || status === 'RECEIVED'
@@ -1177,7 +1180,7 @@ export function deriveSecurityStagesFallback({ hiDetail = null, auditEvents = []
             label: 'ABDM Receipt Notification',
             status: receiptStatus === 'SENT'
                 ? 'PASSED'
-                : (receiptStatus === 'FAILED_PERMANENT' ? 'FAILED' : (receiptStatus === 'PENDING_RETRY' ? 'RETRYING' : 'PENDING')),
+                : (receiptStatus === 'PERMANENT_FAILED' || receiptStatus === 'FAILED_PERMANENT' ? 'FAILED' : (receiptStatus === 'PENDING_RETRY' ? 'RETRYING' : 'PENDING')),
             detail: req.receiptSentAt
                 ? 'Gateway receipt acknowledged'
                 : (receiptStatus === 'PENDING_RETRY' ? 'Transient receipt failure; eligible for safe retry' : (req.receiptErrorCode || 'Not sent yet')),

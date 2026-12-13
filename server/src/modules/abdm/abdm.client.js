@@ -814,9 +814,16 @@ class AbdmClient {
 
     // ── HIP (M2) outbound ────────────────────────────────────────────────────
     async generateLinkToken({ hipId, abhaNumber, abhaAddress, name, gender, yearOfBirth }) {
+        const cleanAbha = abhaNumber ? String(abhaNumber).replace(/\D/g, '') : abhaNumber;
         const res = await this.call('post', `${config.gatewayBase}${config.paths.generateToken}`, {
             extraHeaders: { 'X-HIP-ID': hipId },
-            body: { abhaNumber, abhaAddress, name, gender, yearOfBirth },
+            body: {
+                abhaNumber: cleanAbha,
+                abhaAddress: abhaAddress ? String(abhaAddress).trim().toLowerCase() : abhaAddress,
+                name: name ? String(name).trim() : name,
+                gender: gender ? String(gender).trim().toUpperCase() : gender,
+                yearOfBirth: Number.isFinite(Number(yearOfBirth)) ? Math.trunc(Number(yearOfBirth)) : yearOfBirth,
+            },
         });
         return { requestId: res.requestId, status: res.status };
     }

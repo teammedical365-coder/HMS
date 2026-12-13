@@ -3334,4 +3334,371 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             else process.env.ABDM_ENV = savedAbdmEnv;
         }
     });
+
+    it('Fix 23: Problem A — generate-token & link/carecontext strip hyphens to 14-digit ABHA, validate inputs, extract Spring/ABDM 400s, and correlate callbacks', async () => {
+        const { validateGenerateTokenPayload, normalizeAbhaNumber14 } = hipConstants;
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const abdmClient = require('../../src/modules/abdm/abdm.client');
+        const fs = require('fs');
+        const path = require('path');
+
+        // 1. normalizeAbhaNumber14 accepts hyphenated & raw 14-digit inputs and strips hyphens
+        assert.equal(normalizeAbhaNumber14('91-2731-4703-6704'), '91273147036704');
+        assert.equal(normalizeAbhaNumber14('91273147036704'), '91273147036704');
+
+        // 2. Negative payload validations fail fast before Gateway dispatch
+        assert.throws(() => validateGenerateTokenPayload({ abhaNumber: '12345', abhaAddress: 'a@sbx', name: 'A', gender: 'M', yearOfBirth: 1990 }), /14 digits/);
+        assert.throws(() => validateGenerateTokenPayload({ abhaNumber: '91-2731-4703-6704', abhaAddress: 'bad-address', name: 'A', gender: 'M', yearOfBirth: 1990 }), /abhaAddress/);
+        assert.throws(() => validateGenerateTokenPayload({ abhaNumber: '91-2731-4703-6704', abhaAddress: 'a@sbx', name: 'A', gender: '', yearOfBirth: 1990 }), /gender/);
+        assert.throws(() => validateGenerateTokenPayload({ abhaNumber: '91-2731-4703-6704', abhaAddress: 'a@sbx', name: 'A', gender: 'M', yearOfBirth: 1800 }), /yearOfBirth/);
+
+        // 3. Outbound generateLinkToken & linkCareContexts normalize abhaNumber to 14-digit string (no hyphens), integer YOB, uppercase gender, and prefer abdm.abhaName
+        const patKycId = oid();
+        const kycModels = {
+            HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+            HipCareContext: createInMemoryMongooseModel(HipCareContext),
+            HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+        };
+        const kycResolver = createPatientResolver({
+            models: {
+                Hospital: createStaticModel([{ _id: hospA, name: 'Pacific Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN0810041464' } }]),
+                User: createStaticModel([{
+                    _id: patKycId,
+                    hospitalId: hospA,
+                    name: 'Mr. Local Alias',
+                    gender: 'male',
+                    dob: '1991-05-12',
+                    isActive: true,
+                    abdm: {
+                        isVerified: true,
+                        abhaNumber: '91-2731-4703-6704',
+                        abhaAddress: 'Manish.Kyc@sbx',
+                        abhaName: 'Manish Kumar',
+                        abhaGender: 'm',
+                        abhaYearOfBirth: '1991',
+                    },
+                }]),
+                ClinicPatient: createStaticModel([]),
+            },
+        });
+        const kycCalls = [];
+        let forceGateway400 = false;
+        const kycGw = new HipGatewayAdapter({
+            config: { env: 'sandbox', gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000, clientId: 'cid', clientSecret: 'csec', isConfigured: () => true },
+            tokenProvider: async () => 'sbx-jwt',
+            httpClient: async (reqCfg) => {
+                kycCalls.push(reqCfg);
+                if (forceGateway400) {
+                    const e = new Error('Request failed with status code 400');
+                    e.status = 400;
+                    e.response = { status: 400, data: { error: { code: 'ABDM-1410', message: 'Your ABHA Address is not KYC-verified' } } };
+                    throw e;
+                }
+                return { status: 202, data: { status: 'ACCEPTED' } };
+            },
+        });
+        const kycLinking = createHipLinkingService({
+            models: kycModels,
+            gateway: kycGw,
+            patientResolver: kycResolver,
+            config: { env: 'sandbox', xCmId: 'sbx', clientId: 'cid', clientSecret: 'csec', isConfigured: () => true },
+        });
+        const ctrl = createAbdmHipController({ linkingService: kycLinking, patientResolver: kycResolver, models: kycModels });
+
+        // First test HTTP 400 error persistence & surfacing
+        forceGateway400 = true;
+        const errOut = { statusCode: 200, body: null };
+        await ctrl.generateLinkToken({
+            effectiveHospitalId: String(hospA),
+            params: { patientId: String(patKycId) },
+            query: {},
+            body: { patientModel: 'User', forceRefresh: true },
+        }, { status(c) { errOut.statusCode = c; return this; }, json(p) { errOut.body = p; return errOut; } });
+        assert.equal(errOut.statusCode, 400);
+        assert.equal(errOut.body.abdmStatus, 400);
+        assert.equal(errOut.body.abdmError.error.code, 'ABDM-1410');
+        const failedTok = await kycModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: patKycId });
+        assert.equal(failedTok.status, 'FAILED');
+        assert.equal(failedTok.error.code, 'ABDM-1410');
+        assert.match(failedTok.error.message, /not KYC-verified/);
+
+        // Now test clean Gateway acceptance (202) + stripped 14-digit abhaNumber + callback READY
+        forceGateway400 = false;
+        kycCalls.length = 0;
+        const okOut = { statusCode: 200, body: null };
+        await ctrl.generateLinkToken({
+            effectiveHospitalId: String(hospA),
+            params: { patientId: String(patKycId) },
+            query: {},
+            body: { patientModel: 'User', forceRefresh: true },
+        }, { status(c) { okOut.statusCode = c; return this; }, json(p) { okOut.body = p; return okOut; } });
+        assert.equal(okOut.statusCode, 202);
+        assert.equal(okOut.body.deliveryMode, 'LIVE_GATEWAY');
+        assert.equal(okOut.body.responseStatus, 'GATEWAY_ACCEPTED');
+        assert.equal(kycCalls.length, 1);
+        assert.equal(kycCalls[0].url, 'https://dev.abdm.gov.in/api/hiecm/v3/token/generate-token');
+        assert.equal(kycCalls[0].headers['X-HIP-ID'], 'IN0810041464');
+        assert.equal(kycCalls[0].headers['X-CM-ID'], 'sbx');
+        assert.equal(kycCalls[0].data.abhaNumber, '91273147036704');
+        assert.equal(kycCalls[0].data.abhaAddress, 'manish.kyc@sbx');
+        assert.equal(kycCalls[0].data.name, 'Manish Kumar');
+        assert.equal(kycCalls[0].data.gender, 'M');
+        assert.strictEqual(kycCalls[0].data.yearOfBirth, 1991);
+
+        // Callback /on-generate-token failure vs success
+        const failCb = await kycLinking.handleOnGenerateToken({
+            hospitalId: hospA,
+            hipId: 'IN0810041464',
+            payload: { response: { requestId: okOut.body.requestId }, error: { code: '1051', message: 'Demographic mismatch' } },
+        });
+        assert.equal(failCb.status, 'FAILED');
+
+        const okOut2 = { statusCode: 200, body: null };
+        await ctrl.generateLinkToken({
+            effectiveHospitalId: String(hospA),
+            params: { patientId: String(patKycId) },
+            query: {},
+            body: { patientModel: 'User', forceRefresh: true },
+        }, { status(c) { okOut2.statusCode = c; return this; }, json(p) { okOut2.body = p; return okOut2; } });
+        const okCb = await kycLinking.handleOnGenerateToken({
+            hospitalId: hospA,
+            hipId: 'IN0810041464',
+            payload: { response: { requestId: okOut2.body.requestId }, linkToken: 'real-live-link-tok-999', abhaAddress: 'manish.kyc@sbx' },
+        });
+        assert.equal(okCb.status, 'READY');
+
+        // linkCareContexts ALSO strips hyphens from abhaNumber before sending
+        const { careContext: ccReal } = await kycLinking.createOrUpsertCareContext({
+            hospitalId: hospA,
+            patientId: patKycId,
+            hiType: 'OPConsultation',
+            sourceModel: 'Appointment',
+            sourceRecordId: 'real-appt-hyp-1',
+            display: 'OPD Visit',
+        });
+        const linkRes = await ctrl.linkPatientCareContexts({
+            effectiveHospitalId: String(hospA),
+            params: { patientId: String(patKycId) },
+            query: {},
+            body: { patientModel: 'User', careContextRefs: [ccReal.referenceNumber] },
+        }, { status(c) { this.statusCode = c; return this; }, json(p) { this.body = p; return this; } });
+        assert.equal(linkRes.statusCode, 202);
+        assert.equal(linkRes.body.deliveryMode, 'LIVE_GATEWAY');
+        assert.equal(kycCalls[kycCalls.length - 1].data.abhaNumber, '91273147036704');
+
+        // Also check abdmClient.generateLinkToken normalizes hyphenated abhaNumber
+        const origCall = abdmClient.call;
+        const clientCaptured = [];
+        try {
+            abdmClient.call = async (method, url, opts) => {
+                clientCaptured.push({ method, url, opts });
+                return { requestId: 'req-client-1', status: 202 };
+            };
+            await abdmClient.generateLinkToken({
+                hipId: 'IN0810041464',
+                abhaNumber: '91-2731-4703-6704',
+                abhaAddress: 'manish.kyc@sbx',
+                name: 'Manish Kumar',
+                gender: 'm',
+                yearOfBirth: '1991',
+            });
+            assert.equal(clientCaptured[0].opts.body.abhaNumber, '91273147036704');
+            assert.strictEqual(clientCaptured[0].opts.body.yearOfBirth, 1991);
+            assert.equal(clientCaptured[0].opts.body.gender, 'M');
+        } finally {
+            abdmClient.call = origCall;
+        }
+
+        // Mock frontend toast state never reports green 'READY'
+        const panelSrc = fs.readFileSync(path.join(__dirname, '../../../client/src/components/abdm/hip/HipCareContextPanel.jsx'), 'utf8');
+        assert.match(panelSrc, /status:\s*'MOCKED',\s*\r?\n\s*mocked:\s*true,\s*\r?\n\s*isUsable:\s*false/);
+    });
+
+    it('Fix 24: Problem B — SMS callback /api/v3/patients/sms/on-notify accepts verified JWT without X-CM-ID while rejecting wrong X-CM-ID & unauthenticated calls', async () => {
+        const express = require('express');
+        const crypto = require('crypto');
+        const axios = require('axios');
+        const jose = await import('jose');
+        const path = require('path');
+
+        const abdmConfig = require('../../src/modules/abdm/abdm.config');
+        const abdmCallbacks = require('../../src/modules/abdm/abdm.callbacks');
+        const AbdmInbox = require('../../src/models/abdmInbox.model');
+
+        const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            publicKeyEncoding: { type: 'spki', format: 'pem' },
+            privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        });
+        const { publicKey: attackerPub, privateKey: attackerPriv } = crypto.generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            publicKeyEncoding: { type: 'spki', format: 'pem' },
+            privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        });
+        void attackerPub;
+
+        const savedCfg = {
+            clientId: abdmConfig.clientId,
+            clientSecret: abdmConfig.clientSecret,
+            xCmId: abdmConfig.xCmId,
+            jwksUrl: abdmConfig.jwksUrl,
+            callbackPublicKey: abdmConfig.callbackPublicKey,
+            allowUnsignedCallbacks: abdmConfig.allowUnsignedCallbacks,
+            env: abdmConfig.env,
+        };
+        const origInboxCreate = AbdmInbox.create;
+        const inboxProc = require('../../src/modules/abdm/abdm.inbox.processor');
+        const origProcessInbox = inboxProc.processInbox;
+
+        let srv;
+        try {
+            abdmConfig.clientId = 'SBXID_087160';
+            abdmConfig.clientSecret = 'sbx_secret';
+            abdmConfig.xCmId = 'sbx';
+            abdmConfig.jwksUrl = '';
+            abdmConfig.callbackPublicKey = publicKey;
+            abdmConfig.allowUnsignedCallbacks = false;
+            abdmConfig.env = 'sandbox';
+
+            const seen = new Set();
+            AbdmInbox.create = async (doc) => {
+                const k = `${doc.requestId}:${doc.path}`;
+                if (seen.has(k)) { const e = new Error('dup'); e.code = 11000; throw e; }
+                seen.add(k);
+                return { _id: oid(), ...doc };
+            };
+            inboxProc.processInbox = async () => {};
+
+            const app = express();
+            app.use(express.json());
+            app.post(abdmCallbacks.ABDM_CALLBACK_PATH, abdmCallbacks.verifyAbdmCallback, abdmCallbacks.abdmCallbackHandler);
+            srv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+            const base = `http://127.0.0.1:${srv.address().port}`;
+            const nowIso = new Date().toISOString();
+
+            const privKeyObj = await jose.importPKCS8(privateKey, 'RS256');
+            const attackerPrivObj = await jose.importPKCS8(attackerPriv, 'RS256');
+            const validJwt = await new jose.SignJWT({ sub: 'abdm-gw' }).setProtectedHeader({ alg: 'RS256' }).setExpirationTime('5m').sign(privKeyObj);
+            const badJwt = await new jose.SignJWT({ sub: 'evil' }).setProtectedHeader({ alg: 'RS256' }).setExpirationTime('5m').sign(attackerPrivObj);
+
+            // 1. /api/v3/patients/sms/on-notify WITHOUT X-CM-ID + WITH valid Gateway JWT & X-HIP-ID -> 202 Accepted
+            const smsNoCmValidJwt = await axios.post(`${base}/api/v3/patients/sms/on-notify`, {
+                acknowledgement: { status: 'SUCCESS' },
+                response: { requestId: '11111111-1111-4111-8111-111111111111' },
+            }, {
+                headers: {
+                    'REQUEST-ID': '33333333-3333-4333-8333-333333333331',
+                    TIMESTAMP: nowIso,
+                    'X-HIP-ID': 'IN0810041464',
+                    Authorization: `Bearer ${validJwt}`,
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(smsNoCmValidJwt.status, 202);
+            assert.equal(smsNoCmValidJwt.data.status, 'ACK');
+
+            // 2. /api/v3/patients/sms/on-notify WITH case-insensitive x-cm-id: SBX -> 202 Accepted
+            const smsWithCm = await axios.post(`${base}/api/v3/patients/sms/on-notify`, {
+                acknowledgement: { status: 'SUCCESS' },
+                response: { requestId: '11111111-1111-4111-8111-111111111112' },
+            }, {
+                headers: {
+                    'x-cm-id': 'SBX',
+                    'REQUEST-ID': '33333333-3333-4333-8333-333333333332',
+                    TIMESTAMP: nowIso,
+                    Authorization: `Bearer ${validJwt}`,
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(smsWithCm.status, 202);
+
+            // 3. /api/v3/patients/sms/on-notify WITHOUT X-CM-ID + WITHOUT Bearer token -> REJECTED 401
+            const smsNoJwt = await axios.post(`${base}/api/v3/patients/sms/on-notify`, {
+                acknowledgement: { status: 'SUCCESS' },
+                response: { requestId: '11111111-1111-4111-8111-111111111113' },
+            }, {
+                headers: { 'REQUEST-ID': '33333333-3333-4333-8333-333333333333', TIMESTAMP: nowIso, 'X-HIP-ID': 'IN0810041464' },
+                validateStatus: () => true,
+            });
+            assert.equal(smsNoJwt.status, 401);
+
+            // 4. /api/v3/patients/sms/on-notify WITH invalid JWT signature -> REJECTED 401
+            const smsBadJwt = await axios.post(`${base}/api/v3/patients/sms/on-notify`, {
+                acknowledgement: { status: 'SUCCESS' },
+                response: { requestId: '11111111-1111-4111-8111-111111111114' },
+            }, {
+                headers: {
+                    'REQUEST-ID': '33333333-3333-4333-8333-333333333334',
+                    TIMESTAMP: nowIso,
+                    'X-HIP-ID': 'IN0810041464',
+                    Authorization: `Bearer ${badJwt}`,
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(smsBadJwt.status, 401);
+
+            // 5. Wrong X-CM-ID on sms/on-notify STILL rejected 401
+            const smsWrongCm = await axios.post(`${base}/api/v3/patients/sms/on-notify`, {
+                acknowledgement: { status: 'SUCCESS' },
+                response: { requestId: '11111111-1111-4111-8111-111111111115' },
+            }, {
+                headers: {
+                    'X-CM-ID': 'abdm',
+                    'REQUEST-ID': '33333333-3333-4333-8333-333333333335',
+                    TIMESTAMP: nowIso,
+                    Authorization: `Bearer ${validJwt}`,
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(smsWrongCm.status, 401);
+
+            // 6. Missing X-CM-ID on non-exempt route (/v3/consent/hip/notify) STILL rejected 401 even with valid JWT
+            const consentNoCm = await axios.post(`${base}/v3/consent/hip/notify`, {
+                notification: {},
+            }, {
+                headers: {
+                    'REQUEST-ID': '33333333-3333-4333-8333-333333333336',
+                    TIMESTAMP: nowIso,
+                    Authorization: `Bearer ${validJwt}`,
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(consentNoCm.status, 401);
+
+            // 7. handleOnSmsNotify treats empty error: {} + acknowledgement.status: 'SUCCESS' as ACKNOWLEDGED
+            const localSmsModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+            const reqSmsId = '44444444-4444-4444-8444-444444444444';
+            await localSmsModels.HipSmsNotification.create({
+                hospitalId: hospA,
+                hipId: 'HFR-APOLLO-01',
+                patientId: userA,
+                patientModel: 'User',
+                phoneNoMasked: '******3210',
+                requestId: reqSmsId,
+                status: 'REQUESTED',
+            });
+            const smsLinking = createHipLinkingService({ models: localSmsModels, gateway, patientResolver });
+            const cbAck = await smsLinking.handleOnSmsNotify({
+                hospitalId: hospA,
+                payload: { response: { requestId: reqSmsId }, acknowledgement: { status: 'SUCCESS' }, error: {} },
+            });
+            assert.equal(cbAck.result, 'ACKNOWLEDGED');
+            void path;
+        } finally {
+            if (srv) await new Promise((r) => srv.close(r));
+            AbdmInbox.create = origInboxCreate;
+            inboxProc.processInbox = origProcessInbox;
+            abdmConfig.clientId = savedCfg.clientId;
+            abdmConfig.clientSecret = savedCfg.clientSecret;
+            abdmConfig.xCmId = savedCfg.xCmId;
+            abdmConfig.jwksUrl = savedCfg.jwksUrl;
+            abdmConfig.callbackPublicKey = savedCfg.callbackPublicKey;
+            abdmConfig.allowUnsignedCallbacks = savedCfg.allowUnsignedCallbacks;
+            abdmConfig.env = savedCfg.env;
+        }
+    });
 });

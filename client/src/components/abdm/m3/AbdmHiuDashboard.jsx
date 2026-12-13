@@ -897,7 +897,7 @@ const AbdmHiuDashboard = ({
         setConsentForm((prev) => ({
             ...prev,
             patientId: String(pat._id),
-            patientAbhaAddress: pat.abhaAddress || prev.patientAbhaAddress || '',
+            patientAbhaAddress: pat.abhaAddress || '',
         }));
         setShowCreateForm(true);
         setActiveTab('consents');

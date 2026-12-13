@@ -114,7 +114,7 @@ function normalizePatientRecord(doc, { hospitalId, patientModel }) {
         patientModel,
         hospitalId: String(hospitalId),
         patientReference: doc.patientUid || doc.uhid || doc.patientId || String(doc._id),
-        name: doc.name || '',
+        name: (abdm.abhaName && String(abdm.abhaName).trim()) || String(doc.name || '').trim(),
         gender: normalizeGender(abdm.abhaGender || doc.gender),
         yearOfBirth: extractYearOfBirth(dobRaw, abdm.abhaYearOfBirth, doc.age),
         dob: dobRaw,

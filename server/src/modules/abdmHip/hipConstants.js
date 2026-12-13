@@ -163,6 +163,11 @@ function validateCareContextGroup(group) {
     return true;
 }
 
+function normalizeAbhaNumber14(abhaNumber) {
+    validateAbhaNumberField(abhaNumber);
+    return String(abhaNumber).replace(/\D/g, '');
+}
+
 function validateAbhaNumberField(abhaNumber) {
     if (abhaNumber === undefined || abhaNumber === null || abhaNumber === '') {
         throw new Error("'abhaNumber' is required");
@@ -295,6 +300,7 @@ module.exports = {
     formatAbdmTimestamp,
     buildGatewayHeaders,
     validateCareContextGroup,
+    normalizeAbhaNumber14,
     validateGenerateTokenPayload,
     validateLinkCareContextPayload,
     sanitizeAbdmText,

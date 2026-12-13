@@ -18,6 +18,7 @@ const AbdmM3HealthInfoRequest = require('../../../models/abdmM3HealthInfoRequest
 const AbdmM3DataPushTxn = require('../../../models/abdmM3DataPushTxn.model');
 const AbdmM3RetrievedRecord = require('../../../models/abdmM3RetrievedRecord.model');
 const AbdmM3AuditEvent = require('../../../models/abdmM3AuditEvent.model');
+const Hospital = require('../../../models/hospital.model');
 const abdmClient = require('../abdm.client');
 const abdmRedisStore = require('../abdm.redisStore');
 const m3Config = require('./m3.config');
@@ -567,7 +568,7 @@ async function onConsentInit({ hiuId = null, body = {} } = {}) {
                         lastGatewayCallbackAt: now,
                     },
                 },
-                { new: true }
+                { new: true, runValidators: true }
             );
             if (updated) reqDoc = updated;
         } else {
@@ -594,7 +595,7 @@ async function onConsentInit({ hiuId = null, body = {} } = {}) {
                 status: { $in: m3Validation.getAllowedPredecessorsForConsentStatus('REQUESTED') },
             },
             { $set: setFields },
-            { new: true }
+            { new: true, runValidators: true }
         );
         if (updated) {
             reqDoc = updated;
@@ -673,7 +674,7 @@ async function onConsentStatus({ hiuId = null, body = {} } = {}) {
                         lastGatewayCallbackAt: now,
                     },
                 },
-                { new: true }
+                { new: true, runValidators: true }
             );
             if (updated) reqDoc = updated;
         } else {
@@ -711,7 +712,7 @@ async function onConsentStatus({ hiuId = null, body = {} } = {}) {
                     ...updateDoc,
                     $set: { ...updateDoc.$set, status: nextStatus },
                 },
-                { new: true }
+                { new: true, runValidators: true }
             );
             if (updated) {
                 reqDoc = updated;
@@ -1029,7 +1030,7 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
                         ...updateReq,
                         $set: terminalSet,
                     },
-                    { new: true }
+                    { new: true, runValidators: true }
                 );
                 if (updated) {
                     reqDoc = updated;
@@ -1050,7 +1051,7 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
                 const updated = await AbdmM3ConsentRequest.findOneAndUpdate(
                     { _id: reqDoc._id, hospitalId },
                     updateReq,
-                    { new: true }
+                    { new: true, runValidators: true }
                 );
                 if (updated) {
                     reqDoc = updated;
@@ -1118,7 +1119,6 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
                                 $set: {
                                     status: 'GRANTED',
                                     revokedAt: null,
-                                    grantedAt: now,
                                     lastNotifiedAt: now,
                                 },
                                 $setOnInsert: {
@@ -1129,6 +1129,7 @@ async function onConsentHiuNotify({ hiuId = null, requestId = null, body = {}, a
                                     consentRequestRef: reqDoc._id,
                                     consentRequestId: reqDoc.consentRequestId || consentRequestId,
                                     consentId: cId,
+                                    grantedAt: now,
                                     patientAbhaAddress: reqDoc.patientAbhaAddress,
                                     hiu: { id: reqDoc.hiuId },
                                     purpose: reqDoc.purpose,
@@ -1430,18 +1431,33 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
         return true;
     };
     const isRefetchEdit = Boolean(artefact && artefact.fetchedAt);
-    const baselineHiTypes = isRefetchEdit
-        ? (Array.isArray(doc.hiTypes) ? doc.hiTypes : [])
+    const hasPostGrantReplacement = Boolean(
+        !isRefetchEdit &&
+        reqDoc &&
+        reqDoc.status === 'GRANTED' &&
+        Array.isArray(reqDoc.artefactIds) &&
+        reqDoc.artefactIds.length > 0 &&
+        Array.isArray(reqDoc.previousVersions) &&
+        reqDoc.previousVersions.some((pv) => pv && pv.reason === 'PHR_CONSENT_MODIFIED_NOTIFY')
+    );
+    const baselineHiTypes = (isRefetchEdit || hasPostGrantReplacement)
+        ? (Array.isArray(reqDoc && reqDoc.hiTypes) && reqDoc.hiTypes.length > 0
+            ? reqDoc.hiTypes
+            : (Array.isArray(doc.hiTypes) ? doc.hiTypes : []))
         : (Array.isArray(reqDoc && reqDoc.requestedHiTypes) && reqDoc.requestedHiTypes.length > 0
             ? reqDoc.requestedHiTypes
             : (Array.isArray(reqDoc && reqDoc.hiTypes) && reqDoc.hiTypes.length > 0
                 ? reqDoc.hiTypes
                 : (Array.isArray(doc.hiTypes) ? doc.hiTypes : [])));
-    const baselinePermission = isRefetchEdit
-        ? (doc.permission || null)
+    const baselinePermission = (isRefetchEdit || hasPostGrantReplacement)
+        ? ((reqDoc && reqDoc.permission) || doc.permission || null)
         : ((reqDoc && (reqDoc.requestedPermission || reqDoc.permission)) || doc.permission || null);
 
-    const incomingHiTypes = Array.isArray(detail.hiTypes) ? detail.hiTypes : baselineHiTypes;
+    const allowedHiTypesSet = new Set(Array.isArray(m3Validation.ALL_HI_TYPES) ? m3Validation.ALL_HI_TYPES : []);
+    const sanitizedIncomingHiTypes = Array.isArray(detail.hiTypes)
+        ? [...new Set(detail.hiTypes.map((ht) => String(ht || '').trim()).filter((ht) => allowedHiTypesSet.has(ht)))]
+        : [];
+    const incomingHiTypes = sanitizedIncomingHiTypes.length > 0 ? sanitizedIncomingHiTypes : baselineHiTypes;
     const baseFrom = baselinePermission && baselinePermission.dateRange && baselinePermission.dateRange.from ? new Date(baselinePermission.dateRange.from).getTime() : null;
     const baseTo = baselinePermission && baselinePermission.dateRange && baselinePermission.dateRange.to ? new Date(baselinePermission.dateRange.to).getTime() : null;
     const baseErase = baselinePermission && baselinePermission.dataEraseAt ? new Date(baselinePermission.dataEraseAt).getTime() : null;
@@ -1495,7 +1511,7 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
             name: trimOrNull(detail.hip.name, 160),
         };
     }
-    if (Array.isArray(detail.hiTypes) && detail.hiTypes.length > 0) doc.hiTypes = detail.hiTypes;
+    if (sanitizedIncomingHiTypes.length > 0) doc.hiTypes = sanitizedIncomingHiTypes;
     if (Array.isArray(detail.careContexts)) {
         doc.careContexts = detail.careContexts.map((cc) => ({
             patientReference: trimOrNull(cc && cc.patientReference, 128),
@@ -1553,7 +1569,7 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
                     fetchedAt: doc.fetchedAt,
                 },
             },
-            { new: true }
+            { new: true, runValidators: true }
         );
         if (guardedUpdate) {
             doc.status = guardedUpdate.status;
@@ -1599,29 +1615,33 @@ async function onConsentFetch({ hiuId = null, body = {} } = {}) {
             ? reqDoc.requestedHiTypes
             : (reqDoc.hiTypes || []);
         const preserveRequestedPerm = reqDoc.requestedPermission || reqDoc.permission || null;
+        const reqUpdateQuery = {
+            $set: {
+                hiTypes: doc.hiTypes,
+                permission: doc.permission,
+                requestedHiTypes: preserveRequestedHiTypes,
+                requestedPermission: preserveRequestedPerm,
+                lastGatewayCallbackAt: nowFetch,
+            },
+        };
+        if (!hasPostGrantReplacement) {
+            reqUpdateQuery.$inc = { version: 1 };
+            reqUpdateQuery.$push = {
+                previousVersions: {
+                    version: reqDoc.version || 1,
+                    modifiedAt: nowFetch,
+                    status: reqDoc.status,
+                    hiTypes: reqDoc.hiTypes || [],
+                    permission: reqDoc.permission || null,
+                    artefactIds: reqDoc.artefactIds || [],
+                    reason: editReason,
+                },
+            };
+        }
         await AbdmM3ConsentRequest.updateOne(
             { _id: reqDoc._id, hospitalId, status: { $nin: ['REVOKED', 'EXPIRED', 'DENIED'] } },
-            {
-                $set: {
-                    hiTypes: doc.hiTypes,
-                    permission: doc.permission,
-                    requestedHiTypes: preserveRequestedHiTypes,
-                    requestedPermission: preserveRequestedPerm,
-                    lastGatewayCallbackAt: nowFetch,
-                },
-                $inc: { version: 1 },
-                $push: {
-                    previousVersions: {
-                        version: reqDoc.version || 1,
-                        modifiedAt: nowFetch,
-                        status: reqDoc.status,
-                        hiTypes: reqDoc.hiTypes || [],
-                        permission: reqDoc.permission || null,
-                        artefactIds: reqDoc.artefactIds || [],
-                        reason: editReason,
-                    },
-                },
-            }
+            reqUpdateQuery,
+            { runValidators: true }
         ).catch(() => {});
 
         const baseSet = new Set(baselineHiTypes || []);

@@ -15,6 +15,7 @@ const defaultPatientResolver = require('./hipPatientResolver.service');
 const {
     HI_TYPES,
     formatAbdmTimestamp,
+    normalizeAbhaNumber14,
     validateGenerateTokenPayload,
     validateLinkCareContextPayload,
     sanitizeAbdmText,
@@ -395,11 +396,11 @@ function createHipLinkingService({
         }
 
         const tokenPayload = {
-            abhaNumber: patient.abhaNumber,
-            abhaAddress: patient.abhaAddress,
-            name: patient.name,
-            gender: patient.gender,
-            yearOfBirth: patient.yearOfBirth,
+            abhaNumber: patient.abhaNumber ? normalizeAbhaNumber14(patient.abhaNumber) : patient.abhaNumber,
+            abhaAddress: String(patient.abhaAddress || '').trim().toLowerCase(),
+            name: String(patient.name || '').trim(),
+            gender: String(patient.gender || '').trim().toUpperCase(),
+            yearOfBirth: Number.isFinite(Number(patient.yearOfBirth)) ? Math.trunc(Number(patient.yearOfBirth)) : patient.yearOfBirth,
         };
         validateGenerateTokenPayload(tokenPayload);
 
@@ -699,8 +700,8 @@ function createHipLinkingService({
 
         const patientGroups = groupCareContextsByHiType(contexts, patient.patientReference, patient.name);
         const body = {
-            abhaNumber: patient.abhaNumber,
-            abhaAddress: patient.abhaAddress,
+            abhaNumber: patient.abhaNumber ? normalizeAbhaNumber14(patient.abhaNumber) : patient.abhaNumber,
+            abhaAddress: String(patient.abhaAddress || '').trim().toLowerCase(),
             patient: patientGroups,
         };
         validateLinkCareContextPayload(body);
@@ -1042,7 +1043,14 @@ function createHipLinkingService({
             return { handled: true, result: 'NO_MATCHING_CONTEXT' };
         }
 
-        const errObj = body.error || null;
+        const rawErr = body.error || null;
+        const hasErrObj = Boolean(
+            rawErr && (
+                typeof rawErr === 'string'
+                || (typeof rawErr === 'object' && (rawErr.code !== undefined && rawErr.code !== null || rawErr.message))
+            )
+        );
+        const errObj = hasErrObj ? (typeof rawErr === 'string' ? { message: rawErr } : rawErr) : null;
         const statusText = String(
             (body.acknowledgement && body.acknowledgement.status) || body.status || ''
         ).trim();
@@ -1300,7 +1308,14 @@ function createHipLinkingService({
             return { handled: true, result: 'NO_MATCHING_NOTIFICATION' };
         }
 
-        const errObj = body.error || null;
+        const rawErr = body.error || null;
+        const hasErrObj = Boolean(
+            rawErr && (
+                typeof rawErr === 'string'
+                || (typeof rawErr === 'object' && (rawErr.code !== undefined && rawErr.code !== null || rawErr.message))
+            )
+        );
+        const errObj = hasErrObj ? (typeof rawErr === 'string' ? { message: rawErr } : rawErr) : null;
         const statusText = String(
             (body.acknowledgement && body.acknowledgement.status) || body.status || ''
         ).trim();
