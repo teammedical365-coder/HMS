@@ -44,7 +44,17 @@ function isPlatformAdmin(user) {
 
 function resolveHttpErrorStatus(err) {
     const raw = (err && (err.status || err.statusCode)) || 500;
-    if (err && (err.code === 'LINK_TOKEN_REQUIRED' || err.code === 'CARE_CONTEXT_NOT_LINKED' || err.code === 'SMS_NOTIFY_DUPLICATE')) return 409;
+    if (
+        err && (
+            err.code === 'LINK_TOKEN_REQUIRED' ||
+            err.code === 'LINK_TOKEN_PENDING' ||
+            err.code === 'ABDM-1092' ||
+            err.code === 'CARE_CONTEXT_NOT_LINKED' ||
+            err.code === 'SMS_NOTIFY_DUPLICATE'
+        )
+    ) {
+        return 409;
+    }
     if (err && err.abdmDiagnostics && raw === 401) return 502;
     const d = err && err.response && err.response.data;
     const upstreamCode = String(
@@ -52,6 +62,9 @@ function resolveHttpErrorStatus(err) {
         (err && err.abdmCode) ||
         ''
     ).toUpperCase().trim();
+    if (upstreamCode === 'ABDM-1092') {
+        return 409;
+    }
     if (upstreamCode === 'ABDM-9999' || upstreamCode === 'ABDM-1024') {
         return 502;
     }
@@ -299,21 +312,38 @@ function createAbdmHipController({
                 (typeof tokenDoc.isUsable === 'function' ? tokenDoc.isUsable() : false)
             );
             const simulatedInLiveMode = Boolean(!allowMockToken && persistedMockToken);
+            const isExpiredReady = Boolean(
+                !simulatedInLiveMode &&
+                tokenDoc.status === 'READY' &&
+                tokenDoc.expiresAt &&
+                new Date(tokenDoc.expiresAt).getTime() <= Date.now()
+            );
+            const resolvedStatus = simulatedInLiveMode
+                ? 'MOCKED'
+                : (isExpiredReady ? 'EXPIRED' : (tokenDoc.status || 'NOT_REQUESTED'));
+
+            const responseData = {
+                status: resolvedStatus,
+                isUsable: !isExpiredReady && (realUsable || mockUsable),
+                mocked: persistedMockToken || undefined,
+                abhaAddress: tokenDoc.abhaAddress || null,
+                requestId: tokenDoc.requestId || null,
+                issuedAt: tokenDoc.issuedAt || null,
+                expiresAt: tokenDoc.expiresAt || null,
+                lastUsedAt: tokenDoc.lastUsedAt || null,
+                revokedAt: tokenDoc.revokedAt || null,
+                error: tokenDoc.error || null,
+            };
+            if (resolvedStatus === 'PENDING' && tokenDoc.ambiguousTimeout) {
+                responseData.ambiguousTimeout = true;
+                if (tokenDoc.activeRequestStartedAt) {
+                    responseData.pendingSince = tokenDoc.activeRequestStartedAt;
+                }
+            }
 
             return res.json({
                 success: true,
-                data: {
-                    status: simulatedInLiveMode ? 'MOCKED' : (tokenDoc.status || 'NOT_REQUESTED'),
-                    isUsable: realUsable || mockUsable,
-                    mocked: persistedMockToken || undefined,
-                    abhaAddress: tokenDoc.abhaAddress || null,
-                    requestId: tokenDoc.requestId || null,
-                    issuedAt: tokenDoc.issuedAt || null,
-                    expiresAt: tokenDoc.expiresAt || null,
-                    lastUsedAt: tokenDoc.lastUsedAt || null,
-                    revokedAt: tokenDoc.revokedAt || null,
-                    error: tokenDoc.error || null,
-                },
+                data: responseData,
             });
         } catch (err) {
             return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
@@ -349,16 +379,19 @@ function createAbdmHipController({
 
         const httpStatus = resolveHttpErrorStatus(err);
         const includeSmsMeta = contextLabel === 'sms-notify';
-        const preserveLegacyTokenShape = contextLabel === 'link-token/generate';
         const { abdmCode: extractedAbdmCode, message: extractedMsg } = extractGatewayErrorDetails(err);
+        const effectiveAbdmCode = (err && err.abdmCode)
+            || (extractedAbdmCode && /^ABDM-/.test(extractedAbdmCode) ? extractedAbdmCode : null);
+        const isLinkTokenConflict = contextLabel === 'link-token/generate' && Boolean(
+            err && (err.code === 'LINK_TOKEN_PENDING' || err.code === 'ABDM-1092' || effectiveAbdmCode === 'ABDM-1092')
+        );
+        const preserveLegacyTokenShape = contextLabel === 'link-token/generate' && !isLinkTokenConflict;
         const rawMsg = err && err.message ? String(err.message).trim() : '';
         const cleanMsg = preserveLegacyTokenShape
             ? err.message
             : ((rawMsg && !/^Request failed with status code \d+$/i.test(rawMsg))
                 ? rawMsg
                 : (extractedMsg || rawMsg || `ABDM ${contextLabel || 'HIP'} gateway request failed`));
-        const effectiveAbdmCode = (err && err.abdmCode)
-            || (extractedAbdmCode && /^ABDM-/.test(extractedAbdmCode) ? extractedAbdmCode : null);
 
         const errorBody = {
             success: false,
@@ -374,7 +407,7 @@ function createAbdmHipController({
                 errorBody.hint = err.diagnosticHint || err.hint;
             }
         }
-        if (includeSmsMeta) {
+        if (includeSmsMeta || isLinkTokenConflict) {
             errorBody.responseStatus = (err && err.responseStatus)
                 || (httpStatus === 409 ? 'CONFLICT'
                     : (err && (err.response || err.abdmDiagnostics || effectiveAbdmCode))
@@ -384,7 +417,10 @@ function createAbdmHipController({
             if (err && err.conflictReason) errorBody.conflictReason = err.conflictReason;
             if (err && Number.isFinite(err.retryAfterSeconds)) errorBody.retryAfterSeconds = err.retryAfterSeconds;
             if (err && err.existingRequestId) errorBody.existingRequestId = err.existingRequestId;
+            if (err && err.requestId) errorBody.requestId = err.requestId;
             if (err && err.existingStatus) errorBody.existingStatus = err.existingStatus;
+            if (err && err.pendingSince) errorBody.pendingSince = err.pendingSince;
+            if (err && err.ambiguousTimeout) errorBody.ambiguousTimeout = true;
         }
         const abdmStatus = err?.response?.status ?? (err?.abdmDiagnostics ? err.status : undefined);
         const abdmError = err?.response?.data ?? err?.abdmDetails;

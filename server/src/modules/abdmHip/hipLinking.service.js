@@ -33,6 +33,116 @@ const HI_TYPE_PREFIX = Object.freeze({
     Invoice: 'INV',
 });
 
+const DEFAULT_LINK_TOKEN_PENDING_WINDOW_MS =
+    Number(process.env.ABDM_LINK_TOKEN_PENDING_TTL_MS) > 0
+        ? Number(process.env.ABDM_LINK_TOKEN_PENDING_TTL_MS)
+        : 2 * 60 * 1000;
+const MAX_PENDING_REQUEST_ID_HISTORY = 10;
+
+function appendPendingRequestId(existingList, requestIds = []) {
+    const out = [];
+    const seen = new Set();
+    const sources = [
+        ...(Array.isArray(existingList) ? existingList : []),
+        ...(Array.isArray(requestIds) ? requestIds : [requestIds]),
+    ];
+    for (const raw of sources) {
+        const clean = raw ? String(raw).trim() : '';
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+    }
+    if (out.length > MAX_PENDING_REQUEST_ID_HISTORY) {
+        return out.slice(out.length - MAX_PENDING_REQUEST_ID_HISTORY);
+    }
+    return out;
+}
+
+function maskAbhaAddressForLog(rawAbhaAddress) {
+    const str = String(rawAbhaAddress || '').trim();
+    if (!str) return null;
+    const atIdx = str.indexOf('@');
+    if (atIdx <= 0) return '[REDACTED]';
+    const local = str.slice(0, atIdx);
+    const domain = str.slice(atIdx);
+    return `${local.slice(0, Math.min(2, local.length))}***${domain}`;
+}
+
+function isAmbiguousGatewayTimeoutError(err) {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase().trim();
+    const httpStatus = (err.response && err.response.status) || err.status || null;
+    if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT') {
+        return true;
+    }
+    if (httpStatus === 504) {
+        return true;
+    }
+    // 503 with explicit message (e.g. Fix 5 ABDM Sandbox 503) is deterministic failure unless timeout phrasing
+    const msg = String(err.message || '');
+    if (httpStatus !== 400 && httpStatus !== 401 && httpStatus !== 403 && httpStatus !== 404 && httpStatus !== 422 && httpStatus !== 503) {
+        if (/\b(?:timeout|timed out)\b/i.test(msg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isDuplicateLinkTokenError({ abdmCode, message } = {}) {
+    if (String(abdmCode || '').toUpperCase().trim() === 'ABDM-1092') return true;
+    return /duplicate\s+link\s+token/i.test(String(message || ''));
+}
+
+function getPendingStartedMs(doc) {
+    if (!doc) return NaN;
+    const raw = doc.activeRequestStartedAt || doc.lastRequestAttemptAt || doc.updatedAt || doc.createdAt;
+    if (!raw) return NaN;
+    return new Date(raw).getTime();
+}
+
+function isPendingDocActive(doc, windowMs = DEFAULT_LINK_TOKEN_PENDING_WINDOW_MS, nowMs = Date.now()) {
+    if (!doc || doc.status !== 'PENDING') return false;
+    if (typeof doc.isPendingActive === 'function') {
+        return doc.isPendingActive(windowMs, nowMs);
+    }
+    const startedMs = getPendingStartedMs(doc);
+    if (Number.isNaN(startedMs)) return true;
+    const elapsed = nowMs - startedMs;
+    return elapsed >= 0 && elapsed < windowMs;
+}
+
+function isTokenDocUsable(doc, { allowMockToken = false } = {}) {
+    if (!doc || doc.status !== 'READY') return false;
+    const persistedMock = isMockPersistedLinkToken(doc);
+    if (!allowMockToken && persistedMock) return false;
+    const notExpired = !doc.expiresAt || new Date(doc.expiresAt).getTime() > Date.now();
+    if (!notExpired) return false;
+    if (allowMockToken && persistedMock && doc.tokenHash) return true;
+    if (typeof doc.isUsable === 'function') return doc.isUsable();
+    return Boolean(doc.tokenEncrypted);
+}
+
+function buildPendingConflictError(pendingDoc, windowMs = DEFAULT_LINK_TOKEN_PENDING_WINDOW_MS) {
+    const startedMs = getPendingStartedMs(pendingDoc);
+    const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
+    const remainingMs = Math.max(1000, windowMs - elapsedMs);
+    const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+    const ambiguous = Boolean(pendingDoc && pendingDoc.ambiguousTimeout);
+    const msg = ambiguous
+        ? `Previous link token request timed out awaiting Gateway confirmation and may still be processing on ABDM (retry in ${retryAfterSeconds}s). Refresh status instead of re-sending to avoid ABDM-1092.`
+        : `A 6-month link token request is already pending ABDM Gateway callback (retry in ${retryAfterSeconds}s).`;
+    const err = createServiceError(msg, 409, 'LINK_TOKEN_PENDING');
+    err.responseStatus = 'CONFLICT';
+    err.conflictReason = ambiguous ? 'LINK_TOKEN_AMBIGUOUS_TIMEOUT' : 'LINK_TOKEN_PENDING';
+    err.requestId = (pendingDoc && pendingDoc.requestId) || null;
+    err.existingRequestId = (pendingDoc && pendingDoc.requestId) || null;
+    err.existingStatus = 'PENDING';
+    err.pendingSince = Number.isFinite(startedMs) ? new Date(startedMs).toISOString() : null;
+    err.retryAfterSeconds = retryAfterSeconds;
+    err.ambiguousTimeout = ambiguous;
+    return err;
+}
+
 function createServiceError(message, status = 400, code = 'ABDM_HIP_ERROR') {
     const err = new Error(message);
     err.status = status;
@@ -227,10 +337,44 @@ function createHipLinkingService({
 } = {}) {
     let cachedModels = null;
     const inFlightSmsKeys = new Set();
+    const inFlightLinkTokenRequests = new Map();
     const getModels = () => {
         if (models) return models;
         if (!cachedModels) cachedModels = getDefaultModels();
         return cachedModels;
+    };
+
+    const resolvePendingWindowMs = () => (
+        config && Number.isFinite(Number(config.linkTokenPendingTtlMs)) && Number(config.linkTokenPendingTtlMs) > 0
+            ? Number(config.linkTokenPendingTtlMs)
+            : DEFAULT_LINK_TOKEN_PENDING_WINDOW_MS
+    );
+
+    const acquireInFlightLinkTokenLock = (keys, entry) => {
+        const cleanKeys = keys.filter(Boolean);
+        for (const k of cleanKeys) {
+            const active = inFlightLinkTokenRequests.get(k);
+            if (active) {
+                throw buildPendingConflictError(
+                    {
+                        requestId: active.requestId || null,
+                        activeRequestStartedAt: active.startedAt,
+                        ambiguousTimeout: false,
+                    },
+                    resolvePendingWindowMs()
+                );
+            }
+        }
+        for (const k of cleanKeys) {
+            inFlightLinkTokenRequests.set(k, entry);
+        }
+        return () => {
+            for (const k of cleanKeys) {
+                if (inFlightLinkTokenRequests.get(k) === entry) {
+                    inFlightLinkTokenRequests.delete(k);
+                }
+            }
+        };
     };
 
     /**
@@ -359,45 +503,38 @@ function createHipLinkingService({
         }
 
         const { HipLinkToken } = getModels();
+        const allowMockToken = isMockLinkTokenEnabled(config);
+        const pendingWindowMs = resolvePendingWindowMs();
+        const normalizedAbhaAddress = String(patient.abhaAddress || '').trim().toLowerCase();
 
         if (!forceRefresh) {
-            const existingToken = await execOne(
+            const existingReady = await execOne(
                 HipLinkToken,
                 { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, status: 'READY' },
                 { issuedAt: -1, updatedAt: -1 }
             );
-            const allowMockToken = isMockLinkTokenEnabled(config);
-            const persistedMockToken = isMockPersistedLinkToken(existingToken);
-            const existingNotExpired = Boolean(
-                existingToken && (!existingToken.expiresAt || new Date(existingToken.expiresAt).getTime() > Date.now())
-            );
-            const mockTokenReusable = Boolean(
-                allowMockToken &&
-                existingToken &&
-                existingToken.status === 'READY' &&
-                existingNotExpired &&
-                existingToken.tokenHash
-            );
-            const existingUsable = Boolean(
-                existingToken &&
-                (allowMockToken || !persistedMockToken) &&
-                ((typeof existingToken.isUsable === 'function' && existingToken.isUsable()) || mockTokenReusable)
-            );
-            if (existingUsable) {
+            if (isTokenDocUsable(existingReady, { allowMockToken })) {
                 return {
                     reused: true,
                     status: 'READY',
                     tokenStatus: 'READY',
-                    issuedAt: existingToken.issuedAt || null,
-                    expiresAt: existingToken.expiresAt || null,
-                    abhaAddress: existingToken.abhaAddress || patient.abhaAddress,
+                    issuedAt: existingReady.issuedAt || null,
+                    expiresAt: existingReady.expiresAt || null,
+                    abhaAddress: existingReady.abhaAddress || patient.abhaAddress,
                 };
+            }
+            if (existingReady && existingReady.expiresAt && new Date(existingReady.expiresAt).getTime() <= Date.now()) {
+                await HipLinkToken.findOneAndUpdate(
+                    { _id: existingReady._id, hospitalId, status: 'READY' },
+                    { $set: { status: 'EXPIRED', expiredAt: new Date() } },
+                    { new: true }
+                ).catch(() => {});
             }
         }
 
         const tokenPayload = {
             abhaNumber: patient.abhaNumber ? normalizeAbhaNumber14(patient.abhaNumber) : patient.abhaNumber,
-            abhaAddress: String(patient.abhaAddress || '').trim().toLowerCase(),
+            abhaAddress: normalizedAbhaAddress,
             name: String(patient.name || '').trim(),
             gender: String(patient.gender || '').trim().toUpperCase(),
             yearOfBirth: Number.isFinite(Number(patient.yearOfBirth)) ? Math.trunc(Number(patient.yearOfBirth)) : patient.yearOfBirth,
@@ -405,138 +542,374 @@ function createHipLinkingService({
         validateGenerateTokenPayload(tokenPayload);
 
         const requestId = idGenerator();
-
-        if (isMockLinkTokenEnabled(config)) {
-            const mockTtlDays = Number(HipLinkToken.DEFAULT_LINK_TOKEN_TTL_DAYS) || 180;
-            const mockTtlMs = Number(HipLinkToken.DEFAULT_LINK_TOKEN_TTL_MS) || (mockTtlDays * 24 * 60 * 60 * 1000);
-            const issuedAt = new Date();
-            const expiresAt = new Date(issuedAt.getTime() + mockTtlMs);
-            const mockPlainToken = `mock-abdm-link-token-${requestId}`;
-            const tokenHash = crypto.createHash('sha256').update(mockPlainToken, 'utf8').digest('hex');
-
-            let tokenEncrypted = null;
-            try {
-                tokenEncrypted = encryptToken(mockPlainToken);
-            } catch (encErr) {
-                console.warn(
-                    '[ABDM-HIP LinkToken] [MOCK MODE] Skipping token encryption for local persistence:',
-                    encErr.message
-                );
-            }
-
-            await HipLinkToken.findOneAndUpdate(
-                { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
-                {
-                    $set: {
-                        hospitalId,
-                        hipId: hospital.abdm.hipId,
-                        patientId: patient.patientId,
-                        patientModel: patient.patientModel,
-                        abhaNumber: patient.abhaNumber || null,
-                        abhaAddress: patient.abhaAddress,
-                        requestId,
-                        tokenHash,
-                        tokenEncrypted,
-                        encryptionVersion: 'v2',
-                        issuedAt,
-                        expiresAt,
-                        revokedAt: null,
-                        status: 'READY',
-                        error: { code: null, message: null },
-                    },
-                },
-                { upsert: true, new: true, setDefaultsOnInsert: true }
-            );
-
-            console.log(
-                '[ABDM-HIP LinkToken] [MOCK MODE] Skipping outbound ABDM Sandbox generate-token call (ABDM_MOCK_LINK_TOKEN=true, NODE_ENV=%s)',
-                String(process.env.NODE_ENV || 'development'),
-                {
-                    hospitalId: String(hospitalId),
-                    hipId: hospital.abdm.hipId,
-                    patientId: String(patient.patientId),
-                    patientModel: patient.patientModel,
-                    abhaAddress: patient.abhaAddress,
-                    requestId,
-                    issuedAt: issuedAt.toISOString(),
-                    expiresAt: expiresAt.toISOString(),
-                    mocked: true,
-                }
-            );
-
-            return {
-                reused: false,
-                mocked: true,
-                note: 'Local development mock link token returned (ABDM_MOCK_LINK_TOKEN=true); outbound ABDM Sandbox call skipped.',
-                status: 'READY',
-                tokenStatus: 'READY',
-                token: mockPlainToken,
-                linkToken: mockPlainToken,
-                requestId,
-                hipId: hospital.abdm.hipId,
-                issuedAt: issuedAt.toISOString(),
-                expiresAt: expiresAt.toISOString(),
-                ttlDays: mockTtlDays,
-                abhaAddress: patient.abhaAddress,
-                abhaNumber: patient.abhaNumber,
-            };
-        }
-
-        await HipLinkToken.findOneAndUpdate(
-            { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
-            {
-                $set: {
-                    hospitalId,
-                    hipId: hospital.abdm.hipId,
-                    patientId: patient.patientId,
-                    patientModel: patient.patientModel,
-                    abhaNumber: patient.abhaNumber || null,
-                    abhaAddress: patient.abhaAddress,
-                    requestId,
-                    tokenHash: null,
-                    tokenEncrypted: null,
-                    issuedAt: null,
-                    expiresAt: null,
-                    revokedAt: null,
-                    status: 'PENDING',
-                    error: { code: null, message: null },
-                },
-            },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
+        const startedAt = new Date();
+        const releaseLock = acquireInFlightLinkTokenLock(
+            [
+                `patient:${String(hospitalId)}:${patient.patientModel}:${String(patient.patientId)}`,
+                normalizedAbhaAddress ? `abha:${String(hospitalId)}:${normalizedAbhaAddress}` : null,
+            ],
+            { requestId, startedAt }
         );
 
         try {
-            await gateway.generateLinkToken({
-                hipId: hospital.abdm.hipId,
-                body: tokenPayload,
-                requestId,
-            });
-        } catch (gwErr) {
-            const { abdmCode, message } = extractGatewayErrorDetails(gwErr);
-            await HipLinkToken.findOneAndUpdate(
-                { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
-                {
-                    $set: {
-                        status: 'FAILED',
-                        error: {
-                            code: String(abdmCode || gwErr.code || 'GATEWAY_ERROR').slice(0, 64),
-                            message: String(message || gwErr.message || 'Gateway link-token request failed').slice(0, 300),
+            const existingDoc = await execOne(
+                HipLinkToken,
+                { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
+                { updatedAt: -1 }
+            );
+            const otherPendingByAbha = normalizedAbhaAddress
+                ? await execOne(
+                    HipLinkToken,
+                    { hospitalId, abhaAddress: normalizedAbhaAddress, status: 'PENDING' },
+                    { updatedAt: -1 }
+                )
+                : null;
+
+            const activePendingCandidate = (existingDoc && existingDoc.status === 'PENDING')
+                ? existingDoc
+                : otherPendingByAbha;
+
+            if (activePendingCandidate && isPendingDocActive(activePendingCandidate, pendingWindowMs)) {
+                throw buildPendingConflictError(activePendingCandidate, pendingWindowMs);
+            }
+
+            const existingReadyUsableLive = Boolean(
+                existingDoc &&
+                !allowMockToken &&
+                isTokenDocUsable(existingDoc, { allowMockToken: false })
+            );
+
+            if (allowMockToken) {
+                const mockTtlDays = Number(HipLinkToken.DEFAULT_LINK_TOKEN_TTL_DAYS) || 180;
+                const mockTtlMs = Number(HipLinkToken.DEFAULT_LINK_TOKEN_TTL_MS) || (mockTtlDays * 24 * 60 * 60 * 1000);
+                const issuedAt = new Date();
+                const expiresAt = new Date(issuedAt.getTime() + mockTtlMs);
+                const mockPlainToken = `mock-abdm-link-token-${requestId}`;
+                const tokenHash = crypto.createHash('sha256').update(mockPlainToken, 'utf8').digest('hex');
+
+                let tokenEncrypted = null;
+                try {
+                    tokenEncrypted = encryptToken(mockPlainToken);
+                } catch (encErr) {
+                    console.warn(
+                        '[ABDM-HIP LinkToken] [MOCK MODE] Skipping token encryption for local persistence:',
+                        encErr.message
+                    );
+                }
+
+                const nextMockPendingIds = appendPendingRequestId(
+                    existingDoc && existingDoc.pendingRequestIds,
+                    [existingDoc && existingDoc.requestId, requestId]
+                );
+
+                await HipLinkToken.findOneAndUpdate(
+                    { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
+                    {
+                        $set: {
+                            hospitalId,
+                            hipId: hospital.abdm.hipId,
+                            patientId: patient.patientId,
+                            patientModel: patient.patientModel,
+                            abhaNumber: patient.abhaNumber || null,
+                            abhaAddress: patient.abhaAddress,
+                            requestId,
+                            pendingRequestIds: nextMockPendingIds,
+                            activeRequestStartedAt: null,
+                            lastRequestAttemptAt: issuedAt,
+                            ambiguousTimeout: false,
+                            tokenHash,
+                            tokenEncrypted,
+                            encryptionVersion: 'v2',
+                            issuedAt,
+                            expiresAt,
+                            revokedAt: null,
+                            expiredAt: null,
+                            status: 'READY',
+                            error: { code: null, message: null },
                         },
                     },
-                }
-            ).catch(() => {});
-            throw gwErr;
-        }
+                    { upsert: true, new: true, setDefaultsOnInsert: true }
+                );
 
-        return {
-            reused: false,
-            status: 'PENDING',
-            tokenStatus: 'PENDING',
-            requestId,
-            issuedAt: null,
-            expiresAt: null,
-            abhaAddress: patient.abhaAddress,
-        };
+                console.log(
+                    '[ABDM-HIP LinkToken] [MOCK MODE] Skipping outbound ABDM Sandbox generate-token call (ABDM_MOCK_LINK_TOKEN=true, NODE_ENV=%s)',
+                    String(process.env.NODE_ENV || 'development'),
+                    {
+                        hospitalId: String(hospitalId),
+                        hipId: hospital.abdm.hipId,
+                        patientId: String(patient.patientId),
+                        patientModel: patient.patientModel,
+                        abhaAddress: maskAbhaAddressForLog(patient.abhaAddress),
+                        requestId,
+                        issuedAt: issuedAt.toISOString(),
+                        expiresAt: expiresAt.toISOString(),
+                        mocked: true,
+                    }
+                );
+
+                return {
+                    reused: false,
+                    mocked: true,
+                    note: 'Local development mock link token returned (ABDM_MOCK_LINK_TOKEN=true); outbound ABDM Sandbox call skipped.',
+                    status: 'READY',
+                    tokenStatus: 'READY',
+                    token: mockPlainToken,
+                    linkToken: mockPlainToken,
+                    requestId,
+                    hipId: hospital.abdm.hipId,
+                    issuedAt: issuedAt.toISOString(),
+                    expiresAt: expiresAt.toISOString(),
+                    ttlDays: mockTtlDays,
+                    abhaAddress: patient.abhaAddress,
+                    abhaNumber: patient.abhaNumber,
+                };
+            }
+
+            const priorReadySnapshot = existingReadyUsableLive
+                ? {
+                    requestId: existingDoc.requestId,
+                    tokenHash: existingDoc.tokenHash,
+                    tokenEncrypted: existingDoc.tokenEncrypted,
+                    encryptionVersion: existingDoc.encryptionVersion,
+                    issuedAt: existingDoc.issuedAt,
+                    expiresAt: existingDoc.expiresAt,
+                }
+                : null;
+            const priorStalePendingSnapshot = (existingDoc && existingDoc.status === 'PENDING')
+                ? {
+                    requestId: existingDoc.requestId,
+                    activeRequestStartedAt: existingDoc.activeRequestStartedAt,
+                    ambiguousTimeout: Boolean(existingDoc.ambiguousTimeout),
+                }
+                : null;
+
+            const nextPendingRequestIds = appendPendingRequestId(
+                existingDoc && existingDoc.pendingRequestIds,
+                [existingDoc && existingDoc.requestId, requestId]
+            );
+            const pendingSetFields = {
+                hospitalId,
+                hipId: hospital.abdm.hipId,
+                patientId: patient.patientId,
+                patientModel: patient.patientModel,
+                abhaNumber: patient.abhaNumber || null,
+                abhaAddress: patient.abhaAddress,
+                requestId,
+                pendingRequestIds: nextPendingRequestIds,
+                activeRequestStartedAt: startedAt,
+                lastRequestAttemptAt: startedAt,
+                ambiguousTimeout: false,
+                revokedAt: null,
+                expiredAt: null,
+                status: 'PENDING',
+                error: { code: null, message: null },
+            };
+            if (!priorReadySnapshot) {
+                pendingSetFields.tokenHash = null;
+                pendingSetFields.tokenEncrypted = null;
+                pendingSetFields.issuedAt = null;
+                pendingSetFields.expiresAt = null;
+            }
+
+            let lockedPendingDoc = null;
+            if (existingDoc) {
+                const atomicFilter = existingDoc.status === 'PENDING'
+                    ? {
+                        _id: existingDoc._id,
+                        hospitalId,
+                        status: 'PENDING',
+                        requestId: existingDoc.requestId,
+                    }
+                    : {
+                        _id: existingDoc._id,
+                        hospitalId,
+                        status: { $ne: 'PENDING' },
+                    };
+                lockedPendingDoc = await HipLinkToken.findOneAndUpdate(
+                    atomicFilter,
+                    { $set: pendingSetFields },
+                    { new: true }
+                );
+                if (!lockedPendingDoc) {
+                    const latest = await execOne(
+                        HipLinkToken,
+                        { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
+                        { updatedAt: -1 }
+                    );
+                    throw buildPendingConflictError(latest || existingDoc, pendingWindowMs);
+                }
+            } else {
+                try {
+                    lockedPendingDoc = await HipLinkToken.findOneAndUpdate(
+                        { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
+                        { $set: pendingSetFields },
+                        { upsert: true, new: true, setDefaultsOnInsert: true }
+                    );
+                } catch (upsertErr) {
+                    if (upsertErr && upsertErr.code === 11000) {
+                        const latest = await execOne(
+                            HipLinkToken,
+                            { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel },
+                            { updatedAt: -1 }
+                        );
+                        throw buildPendingConflictError(latest, pendingWindowMs);
+                    }
+                    throw upsertErr;
+                }
+            }
+
+            try {
+                await gateway.generateLinkToken({
+                    hipId: hospital.abdm.hipId,
+                    body: tokenPayload,
+                    requestId,
+                });
+            } catch (gwErr) {
+                const { abdmCode, message } = extractGatewayErrorDetails(gwErr);
+                const isAmbiguousTimeout = isAmbiguousGatewayTimeoutError(gwErr);
+                const isDuplicate1092 = isDuplicateLinkTokenError({ abdmCode, message });
+
+                if (isAmbiguousTimeout) {
+                    await HipLinkToken.findOneAndUpdate(
+                        { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
+                        {
+                            $set: {
+                                status: 'PENDING',
+                                ambiguousTimeout: true,
+                                error: {
+                                    code: 'GATEWAY_TIMEOUT',
+                                    message: String(message || gwErr.message || 'ABDM Gateway timeout; awaiting delayed callback').slice(0, 300),
+                                },
+                            },
+                        }
+                    ).catch(() => {});
+                    if (gwErr && typeof gwErr === 'object') {
+                        gwErr.status = gwErr.status || 504;
+                        gwErr.code = gwErr.code || 'GATEWAY_TIMEOUT';
+                        gwErr.ambiguousTimeout = true;
+                        gwErr.retryAfterSeconds = Math.ceil(pendingWindowMs / 1000);
+                    }
+                    throw gwErr;
+                }
+
+                if (isDuplicate1092) {
+                    if (priorReadySnapshot) {
+                        await HipLinkToken.findOneAndUpdate(
+                            { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
+                            {
+                                $set: {
+                                    status: 'READY',
+                                    requestId: priorReadySnapshot.requestId,
+                                    tokenHash: priorReadySnapshot.tokenHash,
+                                    tokenEncrypted: priorReadySnapshot.tokenEncrypted,
+                                    encryptionVersion: priorReadySnapshot.encryptionVersion || 'v2',
+                                    issuedAt: priorReadySnapshot.issuedAt,
+                                    expiresAt: priorReadySnapshot.expiresAt,
+                                    activeRequestStartedAt: null,
+                                    ambiguousTimeout: false,
+                                    error: { code: null, message: null },
+                                },
+                            }
+                        ).catch(() => {});
+                    } else if (priorStalePendingSnapshot && priorStalePendingSnapshot.requestId) {
+                        await HipLinkToken.findOneAndUpdate(
+                            { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
+                            {
+                                $set: {
+                                    status: 'PENDING',
+                                    requestId: priorStalePendingSnapshot.requestId,
+                                    activeRequestStartedAt: priorStalePendingSnapshot.activeRequestStartedAt || startedAt,
+                                    ambiguousTimeout: priorStalePendingSnapshot.ambiguousTimeout,
+                                    error: {
+                                        code: 'ABDM-1092',
+                                        message: String(message || 'Duplicate Link token request').slice(0, 300),
+                                    },
+                                },
+                            }
+                        ).catch(() => {});
+                    } else {
+                        await HipLinkToken.findOneAndUpdate(
+                            { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
+                            {
+                                $set: {
+                                    status: 'FAILED',
+                                    activeRequestStartedAt: null,
+                                    ambiguousTimeout: false,
+                                    error: {
+                                        code: 'ABDM-1092',
+                                        message: String(message || 'Duplicate Link token request').slice(0, 300),
+                                    },
+                                },
+                            }
+                        ).catch(() => {});
+                    }
+
+                    if (gwErr && typeof gwErr === 'object') {
+                        gwErr.status = 409;
+                        gwErr.code = 'ABDM-1092';
+                        gwErr.abdmCode = 'ABDM-1092';
+                        gwErr.hipId = gwErr.hipId || hospital.abdm.hipId;
+                        gwErr.responseStatus = 'CONFLICT';
+                        gwErr.conflictReason = 'ABDM_DUPLICATE_LINK_TOKEN';
+                        gwErr.diagnosticHint = gwErr.diagnosticHint || 'ABDM Gateway already has an active or recent link token request for this patient ABHA address. Wait for callback or refresh token status before retrying.';
+                        try {
+                            gwErr.message = message || 'Duplicate Link token request';
+                        } catch (_) {
+                            // ignore immutable error message
+                        }
+                    }
+                    throw gwErr;
+                }
+
+                if (priorReadySnapshot) {
+                    await HipLinkToken.findOneAndUpdate(
+                        { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
+                        {
+                            $set: {
+                                status: 'READY',
+                                requestId: priorReadySnapshot.requestId,
+                                tokenHash: priorReadySnapshot.tokenHash,
+                                tokenEncrypted: priorReadySnapshot.tokenEncrypted,
+                                encryptionVersion: priorReadySnapshot.encryptionVersion || 'v2',
+                                issuedAt: priorReadySnapshot.issuedAt,
+                                expiresAt: priorReadySnapshot.expiresAt,
+                                activeRequestStartedAt: null,
+                                ambiguousTimeout: false,
+                                error: { code: null, message: null },
+                            },
+                        }
+                    ).catch(() => {});
+                } else {
+                    await HipLinkToken.findOneAndUpdate(
+                        { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, requestId },
+                        {
+                            $set: {
+                                status: 'FAILED',
+                                activeRequestStartedAt: null,
+                                ambiguousTimeout: false,
+                                error: {
+                                    code: String(abdmCode || gwErr.code || 'GATEWAY_ERROR').slice(0, 64),
+                                    message: String(message || gwErr.message || 'Gateway link-token request failed').slice(0, 300),
+                                },
+                            },
+                        }
+                    ).catch(() => {});
+                }
+                throw gwErr;
+            }
+
+            return {
+                reused: false,
+                status: 'PENDING',
+                tokenStatus: 'PENDING',
+                requestId,
+                issuedAt: priorReadySnapshot ? priorReadySnapshot.issuedAt : null,
+                expiresAt: priorReadySnapshot ? priorReadySnapshot.expiresAt : null,
+                abhaAddress: patient.abhaAddress,
+            };
+        } finally {
+            releaseLock();
+        }
     }
 
     /**
@@ -554,6 +927,15 @@ function createHipLinkingService({
         let tokenDoc = corrRequestId
             ? await execOne(HipLinkToken, { hospitalId, requestId: corrRequestId })
             : null;
+        if (!tokenDoc && corrRequestId) {
+            tokenDoc = await execOne(HipLinkToken, { hospitalId, pendingRequestIds: corrRequestId });
+        }
+        if (!tokenDoc && corrRequestId) {
+            const hospitalDocs = await execMany(HipLinkToken, { hospitalId });
+            tokenDoc = hospitalDocs.find(
+                (doc) => Array.isArray(doc.pendingRequestIds) && doc.pendingRequestIds.includes(corrRequestId)
+            ) || null;
+        }
         if (!tokenDoc && abhaAddress) {
             tokenDoc = await execOne(HipLinkToken, { hospitalId, abhaAddress, status: 'PENDING' }, { updatedAt: -1 });
         }
@@ -561,8 +943,38 @@ function createHipLinkingService({
             return { handled: false, result: 'TOKEN_RECORD_NOT_FOUND' };
         }
 
+        const isCurrentRequest = Boolean(!corrRequestId || tokenDoc.requestId === corrRequestId);
+        const alreadyUsableReady = isTokenDocUsable(tokenDoc, { allowMockToken: isMockLinkTokenEnabled(config) });
+
         if (err || !plainToken) {
+            if (alreadyUsableReady && !isCurrentRequest) {
+                return {
+                    handled: true,
+                    ignored: true,
+                    reason: 'STALE_ERROR_CALLBACK_IGNORED',
+                    status: tokenDoc.status,
+                };
+            }
+            if (!isCurrentRequest && tokenDoc.status === 'PENDING') {
+                return {
+                    handled: true,
+                    ignored: true,
+                    reason: 'STALE_ERROR_CALLBACK_IGNORED',
+                    status: tokenDoc.status,
+                };
+            }
+            if (alreadyUsableReady) {
+                return {
+                    handled: true,
+                    ignored: true,
+                    reason: 'STALE_ERROR_CALLBACK_IGNORED',
+                    status: tokenDoc.status,
+                };
+            }
+
             tokenDoc.status = 'FAILED';
+            tokenDoc.activeRequestStartedAt = null;
+            tokenDoc.ambiguousTimeout = false;
             tokenDoc.error = {
                 code: normalizeAbdmErrorCode(err && err.code) || 'ABDM-1056',
                 message: String((err && err.message) || 'No linkToken returned by ABDM gateway').slice(0, 300),
@@ -571,7 +983,35 @@ function createHipLinkingService({
             return { handled: true, status: 'FAILED', error: tokenDoc.error };
         }
 
+        const incomingHash = crypto.createHash('sha256').update(String(plainToken).trim(), 'utf8').digest('hex');
+        if (alreadyUsableReady && tokenDoc.tokenHash === incomingHash) {
+            return {
+                handled: true,
+                duplicate: true,
+                status: 'READY',
+                expiresAt: tokenDoc.expiresAt,
+                requestId: tokenDoc.requestId,
+            };
+        }
+        if (alreadyUsableReady && !isCurrentRequest) {
+            return {
+                handled: true,
+                ignored: true,
+                reason: 'STALE_CALLBACK_IGNORED_NEWER_READY',
+                status: 'READY',
+                expiresAt: tokenDoc.expiresAt,
+                requestId: tokenDoc.requestId,
+            };
+        }
+
         tokenDoc.encryptLinkToken(String(plainToken));
+        if (corrRequestId) {
+            tokenDoc.requestId = corrRequestId;
+            tokenDoc.pendingRequestIds = appendPendingRequestId(tokenDoc.pendingRequestIds, corrRequestId);
+        }
+        tokenDoc.activeRequestStartedAt = null;
+        tokenDoc.ambiguousTimeout = false;
+        tokenDoc.expiredAt = null;
         if (hipId) tokenDoc.hipId = hipId;
         if (abhaAddress && !tokenDoc.abhaAddress) tokenDoc.abhaAddress = abhaAddress;
         await tokenDoc.save();

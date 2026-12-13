@@ -698,13 +698,21 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
         assert.equal(r2.out.body.data.issuedAt, null);
         assert.equal(r2.out.body.data.expiresAt, null);
 
-        // 6. Simulate findOneAndUpdate returning null & gateway failure marking token FAILED instead of leaving PENDING stuck
+        // 6. Active PENDING blocks forceRefresh retry (409 LINK_TOKEN_PENDING), then after callback failure, gateway 503 failure marks token FAILED cleanly
         const failingGw = new HipGatewayAdapter({
             config: { gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000 },
             tokenProvider: async () => 'mock-jwt',
             httpClient: async () => { throw new Error('ABDM Sandbox 503'); },
         });
         const failingSvc = createHipLinkingService({ models, gateway: failingGw, patientResolver });
+        await assert.rejects(
+            () => failingSvc.generateLinkToken({ hospitalId: hospA, patientId: userA, forceRefresh: true }),
+            (err) => err && err.status === 409 && err.code === 'LINK_TOKEN_PENDING'
+        );
+        await linkingService.handleOnGenerateToken({
+            hospitalId: hospA,
+            payload: { response: { requestId: r1.out.body.requestId }, error: { code: 'ABDM-9999', message: 'Expired attempt' } },
+        });
         await assert.rejects(
             () => failingSvc.generateLinkToken({ hospitalId: hospA, patientId: userA, forceRefresh: true }),
             /ABDM Sandbox 503/
@@ -908,7 +916,7 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             assert.equal(dispatched[0].headers.Authorization, 'Bearer raw-gateway-jwt-999');
             assert.deepEqual(dispatched[0].data, payload);
 
-            // Outbound request logged with masked Authorization and full data
+            // Outbound request logged with masked Authorization and PII-redacted body (no plaintext ABHA/name)
             assert.equal(infoLogs.length, 1);
             assert.match(String(infoLogs[0][0]), /Outbound request/);
             const preLog = infoLogs[0][1];
@@ -921,7 +929,16 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             assert.equal(preLog.headers['Content-Type'], 'application/json');
             assert.equal(preLog.headers.Authorization, 'Bearer [REDACTED]');
             assert.equal(JSON.stringify(preLog).includes('raw-gateway-jwt-999'), false);
-            assert.deepEqual(preLog.data, payload);
+            assert.equal(JSON.stringify(preLog).includes('Aditi Sharma'), false);
+            assert.equal(JSON.stringify(preLog).includes('12-3456-7890-1234'), false);
+            assert.equal(JSON.stringify(preLog).includes('aditi.sharma@sbx'), false);
+            assert.deepEqual(preLog.data, {
+                abhaNumber: '**********1234',
+                abhaAddress: 'ad***@sbx',
+                name: '[REDACTED]',
+                gender: 'F',
+                yearOfBirth: 1993,
+            });
 
             // B. Unrelated endpoint does NOT emit Outbound request log or outboundRequest error field
             infoLogs.length = 0;
@@ -955,7 +972,15 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             assert.equal(errMeta.outboundRequest.url, 'https://dev.abdm.gov.in/api/hiecm/v3/token/generate-token');
             assert.equal(errMeta.outboundRequest.headers.Authorization, 'Bearer [REDACTED]');
             assert.equal(errMeta.outboundRequest.headers['REQUEST-ID'], '22222222-2222-4222-8222-222222222222');
-            assert.deepEqual(errMeta.outboundRequest.data, payload);
+            assert.equal(JSON.stringify(errMeta).includes('Aditi Sharma'), false);
+            assert.equal(JSON.stringify(errMeta).includes('12-3456-7890-1234'), false);
+            assert.deepEqual(errMeta.outboundRequest.data, {
+                abhaNumber: '**********1234',
+                abhaAddress: 'ad***@sbx',
+                name: '[REDACTED]',
+                gender: 'F',
+                yearOfBirth: 1993,
+            });
             assert.equal(JSON.stringify(errMeta).includes('raw-gateway-jwt-err'), false);
         } finally {
             console.log = origConsoleLog;
@@ -1114,7 +1139,14 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             assert.equal(prodRes.out.body.status, 'PENDING');
             assert.equal(prodRes.out.body.mocked, undefined);
 
-            // E. Disabled flag outside production uses real gateway
+            // E. Resolve Part D pending state cleanly, then disabled flag outside production uses real gateway
+            await linkingService.handleOnGenerateToken({
+                hospitalId: hospA,
+                payload: {
+                    response: { requestId: prodRes.out.body.requestId },
+                    error: { code: 'ABDM-9999', message: 'Reset pending state before dev check' },
+                },
+            });
             process.env.NODE_ENV = 'development';
             process.env.ABDM_MOCK_LINK_TOKEN = 'false';
             const realDevRes = makeRes();
@@ -3699,6 +3731,455 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             abdmConfig.callbackPublicKey = savedCfg.callbackPublicKey;
             abdmConfig.allowUnsignedCallbacks = savedCfg.allowUnsignedCallbacks;
             abdmConfig.env = savedCfg.env;
+        }
+    });
+
+    it('Fix 25: ABDM-1092 & HipLinkToken concurrency/state-machine protections cover all 15 scenarios cleanly', async () => {
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const { createHipAutoHookService } = require('../../src/modules/abdmHip/hipAutoHook.service');
+        const { sanitizeOutboundLogBody } = require('../../src/modules/abdmHip/hipGateway.adapter');
+
+        const makeRes = () => {
+            const out = { statusCode: 200, body: null };
+            return {
+                out,
+                res: {
+                    status(c) { out.statusCode = c; return this; },
+                    json(p) { out.body = p; return out; },
+                },
+            };
+        };
+
+        const hospB = oid();
+        const userB = oid();
+        const userDupAbha = oid();
+
+        const testResolver = createPatientResolver({
+            models: {
+                Hospital: createStaticModel([
+                    { _id: hospA, name: 'Pacific Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN0810041464' } },
+                    { _id: hospB, name: 'Sunrise Clinic', isActive: true, abdm: { enabled: true, hipId: 'IN0899990001' } },
+                ]),
+                User: createStaticModel([
+                    {
+                        _id: userA,
+                        hospitalId: hospA,
+                        name: 'Manish Kumar',
+                        gender: 'male',
+                        dob: '1991-05-12',
+                        phone: '9876543210',
+                        isActive: true,
+                        abdm: {
+                            isVerified: true,
+                            abhaNumber: '91-2731-4703-6704',
+                            abhaAddress: '91273147036704@sbx',
+                            abhaName: 'Manish Kumar',
+                            abhaGender: 'M',
+                            abhaYearOfBirth: 1991,
+                        },
+                    },
+                    {
+                        _id: userDupAbha,
+                        hospitalId: hospA,
+                        name: 'Manish Twin',
+                        gender: 'male',
+                        dob: '1991-05-12',
+                        isActive: true,
+                        abdm: {
+                            isVerified: true,
+                            abhaNumber: '91-2731-4703-6704',
+                            abhaAddress: '91273147036704@sbx',
+                            abhaName: 'Manish Twin',
+                            abhaGender: 'M',
+                            abhaYearOfBirth: 1991,
+                        },
+                    },
+                    {
+                        _id: userB,
+                        hospitalId: hospB,
+                        name: 'Other Tenant Patient',
+                        gender: 'F',
+                        dob: '1994-03-10',
+                        isActive: true,
+                        abdm: {
+                            isVerified: true,
+                            abhaNumber: '99-1111-2222-3333',
+                            abhaAddress: 'tenantb@sbx',
+                            abhaName: 'Other Tenant Patient',
+                            abhaGender: 'F',
+                            abhaYearOfBirth: 1994,
+                        },
+                    },
+                ]),
+                ClinicPatient: createStaticModel([]),
+            },
+        });
+
+        const testModels = {
+            HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+            HipCareContext: createInMemoryMongooseModel(HipCareContext),
+            HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+        };
+
+        const gwCalls = [];
+        let gwBehavior = 'ACCEPT_202';
+        let slowDelayMs = 0;
+
+        const testGw = new HipGatewayAdapter({
+            config: { env: 'sandbox', gatewayBase: 'https://dev.abdm.gov.in/api/hiecm', xCmId: 'sbx', timeoutMs: 5000, clientId: 'sbx-cid', clientSecret: 'sbx-secret', isConfigured: () => true },
+            tokenProvider: async () => 'super-secret-gateway-jwt',
+            httpClient: async (reqCfg) => {
+                gwCalls.push(reqCfg);
+                if (slowDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, slowDelayMs));
+                }
+                if (gwBehavior === 'TIMEOUT') {
+                    const err = new Error('timeout of 5000ms exceeded');
+                    err.code = 'ECONNABORTED';
+                    err.config = { method: 'post', url: reqCfg.url };
+                    throw err;
+                }
+                if (gwBehavior === 'GATEWAY_504') {
+                    const err = new Error('Request failed with status code 504');
+                    err.status = 504;
+                    err.config = { method: 'post', url: reqCfg.url };
+                    err.response = { status: 504, data: { message: 'Gateway Timeout' } };
+                    throw err;
+                }
+                if (gwBehavior === 'ABDM_1092') {
+                    const err = new Error('Request failed with status code 400');
+                    err.status = 400;
+                    err.config = { method: 'post', url: reqCfg.url };
+                    err.response = {
+                        status: 400,
+                        data: { error: { code: 'ABDM-1092', message: 'Duplicate Link token request' } },
+                    };
+                    throw err;
+                }
+                return { status: 202, data: { status: 'ACCEPTED' } };
+            },
+        });
+
+        const svc = createHipLinkingService({
+            models: testModels,
+            gateway: testGw,
+            patientResolver: testResolver,
+            config: { env: 'sandbox', xCmId: 'sbx', clientId: 'sbx-cid', clientSecret: 'sbx-secret', isConfigured: () => true, linkTokenPendingTtlMs: 60000 },
+        });
+        const ctrl = createAbdmHipController({ linkingService: svc, patientResolver: testResolver, models: testModels });
+
+        const infoLogs = [];
+        const errLogs = [];
+        const origLog = console.log;
+        const origErr = console.error;
+        console.log = (...args) => infoLogs.push(args);
+        console.error = (...args) => errLogs.push(args);
+
+        try {
+            // 1, 2, 4, 14. Concurrent double-click while slow HTTP in flight triggers only ONE outbound Gateway call with compliant headers & redacted PII logs
+            slowDelayMs = 40;
+            gwCalls.length = 0;
+            const c1 = makeRes();
+            const c2 = makeRes();
+            await Promise.all([
+                ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User' } }, c1.res),
+                ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User' } }, c2.res),
+            ]);
+            slowDelayMs = 0;
+
+            const outcomes = [c1.out, c2.out];
+            const accepted = outcomes.filter((o) => o.statusCode === 202);
+            const conflicted = outcomes.filter((o) => o.statusCode === 409);
+            assert.equal(accepted.length, 1);
+            assert.equal(conflicted.length, 1);
+            assert.equal(conflicted[0].body.code, 'LINK_TOKEN_PENDING');
+            assert.equal(gwCalls.length, 1, 'Simultaneous duplicate clicks must dispatch only 1 Gateway request');
+
+            // Verify exact HIE-CM v3 payload & headers and zero PII/secret leakage in logs
+            const sentCall = gwCalls[0];
+            assert.equal(sentCall.url, 'https://dev.abdm.gov.in/api/hiecm/v3/token/generate-token');
+            assert.equal(sentCall.headers['X-HIP-ID'], 'IN0810041464');
+            assert.equal(sentCall.headers['X-CM-ID'], 'sbx');
+            assert.ok(/^[0-9a-f-]{36}$/i.test(sentCall.headers['REQUEST-ID']));
+            assert.ok(/^\d{4}-\d{2}-\d{2}T/.test(sentCall.headers.TIMESTAMP));
+            assert.equal(sentCall.headers.Authorization, 'Bearer super-secret-gateway-jwt');
+            assert.deepEqual(sentCall.data, {
+                abhaNumber: '91273147036704',
+                abhaAddress: '91273147036704@sbx',
+                name: 'Manish Kumar',
+                gender: 'M',
+                yearOfBirth: 1991,
+            });
+            const combinedLogs = JSON.stringify([...infoLogs, ...errLogs]);
+            assert.equal(combinedLogs.includes('91273147036704'), false, 'Logs must not expose plaintext ABHA number or ABHA address local part');
+            assert.equal(combinedLogs.includes('Manish Kumar'), false, 'Logs must not expose plaintext patient name');
+            assert.equal(combinedLogs.includes('super-secret-gateway-jwt'), false);
+            assert.equal(combinedLogs.includes('sbx-secret'), false);
+            assert.equal(sanitizeOutboundLogBody('/v3/token/generate-token', sentCall.data).abhaNumber, '**********6704');
+
+            const reqId1 = accepted[0].body.requestId;
+            assert.equal(accepted[0].body.status, 'PENDING');
+
+            // 3 & 5. Second sequential request & forceRefresh=true while PENDING both return 409 LINK_TOKEN_PENDING without hitting Gateway
+            const seqRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User' } }, seqRes.res);
+            assert.equal(seqRes.out.statusCode, 409);
+            assert.equal(seqRes.out.body.code, 'LINK_TOKEN_PENDING');
+            assert.equal(seqRes.out.body.existingRequestId, reqId1);
+
+            const forceRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User', forceRefresh: true } }, forceRes.res);
+            assert.equal(forceRes.out.statusCode, 409);
+            assert.equal(forceRes.out.body.code, 'LINK_TOKEN_PENDING');
+            assert.equal(gwCalls.length, 1);
+
+            // AutoHook also respects PENDING and does not trigger duplicate request or throw
+            const autoHook = createHipAutoHookService({
+                linkingService: svc,
+                patientResolver: testResolver,
+                models: testModels,
+                config: { linkTokenPendingTtlMs: 60000 },
+            });
+            await testModels.HipCareContext.create({
+                hospitalId: hospA,
+                hipId: 'IN0810041464',
+                patientId: userA,
+                patientModel: 'User',
+                patientReference: 'MRN-1',
+                referenceNumber: 'CC-OPD-auto-pend',
+                display: 'OPD Pending Guard',
+                hiType: 'OPConsultation',
+                sourceDb: 'master',
+                sourceModel: 'Appointment',
+                sourceRecordId: 'auto-pend',
+                recordDate: new Date(),
+            });
+            const autoOut = await autoHook.onOpdConsultationCompleted({
+                hospitalId: hospA,
+                appointmentId: 'auto-pend',
+                patientId: userA,
+                autoGenerateToken: true,
+            });
+            assert.equal(autoOut.tokenPending, true);
+            assert.equal(autoOut.reason, 'LINK_TOKEN_ALREADY_PENDING');
+            assert.equal(gwCalls.length, 1);
+
+            // Same-ABHA duplicate patient record in same hospital is also blocked while ABHA has PENDING request
+            const dupPatRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userDupAbha) }, query: {}, body: { patientModel: 'User' } }, dupPatRes.res);
+            assert.equal(dupPatRes.out.statusCode, 409);
+            assert.equal(gwCalls.length, 1);
+
+            // 15 (tenant isolation). Hospital B patient generates independently without interference from Hospital A's PENDING
+            const resB = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospB), params: { patientId: String(userB) }, query: {}, body: { patientModel: 'User' } }, resB.res);
+            assert.equal(resB.out.statusCode, 202);
+            assert.equal(gwCalls.length, 2);
+
+            // 6. FAILED -> PENDING -> READY controlled retry works cleanly
+            const cbFail = await svc.handleOnGenerateToken({
+                hospitalId: hospA,
+                payload: { response: { requestId: reqId1 }, error: { code: 'ABDM-9999', message: 'Transient issue' } },
+            });
+            assert.equal(cbFail.status, 'FAILED');
+
+            const retryRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User' } }, retryRes.res);
+            assert.equal(retryRes.out.statusCode, 202);
+            const reqId2 = retryRes.out.body.requestId;
+            assert.notEqual(reqId2, reqId1);
+            assert.equal(gwCalls.length, 3);
+
+            const cbReady = await svc.handleOnGenerateToken({
+                hospitalId: hospA,
+                hipId: 'IN0810041464',
+                payload: { response: { requestId: reqId2 }, abhaAddress: '91273147036704@sbx', linkToken: 'live-ready-tok-1' },
+            });
+            assert.equal(cbReady.status, 'READY');
+
+            // 7. Valid READY token reuse returns 200 reused:true with 0 Gateway calls
+            const reuseRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User' } }, reuseRes.res);
+            assert.equal(reuseRes.out.statusCode, 200);
+            assert.equal(reuseRes.out.body.reused, true);
+            assert.equal(gwCalls.length, 3);
+
+            // 13. Out-of-order/stale ERROR callback never overwrites newer valid READY token
+            const staleErrCb = await svc.handleOnGenerateToken({
+                hospitalId: hospA,
+                payload: { response: { requestId: reqId1 }, error: { code: 'ABDM-1056', message: 'Stale error' } },
+            });
+            assert.equal(staleErrCb.ignored, true);
+            const tokStillReady = await testModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: userA });
+            assert.equal(tokStillReady.status, 'READY');
+            assert.equal(tokStillReady.decryptLinkToken(), 'live-ready-tok-1');
+
+            // 10a. Simulated ABDM-1092 during forceRefresh on valid READY token returns 409 without corrupting READY token
+            gwBehavior = 'ABDM_1092';
+            const dupReadyRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User', forceRefresh: true } }, dupReadyRes.res);
+            assert.equal(dupReadyRes.out.statusCode, 409);
+            assert.equal(dupReadyRes.out.body.code, 'ABDM-1092');
+            assert.equal(dupReadyRes.out.body.abdmCode, 'ABDM-1092');
+            assert.equal(dupReadyRes.out.body.responseStatus, 'CONFLICT');
+            const tokAfter1092 = await testModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: userA });
+            assert.equal(tokAfter1092.status, 'READY');
+            assert.equal(tokAfter1092.requestId, reqId2);
+            assert.equal(tokAfter1092.decryptLinkToken(), 'live-ready-tok-1');
+
+            // 8 & 9. Expired READY token reports EXPIRED via status endpoint & regenerates EXPIRED -> PENDING -> READY cleanly
+            tokAfter1092.expiresAt = new Date(Date.now() - 60 * 1000);
+            await tokAfter1092.save();
+
+            const expStatus = makeRes();
+            await ctrl.getLinkTokenStatus({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: { patientModel: 'User' } }, expStatus.res);
+            assert.equal(expStatus.out.statusCode, 200);
+            assert.equal(expStatus.out.body.data.status, 'EXPIRED');
+            assert.equal(expStatus.out.body.data.isUsable, false);
+
+            gwBehavior = 'ACCEPT_202';
+            const regenRes = makeRes();
+            await ctrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(userA) }, query: {}, body: { patientModel: 'User' } }, regenRes.res);
+            assert.equal(regenRes.out.statusCode, 202);
+            const reqId3 = regenRes.out.body.requestId;
+            await svc.handleOnGenerateToken({
+                hospitalId: hospA,
+                hipId: 'IN0810041464',
+                payload: { response: { requestId: reqId3 }, linkToken: 'live-ready-tok-2' },
+            });
+            const tokAfterRegen = await testModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: userA });
+            assert.equal(tokAfterRegen.status, 'READY');
+            assert.equal(tokAfterRegen.decryptLinkToken(), 'live-ready-tok-2');
+
+            // 11 & 12. Gateway timeout keeps PENDING (ambiguousTimeout=true), blocks immediate retry, does NOT auto-retry, and delayed callback reconciles via pendingRequestIds
+            const patTimeoutId = oid();
+            const timeoutResolver = createPatientResolver({
+                models: {
+                    Hospital: createStaticModel([{ _id: hospA, name: 'Pacific Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN0810041464' } }]),
+                    User: createStaticModel([{
+                        _id: patTimeoutId,
+                        hospitalId: hospA,
+                        name: 'Timeout Test Patient',
+                        gender: 'M',
+                        dob: '1990-01-01',
+                        isActive: true,
+                        abdm: { isVerified: true, abhaNumber: '91-0000-1111-2222', abhaAddress: 'timeout.patient@sbx', abhaName: 'Timeout Test Patient', abhaGender: 'M', abhaYearOfBirth: 1990 },
+                    }]),
+                    ClinicPatient: createStaticModel([]),
+                },
+            });
+            const timeoutSvc = createHipLinkingService({
+                models: testModels,
+                gateway: testGw,
+                patientResolver: timeoutResolver,
+                config: { env: 'sandbox', xCmId: 'sbx', clientId: 'sbx-cid', clientSecret: 'sbx-secret', isConfigured: () => true, linkTokenPendingTtlMs: 60000 },
+            });
+            const timeoutCtrl = createAbdmHipController({ linkingService: timeoutSvc, patientResolver: timeoutResolver, models: testModels });
+
+            gwCalls.length = 0;
+            gwBehavior = 'TIMEOUT';
+            const toRes = makeRes();
+            await timeoutCtrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(patTimeoutId) }, query: {}, body: { patientModel: 'User' } }, toRes.res);
+            assert.equal(toRes.out.statusCode, 504);
+            assert.equal(gwCalls.length, 1, 'Gateway timeout must NOT trigger automatic blind retry');
+
+            const tokTimedOut = await testModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: patTimeoutId });
+            assert.equal(tokTimedOut.status, 'PENDING');
+            assert.equal(tokTimedOut.ambiguousTimeout, true);
+            const toReqId1 = tokTimedOut.requestId;
+
+            const toStatus = makeRes();
+            await timeoutCtrl.getLinkTokenStatus({ effectiveHospitalId: String(hospA), params: { patientId: String(patTimeoutId) }, query: { patientModel: 'User' } }, toStatus.res);
+            assert.equal(toStatus.out.body.data.status, 'PENDING');
+            assert.equal(toStatus.out.body.data.ambiguousTimeout, true);
+
+            const blockedRetry = makeRes();
+            await timeoutCtrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(patTimeoutId) }, query: {}, body: { patientModel: 'User', forceRefresh: true } }, blockedRetry.res);
+            assert.equal(blockedRetry.out.statusCode, 409);
+            assert.equal(blockedRetry.out.body.code, 'LINK_TOKEN_PENDING');
+            assert.equal(blockedRetry.out.body.conflictReason, 'LINK_TOKEN_AMBIGUOUS_TIMEOUT');
+            assert.equal(gwCalls.length, 1);
+
+            // Simulate pending window elapsed -> new attempt accepted -> ABDM-1092 on new attempt preserves prior pending state -> delayed callback for first requestId succeeds via pendingRequestIds!
+            tokTimedOut.activeRequestStartedAt = new Date(Date.now() - 120000);
+            await tokTimedOut.save();
+            gwBehavior = 'ABDM_1092';
+            const dupPendingRes = makeRes();
+            await timeoutCtrl.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(patTimeoutId) }, query: {}, body: { patientModel: 'User' } }, dupPendingRes.res);
+            assert.equal(dupPendingRes.out.statusCode, 409);
+            assert.equal(dupPendingRes.out.body.code, 'ABDM-1092');
+            const tokPreservedPending = await testModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: patTimeoutId });
+            assert.equal(tokPreservedPending.status, 'PENDING');
+            assert.equal(tokPreservedPending.requestId, toReqId1);
+
+            // Delayed /on-generate-token arrives for original timed-out requestId -> reconciles to READY!
+            const delayedCb = await timeoutSvc.handleOnGenerateToken({
+                hospitalId: hospA,
+                hipId: 'IN0810041464',
+                payload: { response: { requestId: toReqId1 }, linkToken: 'delayed-recovered-token' },
+            });
+            assert.equal(delayedCb.handled, true);
+            assert.equal(delayedCb.status, 'READY');
+            const tokRecovered = await testModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: patTimeoutId });
+            assert.equal(tokRecovered.status, 'READY');
+            assert.equal(tokRecovered.ambiguousTimeout, false);
+            assert.equal(tokRecovered.decryptLinkToken(), 'delayed-recovered-token');
+
+            // 15. Explicit mock mode check: never presents mock token as live Gateway success
+            const origNodeEnv = process.env.NODE_ENV;
+            const origMockFlag = process.env.ABDM_MOCK_LINK_TOKEN;
+            try {
+                process.env.NODE_ENV = 'development';
+                process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+                const mockSvc = createHipLinkingService({
+                    models: testModels,
+                    gateway: testGw,
+                    patientResolver: testResolver,
+                    config: { env: 'sandbox', xCmId: 'sbx', isConfigured: () => false },
+                });
+                const mockCtrl = createAbdmHipController({ linkingService: mockSvc, patientResolver: testResolver, models: testModels });
+                const patMockId = oid();
+                const mockResolver2 = createPatientResolver({
+                    models: {
+                        Hospital: createStaticModel([{ _id: hospA, name: 'Pacific Hospital', isActive: true, abdm: { enabled: true, hipId: 'IN0810041464' } }]),
+                        User: createStaticModel([{
+                            _id: patMockId,
+                            hospitalId: hospA,
+                            name: 'Mock Check Patient',
+                            gender: 'F',
+                            dob: '1992-01-01',
+                            isActive: true,
+                            abdm: { isVerified: true, abhaNumber: '91-9999-8888-7777', abhaAddress: 'mock.check@sbx', abhaName: 'Mock Check Patient', abhaGender: 'F', abhaYearOfBirth: 1992 },
+                        }]),
+                        ClinicPatient: createStaticModel([]),
+                    },
+                });
+                const mockCtrl2 = createAbdmHipController({
+                    linkingService: createHipLinkingService({
+                        models: testModels,
+                        gateway: testGw,
+                        patientResolver: mockResolver2,
+                        config: { env: 'sandbox', xCmId: 'sbx', isConfigured: () => false },
+                    }),
+                    patientResolver: mockResolver2,
+                    models: testModels,
+                });
+                const mockOut = makeRes();
+                await mockCtrl2.generateLinkToken({ effectiveHospitalId: String(hospA), params: { patientId: String(patMockId) }, query: {}, body: { patientModel: 'User' } }, mockOut.res);
+                assert.equal(mockOut.out.statusCode, 200);
+                assert.equal(mockOut.out.body.deliveryMode, 'LOCAL_MOCK');
+                assert.equal(mockOut.out.body.responseStatus, 'MOCK_ACCEPTED');
+                assert.equal(mockOut.out.body.mocked, true);
+                void mockCtrl;
+            } finally {
+                if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+                else process.env.NODE_ENV = origNodeEnv;
+                if (origMockFlag === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+                else process.env.ABDM_MOCK_LINK_TOKEN = origMockFlag;
+            }
+        } finally {
+            console.log = origLog;
+            console.error = origErr;
         }
     });
 });

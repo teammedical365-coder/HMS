@@ -123,16 +123,57 @@ function createHipAutoHookService({
         }
 
         if (autoGenerateToken) {
-            const genRes = await linkingService.generateLinkToken({
+            const pendingToken = await execLatestReadyToken(HipLinkToken, {
                 hospitalId,
                 patientId: patient.patientId,
                 patientModel: patient.patientModel,
+                status: 'PENDING',
             });
-            return {
-                linkTriggered: false,
-                tokenRequested: Boolean(genRes && !genRes.reused),
-                reason: 'LINK_TOKEN_REQUESTED',
-            };
+            const pendingWindowMs = (config && Number.isFinite(Number(config.linkTokenPendingTtlMs)) && Number(config.linkTokenPendingTtlMs) > 0)
+                ? Number(config.linkTokenPendingTtlMs)
+                : (Number(HipLinkToken && HipLinkToken.DEFAULT_PENDING_WINDOW_MS) || 2 * 60 * 1000);
+            const pendingActive = Boolean(
+                pendingToken && (
+                    typeof pendingToken.isPendingActive === 'function'
+                        ? pendingToken.isPendingActive(pendingWindowMs)
+                        : (() => {
+                            const startedRaw = pendingToken.activeRequestStartedAt || pendingToken.lastRequestAttemptAt || pendingToken.updatedAt || pendingToken.createdAt;
+                            if (!startedRaw) return true;
+                            const elapsed = Date.now() - new Date(startedRaw).getTime();
+                            return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < pendingWindowMs;
+                        })()
+                )
+            );
+            if (pendingActive) {
+                return {
+                    linkTriggered: false,
+                    tokenRequested: false,
+                    tokenPending: true,
+                    reason: 'LINK_TOKEN_ALREADY_PENDING',
+                };
+            }
+            try {
+                const genRes = await linkingService.generateLinkToken({
+                    hospitalId,
+                    patientId: patient.patientId,
+                    patientModel: patient.patientModel,
+                });
+                return {
+                    linkTriggered: false,
+                    tokenRequested: Boolean(genRes && !genRes.reused),
+                    reason: 'LINK_TOKEN_REQUESTED',
+                };
+            } catch (genErr) {
+                if (genErr && genErr.code === 'LINK_TOKEN_PENDING') {
+                    return {
+                        linkTriggered: false,
+                        tokenRequested: false,
+                        tokenPending: true,
+                        reason: 'LINK_TOKEN_ALREADY_PENDING',
+                    };
+                }
+                throw genErr;
+            }
         }
 
         return { linkTriggered: false, reason: 'NO_USABLE_LINK_TOKEN' };

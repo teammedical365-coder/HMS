@@ -6,6 +6,7 @@ const AbdmLinkToken = require('../abdmLinkToken.model');
 // HIE-CM v3 official link token validity is 6 months (180 days)
 const DEFAULT_LINK_TOKEN_TTL_DAYS = 180;
 const DEFAULT_LINK_TOKEN_TTL_MS = DEFAULT_LINK_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000;
+const DEFAULT_PENDING_WINDOW_MS = 2 * 60 * 1000; // 120s duplicate/callback wait window
 const CURRENT_ENCRYPTION_VERSION = 'v2';
 
 const {
@@ -54,6 +55,22 @@ const hipLinkTokenSchema = new mongoose.Schema({
         trim: true,
         default: null,
     },
+    pendingRequestIds: {
+        type: [String],
+        default: [],
+    },
+    activeRequestStartedAt: {
+        type: Date,
+        default: null,
+    },
+    lastRequestAttemptAt: {
+        type: Date,
+        default: null,
+    },
+    ambiguousTimeout: {
+        type: Boolean,
+        default: false,
+    },
     tokenHash: {
         type: String,
         default: null,
@@ -93,6 +110,10 @@ const hipLinkTokenSchema = new mongoose.Schema({
         type: Date,
         default: null,
     },
+    expiredAt: {
+        type: Date,
+        default: null,
+    },
     error: {
         type: new mongoose.Schema({
             code: { type: String, default: null },
@@ -105,6 +126,7 @@ const hipLinkTokenSchema = new mongoose.Schema({
 hipLinkTokenSchema.index({ hospitalId: 1, abhaAddress: 1, status: 1 });
 hipLinkTokenSchema.index({ hospitalId: 1, patientId: 1, patientModel: 1 });
 hipLinkTokenSchema.index({ requestId: 1 });
+hipLinkTokenSchema.index({ hospitalId: 1, pendingRequestIds: 1 });
 
 hipLinkTokenSchema.pre('validate', function (next) {
     if (this && this.issuedAt && !this.expiresAt) {
@@ -112,6 +134,25 @@ hipLinkTokenSchema.pre('validate', function (next) {
     }
     next();
 });
+
+hipLinkTokenSchema.methods.isExpired = function (nowMs = Date.now()) {
+    if (this.status === 'EXPIRED') return true;
+    if (this.status === 'READY' && this.expiresAt) {
+        const expMs = new Date(this.expiresAt).getTime();
+        if (!Number.isNaN(expMs) && expMs <= nowMs) return true;
+    }
+    return false;
+};
+
+hipLinkTokenSchema.methods.isPendingActive = function (windowMs = DEFAULT_PENDING_WINDOW_MS, nowMs = Date.now()) {
+    if (this.status !== 'PENDING') return false;
+    const startedRaw = this.activeRequestStartedAt || this.lastRequestAttemptAt || this.updatedAt || this.createdAt;
+    if (!startedRaw) return true;
+    const startedMs = new Date(startedRaw).getTime();
+    if (Number.isNaN(startedMs)) return true;
+    const elapsed = nowMs - startedMs;
+    return elapsed >= 0 && elapsed < windowMs;
+};
 
 hipLinkTokenSchema.methods.isUsable = function () {
     if (this.status !== 'READY' || !this.tokenEncrypted) return false;
@@ -137,6 +178,9 @@ hipLinkTokenSchema.methods.encryptLinkToken = function (plainToken, options = {}
     this.issuedAt = issuedAt;
     this.expiresAt = options.expiresAt ? new Date(options.expiresAt) : new Date(issuedAt.getTime() + ttlMs);
     this.revokedAt = null;
+    this.expiredAt = null;
+    this.activeRequestStartedAt = null;
+    this.ambiguousTimeout = false;
     this.error = { code: null, message: null };
     return this;
 };
@@ -156,6 +200,7 @@ hipLinkTokenSchema.set('toJSON', {
 
 hipLinkTokenSchema.statics.DEFAULT_LINK_TOKEN_TTL_DAYS = DEFAULT_LINK_TOKEN_TTL_DAYS;
 hipLinkTokenSchema.statics.DEFAULT_LINK_TOKEN_TTL_MS = DEFAULT_LINK_TOKEN_TTL_MS;
+hipLinkTokenSchema.statics.DEFAULT_PENDING_WINDOW_MS = DEFAULT_PENDING_WINDOW_MS;
 hipLinkTokenSchema.statics.encryptToken = encryptToken;
 hipLinkTokenSchema.statics.decryptToken = decryptToken;
 hipLinkTokenSchema.statics.validateEncryptionConfig = validateEncryptionConfig;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import toast from 'react-hot-toast';
 import {
     FiLink,
@@ -312,6 +312,9 @@ const HipCareContextPanel = ({
 
     const [selectedRefs, setSelectedRefs] = useState([]);
     const [generatingToken, setGeneratingToken] = useState(false);
+    const [tokenRetryCooldownActive, setTokenRetryCooldownActive] = useState(false);
+    const linkTokenSubmitRef = useRef(false);
+    const tokenCooldownTimerRef = useRef(null);
     const [linkingRefs, setLinkingRefs] = useState(false);
     const [notifyingRef, setNotifyingRef] = useState(null);
 
@@ -388,6 +391,15 @@ const HipCareContextPanel = ({
             clearTimeout(initTimer);
         };
     }, [resolvedPatientId, fetchAll]);
+
+    useEffect(() => {
+        return () => {
+            if (tokenCooldownTimerRef.current) {
+                clearTimeout(tokenCooldownTimerRef.current);
+                tokenCooldownTimerRef.current = null;
+            }
+        };
+    }, []);
 
     const hasPendingAsyncWork = useMemo(() => {
         if (tokenStatus?.status === 'PENDING') return true;
@@ -505,7 +517,10 @@ const HipCareContextPanel = ({
     };
 
     const handleGenerateToken = async (forceRefresh = false) => {
-        if (!resolvedPatientId) return;
+        if (!resolvedPatientId || linkTokenSubmitRef.current || generatingToken || tokenStatus?.status === 'PENDING' || tokenRetryCooldownActive) {
+            return;
+        }
+        linkTokenSubmitRef.current = true;
         setGeneratingToken(true);
         try {
             const res = await generatePatientLinkToken(resolvedPatientId, {
@@ -517,6 +532,7 @@ const HipCareContextPanel = ({
                     ...(prev || {}),
                     status: 'READY',
                     isUsable: true,
+                    mocked: false,
                     abhaAddress: res.abhaAddress || prev?.abhaAddress || null,
                     issuedAt: res.issuedAt || prev?.issuedAt || null,
                     expiresAt: res.expiresAt || prev?.expiresAt || null,
@@ -540,6 +556,7 @@ const HipCareContextPanel = ({
                 setTokenStatus((prev) => ({
                     ...(prev || {}),
                     status: res?.status || res?.tokenStatus || 'PENDING',
+                    mocked: false,
                     isUsable: false,
                     abhaAddress: res?.abhaAddress || prev?.abhaAddress || null,
                     requestId: res?.requestId || null,
@@ -551,8 +568,34 @@ const HipCareContextPanel = ({
             }
             await fetchAll({ silent: true });
         } catch (err) {
-            toast.error(formatHipApiError(err, 'Failed to request link token'));
+            const errData = err?.response?.data || {};
+            const errCode = String(errData?.code || errData?.abdmCode || '').toUpperCase().trim();
+            if (err?.response?.status === 409 && errCode === 'LINK_TOKEN_PENDING') {
+                setTokenStatus((prev) => ({
+                    ...(prev || {}),
+                    status: 'PENDING',
+                    isUsable: false,
+                    requestId: errData.requestId || errData.existingRequestId || prev?.requestId || null,
+                    ambiguousTimeout: Boolean(errData.ambiguousTimeout),
+                }));
+                toast(formatHipApiError(err, 'Link token request is already pending ABDM callback'), { icon: '⏳' });
+            } else {
+                toast.error(formatHipApiError(err, 'Failed to request link token'));
+                if (errCode === 'ABDM-1092' || err?.response?.status === 409) {
+                    const cooldownMs = Math.min(15, Math.max(5, Number(errData?.retryAfterSeconds) || 8)) * 1000;
+                    setTokenRetryCooldownActive(true);
+                    if (tokenCooldownTimerRef.current) {
+                        clearTimeout(tokenCooldownTimerRef.current);
+                    }
+                    tokenCooldownTimerRef.current = setTimeout(() => {
+                        setTokenRetryCooldownActive(false);
+                        tokenCooldownTimerRef.current = null;
+                    }, cooldownMs);
+                }
+            }
+            await fetchAll({ silent: true });
         } finally {
+            linkTokenSubmitRef.current = false;
             setGeneratingToken(false);
         }
     };
@@ -749,12 +792,14 @@ const HipCareContextPanel = ({
         return null;
     }
 
+    const isTokenPending = tokenStatus?.status === 'PENDING';
+    const isTokenExpired = tokenStatus?.status === 'EXPIRED' || (tokenStatus?.status === 'READY' && !tokenStatus?.isUsable);
     const tokenIsUsable = Boolean(tokenStatus?.status === 'READY' && tokenStatus?.isUsable);
     const tokenBannerModifier = tokenIsUsable
         ? 'abdm-hip-banner--ready'
-        : (tokenStatus?.status === 'PENDING' || tokenStatus?.status === 'MOCKED')
+        : (isTokenPending || tokenStatus?.status === 'MOCKED')
             ? 'abdm-hip-banner--pending'
-            : (tokenStatus?.status === 'EXPIRED' || tokenStatus?.status === 'FAILED' || tokenStatus?.status === 'REVOKED')
+            : (isTokenExpired || tokenStatus?.status === 'FAILED' || tokenStatus?.status === 'REVOKED')
                 ? 'abdm-hip-banner--expired'
                 : '';
 
@@ -842,26 +887,49 @@ const HipCareContextPanel = ({
                 </div>
 
                 <div className="abdm-hip-banner-meta">
-                    {tokenStatus?.status !== 'PENDING' && tokenStatus?.expiresAt && (
+                    {!isTokenPending && tokenStatus?.expiresAt && (
                         <span>Expires: <strong>{formatDateTime(tokenStatus.expiresAt)}</strong></span>
                     )}
-                    {tokenStatus?.status === 'PENDING' && tokenStatus?.requestId && (
-                        <span className="abdm-hip-mono">Req: {tokenStatus.requestId.slice(0, 8)}…</span>
+                    {isTokenPending && tokenStatus?.requestId && (
+                        <span className="abdm-hip-mono">
+                            Req: {tokenStatus.requestId.slice(0, 8)}…
+                            {tokenStatus?.ambiguousTimeout ? ' (Gateway timeout — checking callback)' : ' (Awaiting callback)'}
+                        </span>
                     )}
                     {tokenStatus?.error?.message && (
-                        <span style={{ color: '#b91c1c' }}>{tokenStatus.error.message}</span>
+                        <span style={{ color: '#b91c1c' }}>
+                            {tokenStatus.error.code ? `[${tokenStatus.error.code}] ` : ''}
+                            {tokenStatus.error.message}
+                        </span>
                     )}
                     <button
                         type="button"
                         className="abdm-hip-btn abdm-hip-btn--secondary abdm-hip-btn--sm"
-                        disabled={generatingToken}
+                        disabled={generatingToken || isTokenPending || tokenRetryCooldownActive}
+                        title={
+                            isTokenPending
+                                ? 'Link token request is currently pending ABDM Gateway callback'
+                                : tokenRetryCooldownActive
+                                    ? 'Please wait briefly before retrying to avoid duplicate ABDM-1092 requests'
+                                    : undefined
+                        }
                         onClick={() => handleGenerateToken(Boolean(tokenIsUsable || tokenStatus?.mocked))}
                     >
                         {generatingToken
                             ? 'Requesting...'
-                            : tokenIsUsable
-                                ? 'Force Refresh Token'
-                                : 'Generate 6-Month Link Token'}
+                            : isTokenPending
+                                ? 'Request Pending Callback...'
+                                : tokenRetryCooldownActive
+                                    ? 'Please Wait Before Retry...'
+                                    : tokenIsUsable
+                                        ? 'Force Refresh Token'
+                                        : tokenStatus?.status === 'MOCKED'
+                                            ? 'Generate Live 6-Month Token'
+                                            : tokenStatus?.status === 'FAILED'
+                                                ? 'Retry Link Token Generation'
+                                                : isTokenExpired
+                                                    ? 'Renew Expired Link Token'
+                                                    : 'Generate 6-Month Link Token'}
                     </button>
                 </div>
             </div>

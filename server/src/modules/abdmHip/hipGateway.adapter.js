@@ -225,6 +225,48 @@ function isMockSmsNotifyEnabled(abdmConfig = defaultConfig) {
     return isMockLinkTokenEnabled(abdmConfig);
 }
 
+function maskAbhaNumberForLog(rawAbhaNumber) {
+    const digits = String(rawAbhaNumber || '').replace(/\D/g, '');
+    if (!digits) return null;
+    if (digits.length <= 4) return '*'.repeat(digits.length);
+    return `${'*'.repeat(digits.length - 4)}${digits.slice(-4)}`;
+}
+
+function maskAbhaAddressForLog(rawAbhaAddress) {
+    const str = String(rawAbhaAddress || '').trim();
+    if (!str) return null;
+    const atIdx = str.indexOf('@');
+    if (atIdx <= 0) return '[REDACTED]';
+    const local = str.slice(0, atIdx);
+    const domain = str.slice(atIdx);
+    const prefix = local.slice(0, Math.min(2, local.length));
+    return `${prefix}***${domain}`;
+}
+
+function sanitizeOutboundLogBody(path, body) {
+    if (!body || typeof body !== 'object') return body;
+    if (path === HIP_V3_PATHS.SMS_NOTIFY && body.notification) {
+        return {
+            notification: {
+                phoneNo: body.notification.phoneNo
+                    ? `******${String(body.notification.phoneNo).slice(-4)}`
+                    : null,
+                hip: body.notification.hip,
+            },
+        };
+    }
+    if (path === HIP_V3_PATHS.GENERATE_LINK_TOKEN) {
+        return {
+            abhaNumber: maskAbhaNumberForLog(body.abhaNumber),
+            abhaAddress: maskAbhaAddressForLog(body.abhaAddress),
+            name: body.name ? '[REDACTED]' : null,
+            gender: body.gender || null,
+            yearOfBirth: body.yearOfBirth ?? null,
+        };
+    }
+    return body;
+}
+
 function sanitizeHeaders(headers) {
     if (headers === undefined || headers === null) return null;
     if (typeof headers !== 'object') return headers;
@@ -470,16 +512,7 @@ class HipGatewayAdapter {
                 });
 
                 if (shouldLogSanitizedOutbound) {
-                    const logData = path === HIP_V3_PATHS.SMS_NOTIFY && body && body.notification
-                        ? {
-                            notification: {
-                                phoneNo: body.notification.phoneNo
-                                    ? `******${String(body.notification.phoneNo).slice(-4)}`
-                                    : null,
-                                hip: body.notification.hip,
-                            },
-                        }
-                        : body;
+                    const logData = sanitizeOutboundLogBody(path, body);
                     console.log('[ABDM-HIP Gateway] Outbound request:', {
                         method: 'POST',
                         url,
@@ -516,7 +549,9 @@ class HipGatewayAdapter {
                     url,
                     requestUrl: url,
                     requestHeaders: shouldLogSanitizedOutbound ? headers : undefined,
-                    requestData: shouldLogSanitizedOutbound && path !== HIP_V3_PATHS.SMS_NOTIFY ? body : undefined,
+                    requestData: shouldLogSanitizedOutbound
+                        ? sanitizeOutboundLogBody(path, body)
+                        : undefined,
                     includeOutboundRequest: shouldLogSanitizedOutbound,
                 });
                 throw err;
@@ -550,7 +585,7 @@ class HipGatewayAdapter {
                 method: 'POST',
                 url,
                 headers: sanitizeHeaders(headers),
-                data: body,
+                data: sanitizeOutboundLogBody(path, body),
                 mocked: true,
             }
         );
@@ -866,6 +901,7 @@ module.exports.AbdmOutboundBlockedError = AbdmOutboundBlockedError;
 module.exports.assertOutboundAllowed = assertOutboundAllowed;
 module.exports.validateDataPushUrl = validateDataPushUrl;
 module.exports.sanitizeHeaders = sanitizeHeaders;
+module.exports.sanitizeOutboundLogBody = sanitizeOutboundLogBody;
 module.exports.isMockLinkTokenEnabled = isMockLinkTokenEnabled;
 module.exports.isMockCareContextLinkEnabled = isMockCareContextLinkEnabled;
 module.exports.isMockSmsNotifyEnabled = isMockSmsNotifyEnabled;
