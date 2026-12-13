@@ -394,7 +394,7 @@ const ScanShareDashboard = ({ onBack = null, title = 'ABDM Scan & Share Counter 
                                     </div>
                                 )}
                                 <label className="abdm-input-label">Counter Context ID</label>
-                                <div className="abdm-inline-row" style={{ marginBottom: '6px' }}>
+                                <div className="abdm-inline-row" style={{ marginBottom: '6px', flexWrap: 'wrap' }}>
                                     <input
                                         type="text"
                                         className="abdm-input"
@@ -405,20 +405,58 @@ const ScanShareDashboard = ({ onBack = null, title = 'ABDM Scan & Share Counter 
                                     <button type="button" className="abdm-btn abdm-btn-outline abdm-btn-sm" onClick={handleSaveCounter}>
                                         Save Counter
                                     </button>
+                                    {counterId !== 'OPD1' && (
+                                        <button
+                                            type="button"
+                                            className="abdm-btn abdm-btn-secondary abdm-btn-sm"
+                                            onClick={() => setCounterId('OPD1')}
+                                            title="Switch to 1–20 alphanumeric counter ID recommended by ABDM Scan & Share guidelines"
+                                        >
+                                            Use OPD1
+                                        </button>
+                                    )}
                                 </div>
                                 {statusData?.hipRegistered && statusData?.qrDataUrl ? (
-                                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                                        <a
-                                            href={statusData.qrDataUrl}
-                                            download={`scan-share-qr-${debouncedCounterId}.png`}
-                                            className="abdm-btn abdm-btn-outline abdm-btn-sm"
-                                            style={{ textDecoration: 'none' }}
-                                        >
-                                            <FiDownload /> Download PNG
-                                        </a>
-                                        <button type="button" className="abdm-btn abdm-btn-secondary abdm-btn-sm" onClick={handlePrintPoster}>
-                                            Print Counter Poster
-                                        </button>
+                                    <div style={{ display: 'grid', gap: '6px' }}>
+                                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                                            <a
+                                                href={statusData.qrDataUrl}
+                                                download={`scan-share-qr-${debouncedCounterId}.png`}
+                                                className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                style={{ textDecoration: 'none' }}
+                                            >
+                                                <FiDownload /> Download PNG
+                                            </a>
+                                            <button type="button" className="abdm-btn abdm-btn-secondary abdm-btn-sm" onClick={handlePrintPoster}>
+                                                Print Counter Poster
+                                            </button>
+                                            {statusData?.qrPayloadUrl && (
+                                                <button
+                                                    type="button"
+                                                    className="abdm-btn abdm-btn-outline abdm-btn-sm"
+                                                    onClick={async () => {
+                                                        try {
+                                                            await navigator.clipboard.writeText(statusData.qrPayloadUrl);
+                                                            toast.success('Copied Scan & Share QR URL');
+                                                        } catch {
+                                                            toast.error('Unable to copy QR URL');
+                                                        }
+                                                    }}
+                                                >
+                                                    Copy QR URL
+                                                </button>
+                                            )}
+                                        </div>
+                                        {statusData?.qrPayloadUrl && (
+                                            <div style={{ fontSize: '11px', color: '#334155', background: '#fff', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '4px 8px', wordBreak: 'break-all' }}>
+                                                <strong>QR Payload:</strong> <code>{statusData.qrPayloadUrl}</code>
+                                            </div>
+                                        )}
+                                        {String(statusData?.qrPayloadUrl || '').includes('phrsbx.abdm.gov.in') && (
+                                            <div style={{ fontSize: '11px', color: '#92400e', background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '6px', padding: '5px 8px', lineHeight: 1.4 }}>
+                                                <strong>Sandbox App Required:</strong> Scan with official <strong>ABHA Sandbox App (APK)</strong> or <strong>phrsbx.abdm.gov.in</strong>. Public Play Store Aarogya Setu / Production ABHA apps reject Sandbox QRs.
+                                            </div>
+                                        )}
                                     </div>
                                 ) : (
                                     <div style={{ fontSize: '11.5px', color: '#b91c1c' }}>

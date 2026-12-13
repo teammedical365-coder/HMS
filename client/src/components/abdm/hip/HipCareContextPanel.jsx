@@ -255,6 +255,14 @@ const renderLinkStatusPill = (status) => {
 
 const renderTokenStatusPill = (tokenStatus) => {
     const status = tokenStatus?.status || 'NOT_REQUESTED';
+    if (status === 'MOCKED' || (tokenStatus?.mocked && !tokenStatus?.isUsable)) {
+        return (
+            <span className="abdm-hip-pill abdm-hip-pill--amber">
+                <FiAlertCircle size={12} />
+                Simulated (Mock) — Refresh for Live ABDM
+            </span>
+        );
+    }
     if (status === 'READY' && tokenStatus?.isUsable) {
         return (
             <span className="abdm-hip-pill abdm-hip-pill--green">
@@ -398,7 +406,11 @@ const HipCareContextPanel = ({
     }, [hasPendingAsyncWork, resolvedPatientId, fetchAll]);
 
     const linkableCareContexts = useMemo(
-        () => careContexts.filter((cc) => cc.linkStatus === 'CREATED' || cc.linkStatus === 'FAILED'),
+        () => careContexts.filter(
+            (cc) => cc.linkStatus === 'CREATED' ||
+                cc.linkStatus === 'FAILED' ||
+                (cc.linkStatus === 'LINKED' && Boolean(cc.metadata?.mockLinked))
+        ),
         [careContexts]
     );
 
@@ -739,7 +751,7 @@ const HipCareContextPanel = ({
     const tokenIsUsable = Boolean(tokenStatus?.status === 'READY' && tokenStatus?.isUsable);
     const tokenBannerModifier = tokenIsUsable
         ? 'abdm-hip-banner--ready'
-        : tokenStatus?.status === 'PENDING'
+        : (tokenStatus?.status === 'PENDING' || tokenStatus?.status === 'MOCKED')
             ? 'abdm-hip-banner--pending'
             : (tokenStatus?.status === 'EXPIRED' || tokenStatus?.status === 'FAILED' || tokenStatus?.status === 'REVOKED')
                 ? 'abdm-hip-banner--expired'
@@ -889,7 +901,8 @@ const HipCareContextPanel = ({
                         </thead>
                         <tbody>
                             {careContexts.map((cc) => {
-                                const linkable = cc.linkStatus === 'CREATED' || cc.linkStatus === 'FAILED';
+                                const isMockLinked = cc.linkStatus === 'LINKED' && Boolean(cc.metadata?.mockLinked);
+                                const linkable = cc.linkStatus === 'CREATED' || cc.linkStatus === 'FAILED' || isMockLinked;
                                 const checked = selectedRefs.includes(cc.referenceNumber);
                                 return (
                                     <tr key={cc._id || cc.referenceNumber}>
@@ -917,8 +930,22 @@ const HipCareContextPanel = ({
                                         <td>{formatDateOnly(cc.recordDate)}</td>
                                         <td>
                                             <div className="abdm-hip-stack" style={{ gap: 4 }}>
-                                                <div>{renderLinkStatusPill(cc.linkStatus)}</div>
-                                                {cc.linkStatus === 'LINKED' && cc.linkedAt && (
+                                                <div>
+                                                    {isMockLinked ? (
+                                                        <span className="abdm-hip-pill abdm-hip-pill--amber">
+                                                            <FiAlertCircle size={12} />
+                                                            Simulated (Mock)
+                                                        </span>
+                                                    ) : (
+                                                        renderLinkStatusPill(cc.linkStatus)
+                                                    )}
+                                                </div>
+                                                {isMockLinked && (
+                                                    <span className="abdm-hip-muted" style={{ color: '#92400e' }}>
+                                                        Local mock only — select &amp; link for live ABDM Gateway
+                                                    </span>
+                                                )}
+                                                {cc.linkStatus === 'LINKED' && !isMockLinked && cc.linkedAt && (
                                                     <span className="abdm-hip-muted">
                                                         {cc.linkMethod === 'USER_INITIATED' ? 'User Linked' : 'HIP Linked'} · {formatDateOnly(cc.linkedAt)}
                                                     </span>
@@ -954,7 +981,7 @@ const HipCareContextPanel = ({
                                                     <FiCode size={12} />
                                                     Preview FHIR
                                                 </button>
-                                                {cc.linkStatus === 'LINKED' && (
+                                                {cc.linkStatus === 'LINKED' && !isMockLinked && (
                                                     <button
                                                         type="button"
                                                         className="abdm-hip-btn abdm-hip-btn--secondary abdm-hip-btn--sm"

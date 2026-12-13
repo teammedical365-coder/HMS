@@ -410,6 +410,9 @@ const AbdmHiuConsentsPanel = ({
                                             Created: {formatDateTime(c.createdAt)} • Range:{' '}
                                             {formatDateTime(c.permission?.dateRange?.from)} → {formatDateTime(c.permission?.dateRange?.to)}
                                             {' • '}Expiry: {formatDateTime(c.permission?.dataEraseAt)}
+                                            {c.revokedAt ? ` • Revoked: ${formatDateTime(c.revokedAt)}` : ''}
+                                            {!c.revokedAt && c.deniedAt ? ` • Denied: ${formatDateTime(c.deniedAt)}` : ''}
+                                            {!c.revokedAt && !c.deniedAt && c.expiredAt ? ` • Expired: ${formatDateTime(c.expiredAt)}` : ''}
                                         </div>
                                         {(c.errorCode || c.errorMessage) && (
                                             <div style={{ fontSize: '0.72rem', color: '#b91c1c', marginTop: 3 }}>

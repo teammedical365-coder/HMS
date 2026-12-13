@@ -3,7 +3,13 @@ const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 const defaultConfig = require('../abdm/abdm.config');
 const defaultGateway = require('./hipGateway.adapter');
-const { isMockLinkTokenEnabled, isMockCareContextLinkEnabled, isMockSmsNotifyEnabled } = require('./hipGateway.adapter');
+const {
+    isMockLinkTokenEnabled,
+    isMockCareContextLinkEnabled,
+    isMockSmsNotifyEnabled,
+    isMockPersistedLinkToken,
+    hasConfiguredGatewayCredentials,
+} = require('./hipGateway.adapter');
 const { encryptToken } = require('../../models/abdmLinkToken.model');
 const defaultPatientResolver = require('./hipPatientResolver.service');
 const {
@@ -359,11 +365,13 @@ function createHipLinkingService({
                 { hospitalId, patientId: patient.patientId, patientModel: patient.patientModel, status: 'READY' },
                 { issuedAt: -1, updatedAt: -1 }
             );
+            const allowMockToken = isMockLinkTokenEnabled(config);
+            const persistedMockToken = isMockPersistedLinkToken(existingToken);
             const existingNotExpired = Boolean(
                 existingToken && (!existingToken.expiresAt || new Date(existingToken.expiresAt).getTime() > Date.now())
             );
             const mockTokenReusable = Boolean(
-                isMockLinkTokenEnabled(config) &&
+                allowMockToken &&
                 existingToken &&
                 existingToken.status === 'READY' &&
                 existingNotExpired &&
@@ -371,6 +379,7 @@ function createHipLinkingService({
             );
             const existingUsable = Boolean(
                 existingToken &&
+                (allowMockToken || !persistedMockToken) &&
                 ((typeof existingToken.isUsable === 'function' && existingToken.isUsable()) || mockTokenReusable)
             );
             if (existingUsable) {
@@ -615,6 +624,15 @@ function createHipLinkingService({
             { issuedAt: -1, updatedAt: -1 }
         );
         const mockCareContextLink = isMockCareContextLinkEnabled(config);
+        const persistedMockToken = isMockPersistedLinkToken(tokenDoc);
+        const liveCredentialsConfigured = hasConfiguredGatewayCredentials(config);
+        if (!mockCareContextLink && persistedMockToken && liveCredentialsConfigured) {
+            throw createServiceError(
+                'Stored HIP link token was simulated in Local Mock Mode and cannot be used with live ABDM Gateway. Click Force Refresh Token to generate a real ABDM link token.',
+                409,
+                'LINK_TOKEN_REQUIRED'
+            );
+        }
         const tokenNotExpired = Boolean(
             tokenDoc && (!tokenDoc.expiresAt || new Date(tokenDoc.expiresAt).getTime() > Date.now())
         );
@@ -641,6 +659,13 @@ function createHipLinkingService({
         if (!decryptedLinkToken && mockUsable) {
             decryptedLinkToken = `mock-abdm-link-token-${tokenDoc.requestId || 'local'}`;
         }
+        if (!mockCareContextLink && liveCredentialsConfigured && typeof decryptedLinkToken === 'string' && decryptedLinkToken.startsWith('mock-abdm-link-token-')) {
+            throw createServiceError(
+                'Stored HIP link token was simulated in Local Mock Mode and cannot be used with live ABDM Gateway. Click Force Refresh Token to generate a real ABDM link token.',
+                409,
+                'LINK_TOKEN_REQUIRED'
+            );
+        }
         if (!decryptedLinkToken) {
             throw createServiceError('Unable to decrypt ABDM link token', 409, 'LINK_TOKEN_REQUIRED');
         }
@@ -649,8 +674,15 @@ function createHipLinkingService({
             hospitalId,
             patientId: patient.patientId,
             patientModel: patient.patientModel,
-            linkStatus: { $in: ['CREATED', 'FAILED'] },
         };
+        if (mockCareContextLink) {
+            ccQuery.linkStatus = { $in: ['CREATED', 'FAILED'] };
+        } else {
+            ccQuery.$or = [
+                { linkStatus: { $in: ['CREATED', 'FAILED'] } },
+                { linkStatus: 'LINKED', 'metadata.mockLinked': true },
+            ];
+        }
         if (Array.isArray(careContextRefs) && careContextRefs.length > 0) {
             ccQuery.referenceNumber = { $in: careContextRefs.map((r) => String(r).trim()) };
         }
@@ -687,6 +719,8 @@ function createHipLinkingService({
                         linkedAt: now,
                         lastRequestId: requestId,
                         abhaAddress: patient.abhaAddress,
+                        'metadata.mockLinked': true,
+                        'metadata.mockRequestId': requestId,
                         error: { code: null, message: null },
                     },
                 }
@@ -752,6 +786,7 @@ function createHipLinkingService({
                     linkStatus: 'LINK_REQUESTED',
                     lastRequestId: sentRequestId,
                     abhaAddress: patient.abhaAddress,
+                    'metadata.mockLinked': false,
                     error: { code: null, message: null },
                 },
             }
@@ -802,6 +837,7 @@ function createHipLinkingService({
                         linkStatus: 'LINKED',
                         linkMethod: 'HIP_INITIATED',
                         linkedAt: now,
+                        'metadata.mockLinked': false,
                         error: { code: null, message: null },
                     },
                 }

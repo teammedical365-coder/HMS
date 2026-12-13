@@ -5,7 +5,7 @@ const { extractGatewayErrorDetails } = defaultLinkingService;
 const defaultDataFlowService = require('./hipDataFlow.service');
 const defaultFhirBuilder = require('./hipFhirBuilder.service');
 const defaultPatientResolver = require('./hipPatientResolver.service');
-const { isMockLinkTokenEnabled, sanitizeHeaders } = require('./hipGateway.adapter');
+const { isMockLinkTokenEnabled, isMockPersistedLinkToken, sanitizeHeaders } = require('./hipGateway.adapter');
 
 const DENIED_ROLE_COMPACTS = new Set([
     'accountant', 'pharmacist', 'pharmacy', 'lab', 'labadmin', 'labmanager',
@@ -286,18 +286,26 @@ function createAbdmHipController({
                 });
             }
 
+            const allowMockToken = isMockLinkTokenEnabled();
+            const persistedMockToken = isMockPersistedLinkToken(tokenDoc);
             const mockUsable = Boolean(
-                isMockLinkTokenEnabled() &&
+                allowMockToken &&
                 tokenDoc.status === 'READY' &&
                 tokenDoc.tokenHash &&
                 (!tokenDoc.expiresAt || new Date(tokenDoc.expiresAt).getTime() > Date.now())
             );
+            const realUsable = Boolean(
+                !persistedMockToken &&
+                (typeof tokenDoc.isUsable === 'function' ? tokenDoc.isUsable() : false)
+            );
+            const simulatedInLiveMode = Boolean(!allowMockToken && persistedMockToken);
 
             return res.json({
                 success: true,
                 data: {
-                    status: tokenDoc.status || 'NOT_REQUESTED',
-                    isUsable: (typeof tokenDoc.isUsable === 'function' ? tokenDoc.isUsable() : false) || mockUsable,
+                    status: simulatedInLiveMode ? 'MOCKED' : (tokenDoc.status || 'NOT_REQUESTED'),
+                    isUsable: realUsable || mockUsable,
+                    mocked: persistedMockToken || undefined,
                     abhaAddress: tokenDoc.abhaAddress || null,
                     requestId: tokenDoc.requestId || null,
                     issuedAt: tokenDoc.issuedAt || null,

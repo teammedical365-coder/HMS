@@ -1,4 +1,5 @@
 'use strict';
+const crypto = require('crypto');
 const net = require('net');
 const https = require('https');
 const axios = require('axios');
@@ -145,6 +146,10 @@ function isMockLinkTokenEnabled(abdmConfig = defaultConfig) {
     if (nodeEnv === 'production' || cfgEnv === 'production' || (abdmConfig && abdmConfig.env === 'production')) {
         return false;
     }
+    // Never allow ABDM_MOCK_LINK_TOKEN=true to hijack live Gateway calls when ABDM credentials are configured
+    if (hasConfiguredGatewayCredentials(abdmConfig)) {
+        return false;
+    }
     return process.env.ABDM_MOCK_LINK_TOKEN === 'true';
 }
 
@@ -154,11 +159,42 @@ function isMockCareContextLinkEnabled(abdmConfig = defaultConfig) {
     if (nodeEnv === 'production' || cfgEnv === 'production' || (abdmConfig && abdmConfig.env === 'production')) {
         return false;
     }
+    // Never allow mock care-context linking when live ABDM Gateway credentials are configured
+    if (hasConfiguredGatewayCredentials(abdmConfig)) {
+        return false;
+    }
     const rawFlag = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
     if (rawFlag !== undefined && String(rawFlag).trim() !== '') {
         return rawFlag === 'true';
     }
     return isMockLinkTokenEnabled(abdmConfig);
+}
+
+/**
+ * Identifies whether a persisted HipLinkToken record was generated locally in mock mode
+ * (`mock-abdm-link-token-<requestId>`) so it is never replayed as X-LINK-TOKEN to live ABDM Gateway.
+ */
+function isMockPersistedLinkToken(tokenDoc) {
+    if (!tokenDoc) return false;
+    if (tokenDoc.encryptionVersion === 'mock' || tokenDoc.mocked === true) return true;
+    if (tokenDoc.requestId && tokenDoc.tokenHash) {
+        const expectedMockHash = crypto
+            .createHash('sha256')
+            .update(`mock-abdm-link-token-${tokenDoc.requestId}`, 'utf8')
+            .digest('hex');
+        if (tokenDoc.tokenHash === expectedMockHash) return true;
+    }
+    if (tokenDoc.tokenEncrypted && typeof tokenDoc.decryptLinkToken === 'function') {
+        try {
+            const plain = tokenDoc.decryptLinkToken();
+            if (typeof plain === 'string' && plain.startsWith('mock-abdm-link-token-')) {
+                return true;
+            }
+        } catch (_) {
+            // Ignore decryption errors if encryption key is absent or ciphertext invalid
+        }
+    }
+    return false;
 }
 
 function hasConfiguredGatewayCredentials(abdmConfig = defaultConfig) {
@@ -833,3 +869,5 @@ module.exports.sanitizeHeaders = sanitizeHeaders;
 module.exports.isMockLinkTokenEnabled = isMockLinkTokenEnabled;
 module.exports.isMockCareContextLinkEnabled = isMockCareContextLinkEnabled;
 module.exports.isMockSmsNotifyEnabled = isMockSmsNotifyEnabled;
+module.exports.isMockPersistedLinkToken = isMockPersistedLinkToken;
+module.exports.hasConfiguredGatewayCredentials = hasConfiguredGatewayCredentials;

@@ -102,9 +102,12 @@ const formatDateTime = (val) => {
     return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
 };
 
-const toDateTimeLocalValue = (dateObj) => {
-    const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
-    if (Number.isNaN(d.getTime())) return '';
+const toDateTimeLocalValue = (dateObj, { roundUpMinute = false } = {}) => {
+    const raw = dateObj instanceof Date ? new Date(dateObj.getTime()) : new Date(dateObj);
+    if (Number.isNaN(raw.getTime())) return '';
+    const d = (roundUpMinute && (raw.getSeconds() !== 0 || raw.getMilliseconds() !== 0))
+        ? new Date(Math.ceil(raw.getTime() / 60000) * 60000)
+        : raw;
     const pad = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
@@ -866,11 +869,20 @@ const AbdmHiuDashboard = ({
 
     const prefillHealthInfoFormFromArtefact = (artefact) => {
         setHiSubmitError(null);
+        const artFromRaw = artefact?.permission?.dateRange?.from || '';
+        const artToRaw = artefact?.permission?.dateRange?.to || '';
+        const artToMs = artToRaw ? new Date(artToRaw).getTime() : NaN;
+        let prefillFrom = artFromRaw ? toDateTimeLocalValue(artFromRaw, { roundUpMinute: true }) : '';
+        const prefillTo = artToRaw ? toDateTimeLocalValue(artToRaw) : '';
+        // If rounding `from` up by 1 minute pushed it past `to`, fall back to unrounded local minute cleanly
+        if (prefillFrom && !Number.isNaN(artToMs) && new Date(prefillFrom).getTime() > artToMs) {
+            prefillFrom = toDateTimeLocalValue(artFromRaw, { roundUpMinute: false });
+        }
         setHiForm({
             consentId: artefact?.consentId || '',
             hipId: artefact?.hip?.id || '',
-            dateFrom: artefact?.permission?.dateRange?.from ? toDateTimeLocalValue(artefact.permission.dateRange.from) : '',
-            dateTo: artefact?.permission?.dateRange?.to ? toDateTimeLocalValue(artefact.permission.dateRange.to) : '',
+            dateFrom: prefillFrom,
+            dateTo: prefillTo,
             requestedHiTypes: Array.isArray(artefact?.hiTypes) ? artefact.hiTypes : [],
             careContextRefsText: Array.isArray(artefact?.careContexts)
                 ? artefact.careContexts.map((c) => c.careContextReference).filter(Boolean).join(', ')
@@ -922,16 +934,31 @@ const AbdmHiuDashboard = ({
 
         setActionBusy(true);
         try {
+            let resolvedRange;
+            if (hiForm.dateFrom && hiForm.dateTo) {
+                let fromIso = parseDateTimeInputToIso(hiForm.dateFrom, { endOfDayFallback: false, clampToNow: false });
+                const toIso = parseDateTimeInputToIso(hiForm.dateTo, { endOfDayFallback: true, clampToNow: false });
+                const artFromMs = selectedArtefact?.permission?.dateRange?.from
+                    ? new Date(selectedArtefact.permission.dateRange.from).getTime()
+                    : NaN;
+                const parsedFromMs = fromIso ? new Date(fromIso).getTime() : NaN;
+                const parsedToMs = toIso ? new Date(toIso).getTime() : NaN;
+                if (
+                    !Number.isNaN(artFromMs) &&
+                    !Number.isNaN(parsedFromMs) &&
+                    parsedFromMs < artFromMs &&
+                    (artFromMs - parsedFromMs) < 60000 &&
+                    (Number.isNaN(parsedToMs) || artFromMs <= parsedToMs)
+                ) {
+                    fromIso = new Date(artFromMs).toISOString();
+                }
+                resolvedRange = { from: fromIso, to: toIso };
+            }
             const payload = {
                 consentId: hiForm.consentId.trim(),
                 hipId: hiForm.hipId.trim() || undefined,
                 requestedHiTypes: hiForm.requestedHiTypes.length > 0 ? hiForm.requestedHiTypes : undefined,
-                dateRange: (hiForm.dateFrom && hiForm.dateTo)
-                    ? {
-                        from: parseDateTimeInputToIso(hiForm.dateFrom, { endOfDayFallback: false, clampToNow: false }),
-                        to: parseDateTimeInputToIso(hiForm.dateTo, { endOfDayFallback: true, clampToNow: false }),
-                    }
-                    : undefined,
+                dateRange: resolvedRange,
                 careContextReferences: hiForm.careContextRefsText
                     ? hiForm.careContextRefsText.split(',').map((s) => s.trim()).filter(Boolean)
                     : undefined,

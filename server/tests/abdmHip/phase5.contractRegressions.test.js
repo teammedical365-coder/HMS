@@ -3119,4 +3119,219 @@ describe('ABDM M2 HIP Contract Regression Fixes (Stage 1 Audit Verification)', (
             else process.env.ABDM_ENV = savedAbdmEnv;
         }
     });
+
+    it('Fix 22: Configured Sandbox credentials block Local Mock Mode hijack for generateLinkToken & linkCareContexts and invalidate stale mock tokens', async () => {
+        const {
+            isMockLinkTokenEnabled,
+            isMockCareContextLinkEnabled,
+            isMockPersistedLinkToken,
+        } = require('../../src/modules/abdmHip/hipGateway.adapter');
+        const { createAbdmHipController } = require('../../src/modules/abdmHip/abdmHip.controller');
+        const { createHipAutoHookService } = require('../../src/modules/abdmHip/hipAutoHook.service');
+
+        const savedMockToken = process.env.ABDM_MOCK_LINK_TOKEN;
+        const savedMockLink = process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+        const savedNodeEnv = process.env.NODE_ENV;
+        const savedAbdmEnv = process.env.ABDM_ENV;
+
+        try {
+            process.env.NODE_ENV = 'development';
+            process.env.ABDM_ENV = 'sandbox';
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'true';
+
+            const configuredSandboxCfg = {
+                env: 'sandbox',
+                gatewayBase: 'https://dev.abdm.gov.in/api/hiecm',
+                xCmId: 'sbx',
+                timeoutMs: 5000,
+                clientId: 'sbx-client-id',
+                clientSecret: 'sbx-client-secret',
+                isConfigured: () => true,
+            };
+            const unconfiguredSandboxCfg = {
+                env: 'sandbox',
+                gatewayBase: 'https://dev.abdm.gov.in/api/hiecm',
+                xCmId: 'sbx',
+                timeoutMs: 5000,
+                clientId: '',
+                clientSecret: '',
+                isConfigured: () => false,
+            };
+
+            // 1. Live credentials override ABDM_MOCK_LINK_TOKEN / ABDM_MOCK_CARE_CONTEXT_LINK
+            assert.equal(isMockLinkTokenEnabled(configuredSandboxCfg), false);
+            assert.equal(isMockCareContextLinkEnabled(configuredSandboxCfg), false);
+            assert.equal(isMockLinkTokenEnabled(unconfiguredSandboxCfg), true);
+            assert.equal(isMockCareContextLinkEnabled(unconfiguredSandboxCfg), true);
+
+            const localModels = {
+                HipLinkToken: createInMemoryMongooseModel(HipLinkToken),
+                HipCareContext: createInMemoryMongooseModel(HipCareContext),
+                HipSmsNotification: createInMemoryMongooseModel(HipSmsNotification),
+            };
+
+            // Simulate a previously persisted local mock token & mock-linked care context in MongoDB
+            const mockReqId = '11111111-1111-4111-8111-111111111111';
+            const mockLinking = createHipLinkingService({
+                models: localModels,
+                gateway: new HipGatewayAdapter({ config: unconfiguredSandboxCfg, tokenProvider: async () => 't', httpClient: async () => ({ status: 202 }) }),
+                patientResolver,
+                config: unconfiguredSandboxCfg,
+                idGenerator: () => mockReqId,
+            });
+            const mockTokRes = await mockLinking.generateLinkToken({ hospitalId: hospA, patientId: userA, patientModel: 'User' });
+            assert.equal(mockTokRes.mocked, true);
+
+            const { careContext: ccMock } = await mockLinking.createOrUpsertCareContext({
+                hospitalId: hospA,
+                patientId: userA,
+                hiType: 'DiagnosticReport',
+                sourceModel: 'LabReport',
+                sourceRecordId: 'lab-mock-relink-1',
+                display: 'Mocked Lab Report',
+            });
+            const mockLinkRes = await mockLinking.linkCareContexts({
+                hospitalId: hospA,
+                patientId: userA,
+                patientModel: 'User',
+                careContextRefs: [ccMock.referenceNumber],
+            });
+            assert.equal(mockLinkRes.mocked, true);
+
+            const savedMockTokDoc = await localModels.HipLinkToken.findOne({ hospitalId: hospA, patientId: userA });
+            assert.equal(isMockPersistedLinkToken(savedMockTokDoc), true);
+            const savedMockCcDoc = await localModels.HipCareContext.findOne({ hospitalId: hospA, referenceNumber: ccMock.referenceNumber });
+            assert.equal(savedMockCcDoc.metadata.mockLinked, true);
+
+            // Switch to live Sandbox credentials (while mock flags remain 'true' in process.env)
+            const liveGwCalls = [];
+            const liveGw = new HipGatewayAdapter({
+                config: configuredSandboxCfg,
+                tokenProvider: async () => 'sbx-live-jwt',
+                httpClient: async (reqCfg) => {
+                    liveGwCalls.push(reqCfg);
+                    return { status: 202, data: { status: 'ACCEPTED' } };
+                },
+            });
+            let reqCounter = 0;
+            const liveLinking = createHipLinkingService({
+                models: localModels,
+                gateway: liveGw,
+                patientResolver,
+                config: configuredSandboxCfg,
+                idGenerator: () => `22222222-2222-4222-8222-00000000000${++reqCounter}`,
+            });
+            const ctrl = createAbdmHipController({ linkingService: liveLinking, patientResolver, models: localModels });
+
+            // 2. When mock flags are off (e.g. ABDM_MOCK_LINK_TOKEN='false'), getLinkTokenStatus refuses to mark persisted mock token READY/isUsable
+            process.env.ABDM_MOCK_LINK_TOKEN = 'false';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'false';
+            const statusOut = { statusCode: 200, body: null };
+            await ctrl.getLinkTokenStatus({
+                effectiveHospitalId: String(hospA),
+                params: { patientId: String(userA) },
+                query: { patientModel: 'User' },
+            }, {
+                status(c) { statusOut.statusCode = c; return this; },
+                json(p) { statusOut.body = p; return statusOut; },
+            });
+            assert.equal(statusOut.body.data.status, 'MOCKED');
+            assert.equal(statusOut.body.data.isUsable, false);
+            assert.equal(statusOut.body.data.mocked, true);
+
+            // 3. Attempting linkCareContexts with the stale mock token fails 409 LINK_TOKEN_REQUIRED instead of sending mock-abdm-link-token-*
+            await assert.rejects(
+                () => liveLinking.linkCareContexts({
+                    hospitalId: hospA,
+                    patientId: userA,
+                    patientModel: 'User',
+                    careContextRefs: [ccMock.referenceNumber],
+                }),
+                (err) => err && err.status === 409 && err.code === 'LINK_TOKEN_REQUIRED' && /Simulated|Local Mock Mode/i.test(err.message)
+            );
+            assert.equal(liveGwCalls.length, 0);
+
+            // Restore mock flags='true' to prove configuredSandboxCfg STILL enforces live Gateway even without changing env!
+            process.env.ABDM_MOCK_LINK_TOKEN = 'true';
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'true';
+
+            // 4. generateLinkToken ignores stale mock token and hits real ABDM Gateway (202 PENDING)
+            const liveGenOut = { statusCode: 200, body: null };
+            await ctrl.generateLinkToken({
+                effectiveHospitalId: String(hospA),
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User' },
+            }, {
+                status(c) { liveGenOut.statusCode = c; return this; },
+                json(p) { liveGenOut.body = p; return liveGenOut; },
+            });
+            assert.equal(liveGenOut.statusCode, 202);
+            assert.equal(liveGenOut.body.status, 'PENDING');
+            assert.equal(liveGenOut.body.mocked, undefined);
+            assert.equal(liveGwCalls.length, 1);
+            assert.match(liveGwCalls[0].url, /\/v3\/token\/generate-token$/);
+
+            // Simulate ABDM /on-generate-token callback delivering real Gateway linkToken
+            await liveLinking.handleOnGenerateToken({
+                hospitalId: hospA,
+                hipId: 'HFR-APOLLO-01',
+                payload: {
+                    response: { requestId: liveGenOut.body.requestId },
+                    linkToken: 'real-sbx-link-token-xyz-123',
+                    abhaAddress: 'aditi.sharma@sbx',
+                },
+            });
+
+            // 5. Re-linking the previously mock-linked care context now calls live ABDM Gateway & clears metadata.mockLinked
+            const relinkOut = { statusCode: 200, body: null };
+            await ctrl.linkPatientCareContexts({
+                effectiveHospitalId: String(hospA),
+                params: { patientId: String(userA) },
+                query: {},
+                body: { patientModel: 'User', careContextRefs: [ccMock.referenceNumber] },
+            }, {
+                status(c) { relinkOut.statusCode = c; return this; },
+                json(p) { relinkOut.body = p; return relinkOut; },
+            });
+            assert.equal(relinkOut.statusCode, 202);
+            assert.equal(relinkOut.body.status, 'LINK_REQUESTED');
+            assert.equal(relinkOut.body.mocked, undefined);
+            assert.equal(liveGwCalls.length, 2);
+            assert.match(liveGwCalls[1].url, /\/hip\/v3\/link\/carecontext$/);
+            assert.equal(liveGwCalls[1].headers['X-LINK-TOKEN'], 'real-sbx-link-token-xyz-123');
+
+            const updatedCc = await localModels.HipCareContext.findOne({ hospitalId: hospA, referenceNumber: ccMock.referenceNumber });
+            assert.equal(updatedCc.linkStatus, 'LINK_REQUESTED');
+            assert.equal(updatedCc.metadata.mockLinked, false);
+
+            // 6. AutoHook also ignores persisted mock tokens when live mode is active
+            process.env.ABDM_MOCK_CARE_CONTEXT_LINK = 'false';
+            const autoHook = createHipAutoHookService({ linkingService: liveLinking, patientResolver, models: localModels });
+            await localModels.HipLinkToken.findOneAndUpdate(
+                { hospitalId: hospA, patientId: userA },
+                { $set: { requestId: 'mock-auto-1', tokenHash: require('crypto').createHash('sha256').update('mock-abdm-link-token-mock-auto-1').digest('hex'), status: 'READY', expiresAt: new Date(Date.now() + 86400000) } }
+            );
+            const hookResult = await autoHook.onOpdConsultationCompleted({
+                hospitalId: hospA,
+                appointmentId: 'auto-hook-live-check-1',
+                patientId: userA,
+                patientModel: 'User',
+                hasConsultation: true,
+                autoGenerateToken: true,
+            });
+            assert.equal(hookResult.linkTriggered, false);
+            assert.equal(hookResult.reason, 'LINK_TOKEN_REQUESTED');
+        } finally {
+            if (savedMockToken === undefined) delete process.env.ABDM_MOCK_LINK_TOKEN;
+            else process.env.ABDM_MOCK_LINK_TOKEN = savedMockToken;
+            if (savedMockLink === undefined) delete process.env.ABDM_MOCK_CARE_CONTEXT_LINK;
+            else process.env.ABDM_MOCK_CARE_CONTEXT_LINK = savedMockLink;
+            if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = savedNodeEnv;
+            if (savedAbdmEnv === undefined) delete process.env.ABDM_ENV;
+            else process.env.ABDM_ENV = savedAbdmEnv;
+        }
+    });
 });

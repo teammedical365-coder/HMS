@@ -1578,6 +1578,24 @@ async function main() {
             assert.ok(saNoFacHtml.includes('data-testid="m3-platform-select-prompt"'));
             assert.ok(!saNoFacHtml.includes('data-testid="abdm-hiu-overview"'));
         });
+
+        await runTest('M3G-DEMO-UX-01', 'Scan & Share Sandbox QR guidance + HI prefill sub-minute from clamp + consent list lifecycle timestamps', async () => {
+            const scanShareSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/abdm/ScanShareDashboard.jsx'), 'utf8');
+            assert.ok(scanShareSrc.includes("setCounterId('OPD1')"), 'ScanShareDashboard must offer alphanumeric OPD1 quick preset');
+            assert.ok(scanShareSrc.includes('Copy QR URL'), 'ScanShareDashboard must expose Copy QR URL button');
+            assert.ok(scanShareSrc.includes('phrsbx.abdm.gov.in'), 'ScanShareDashboard must warn about Sandbox PHR vs Play Store Aarogya Setu');
+
+            const dashSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/abdm/m3/AbdmHiuDashboard.jsx'), 'utf8');
+            assert.ok(dashSrc.includes('roundUpMinute = false'), 'toDateTimeLocalValue must support sub-minute roundUpMinute for lower date bounds');
+            assert.ok(dashSrc.includes('prefillFrom'), 'prefillHealthInfoFormFromArtefact must safely clamp rounded dateFrom');
+
+            const wfSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/abdm/m3/AbdmHiuRequestWorkflowPanel.jsx'), 'utf8');
+            assert.ok(wfSrc.includes('roundUpMinute: true'), 'Workflow panel minDateBound must ceil sub-minute seconds cleanly');
+
+            const consentsPanelSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/abdm/m3/AbdmHiuConsentsPanel.jsx'), 'utf8');
+            assert.ok(consentsPanelSrc.includes('Revoked: ${formatDateTime(c.revokedAt)}'), 'Consent list card must display revokedAt timestamp');
+            assert.ok(consentsPanelSrc.includes('Expired: ${formatDateTime(c.expiredAt)}'), 'Consent list card must display expiredAt timestamp');
+        });
     } finally {
         delete globalThis.__M3G_MOCK_AUTH__;
         fs.rmSync(tmpDir, { recursive: true, force: true });

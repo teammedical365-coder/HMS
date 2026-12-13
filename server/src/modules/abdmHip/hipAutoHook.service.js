@@ -2,7 +2,7 @@
 const defaultConfig = require('../abdm/abdm.config');
 const defaultLinkingService = require('./hipLinking.service');
 const defaultPatientResolver = require('./hipPatientResolver.service');
-const { isMockCareContextLinkEnabled } = require('./hipGateway.adapter');
+const { isMockCareContextLinkEnabled, isMockPersistedLinkToken } = require('./hipGateway.adapter');
 
 function isAutoHookEnabled() {
     const raw = String(process.env.ABDM_M2_AUTO_HOOK_ENABLED || '').trim().toLowerCase();
@@ -89,8 +89,10 @@ function createHipAutoHookService({
             status: 'READY',
         });
 
+        const allowMockLink = isMockCareContextLinkEnabled();
+        const persistedMockToken = isMockPersistedLinkToken(readyToken);
         const mockTokenUsable = Boolean(
-            isMockCareContextLinkEnabled() &&
+            allowMockLink &&
             readyToken &&
             readyToken.status === 'READY' &&
             readyToken.tokenHash &&
@@ -100,9 +102,10 @@ function createHipAutoHookService({
         const tokenUsable = Boolean(
             readyToken &&
             (mockTokenUsable ||
-                (typeof readyToken.isUsable === 'function'
-                    ? readyToken.isUsable()
-                    : (readyToken.status === 'READY' && readyToken.tokenEncrypted && (!readyToken.expiresAt || new Date(readyToken.expiresAt).getTime() > Date.now()))))
+                (!persistedMockToken &&
+                    (typeof readyToken.isUsable === 'function'
+                        ? readyToken.isUsable()
+                        : (readyToken.status === 'READY' && readyToken.tokenEncrypted && (!readyToken.expiresAt || new Date(readyToken.expiresAt).getTime() > Date.now())))))
         );
 
         if (tokenUsable) {

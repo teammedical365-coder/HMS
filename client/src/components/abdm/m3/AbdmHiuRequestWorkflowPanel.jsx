@@ -59,10 +59,13 @@ const AbdmHiuRequestWorkflowPanel = ({
         ? selectedArt.hiTypes
         : ALL_HI_TYPE_FILTERS;
 
-    const toLocalInputBound = (rawIso) => {
+    const toLocalInputBound = (rawIso, { roundUpMinute = false } = {}) => {
         if (!rawIso) return undefined;
-        const d = new Date(rawIso);
-        if (Number.isNaN(d.getTime())) return undefined;
+        const raw = new Date(rawIso);
+        if (Number.isNaN(raw.getTime())) return undefined;
+        const d = (roundUpMinute && (raw.getSeconds() !== 0 || raw.getMilliseconds() !== 0))
+            ? new Date(Math.ceil(raw.getTime() / 60000) * 60000)
+            : raw;
         const pad = (n) => String(n).padStart(2, '0');
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
     };
@@ -86,7 +89,10 @@ const AbdmHiuRequestWorkflowPanel = ({
             (!Number.isNaN(reqFromMs) && !Number.isNaN(reqToMs) && reqFromMs > reqToMs)
         )
     );
-    const minDateBound = toLocalInputBound(selectedArt?.permission?.dateRange?.from);
+    let minDateBound = toLocalInputBound(selectedArt?.permission?.dateRange?.from, { roundUpMinute: true });
+    if (minDateBound && !Number.isNaN(artToMs) && new Date(minDateBound).getTime() > artToMs) {
+        minDateBound = toLocalInputBound(selectedArt?.permission?.dateRange?.from, { roundUpMinute: false });
+    }
     const maxDateBound = toLocalInputBound(selectedArt?.permission?.dateRange?.to);
 
     const artefactContexts = Array.isArray(selectedArt?.careContexts) ? selectedArt.careContexts : [];
