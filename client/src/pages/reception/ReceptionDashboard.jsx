@@ -25,7 +25,7 @@ import { TopBar } from '../../components/layouts/DashboardLayout';
 import './ReceptionDashboard.css';
 import './PatientRegistration.css';
 import CustomSelect from '../../components/common/CustomSelect';
-import { getAbdmLockedFields } from '../../utils/abdmValidation';
+import { getAbdmLockedFields, resolveAuthorizedAadhaarFill } from '../../utils/abdmValidation';
 import { canAccessAbhaForUser, safeReadStorageJson } from '../../utils/abdmAccess';
 
 const timeSlots = [
@@ -2668,19 +2668,24 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                     }}
                                     onVerifiedChange={setAbdmPreReg}
                                     onApplyDemographics={(fill) => {
-                                        setIntakeForm((prev) => ({
-                                            ...prev,
-                                            firstName: fill.firstName || prev.firstName,
-                                            lastName: fill.lastName ?? prev.lastName,
-                                            gender: fill.gender || prev.gender,
-                                            dob: fill.dob || prev.dob,
-                                            age: fill.age || prev.age,
-                                            mobile: fill.mobile || prev.mobile,
-                                            email: fill.email || prev.email,
-                                            address: fill.address || prev.address,
-                                            state: fill.stateName || prev.state,
-                                            zipCode: fill.pincode || prev.zipCode,
-                                        }));
+                                        setIntakeForm((prev) => {
+                                            const aadhaarFill = resolveAuthorizedAadhaarFill(fill, prev.aadhaar);
+                                            return {
+                                                ...prev,
+                                                aadhaar: aadhaarFill.aadhaar,
+                                                isAadhaarVerified: prev.isAadhaarVerified || aadhaarFill.isAadhaarVerified,
+                                                firstName: fill.firstName || prev.firstName,
+                                                lastName: fill.lastName ?? prev.lastName,
+                                                gender: fill.gender || prev.gender,
+                                                dob: fill.dob || prev.dob,
+                                                age: fill.age || prev.age,
+                                                mobile: fill.mobile || prev.mobile,
+                                                email: fill.email || prev.email,
+                                                address: fill.address || prev.address,
+                                                state: fill.stateName || prev.state,
+                                                zipCode: fill.pincode || prev.zipCode,
+                                            };
+                                        });
                                     }}
                                     onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`)}
                                 />
@@ -2746,7 +2751,12 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                             {/* KYC Fields */}
                                             <div className="reg-fields">
                                                 <div className="reg-field full">
-                                                    <label>Aadhaar Number <em>*</em></label>
+                                                    <label>
+                                                        Aadhaar Number <em>*</em>
+                                                        {abdmPreReg?.verifiedAbha?.isAadhaarVerified && /^\d{12}$/.test(intakeForm.aadhaar || '') && (
+                                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Aadhaar Verified)</span>
+                                                        )}
+                                                    </label>
                                                     <input 
                                                         className="reg-input"
                                                         name="aadhaar"
@@ -2758,6 +2768,11 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                         pattern="^\d{12}$"
                                                         title="Aadhaar number must be exactly 12 digits"
                                                     />
+                                                    {abdmPreReg?.verifiedAbha?.maskedAadhaar && !/^\d{12}$/.test(intakeForm.aadhaar || '') && (
+                                                        <small style={{ display: 'block', marginTop: '4px', fontSize: '0.75rem', color: '#475569' }}>
+                                                            ABHA Aadhaar on file: <strong>{abdmPreReg.verifiedAbha.maskedAadhaar}</strong> (full 12 digits not returned by ABHA — please enter manually)
+                                                        </small>
+                                                    )}
                                                 </div>
 
                                                 <div className="reg-field">

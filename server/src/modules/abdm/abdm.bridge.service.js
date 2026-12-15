@@ -5,10 +5,17 @@
  * The URL comes only from the ABDM_BRIDGE_URL env var (never from a request body).
  */
 const net = require('net');
+const { v4: uuidv4 } = require('uuid');
 const axios = require('axios');
 const client = require('./abdm.client');
 const config = require('./abdm.config');
 const mongoose = require('mongoose');
+const { getResilienceConfig, resolveOperationTimeoutMs } = require('./resilience/abdmResilienceConfig');
+const { normalizeAbdmError, redactSensitiveText, safeUrlLabel } = require('./resilience/abdmResilienceErrors');
+const { executeWithTimeouts, attachTimeoutSignalsToAxiosConfig } = require('./resilience/abdmTimeout');
+const { RetryBudget, executeWithRetry } = require('./resilience/abdmRetryPolicy');
+const { AbdmTrafficGuard } = require('./resilience/abdmTrafficGuard');
+const { defaultMonitor } = require('./resilience/abdmResilienceMonitor');
 const AbdmBridge = require('../../models/abdmBridge.model');
 const AbdmInbox = require('../../models/abdmInbox.model');
 const AbdmReviewAudit = require('../../models/abdmReviewAudit.model');
@@ -60,14 +67,15 @@ function sanitizeGatewaySummary(resData, status = null) {
     }
     if (resData && typeof resData === 'object') {
         const services = Array.isArray(resData.services) ? resData.services : null;
+        const rawMsg = resData.message || resData.detail || null;
         return {
             status,
-            message: resData.message || resData.detail || null,
+            message: rawMsg ? redactSensitiveText(String(rawMsg)).slice(0, 300) : null,
             code: resData.code || null,
             serviceCount: services ? services.length : undefined,
         };
     }
-    return { status, message: String(resData).slice(0, 200) };
+    return { status, message: redactSensitiveText(String(resData)).slice(0, 200) };
 }
 
 function extractBridgeServiceList(rawData) {
@@ -448,13 +456,152 @@ function validateBridgeUrl(raw) {
     return `${u.origin}${path}`;
 }
 
-/** Does the public URL actually reach OUR callback handler (JSON 4xx), not a static site? */
-async function probeBridge(baseUrl) {
-    const url = `${baseUrl}/v0.5/users/auth/on-init`;
-    client.assertOutboundAllowed(url, { method: 'POST', operation: 'probeBridge' });
+const defaultBridgeResilienceConfig = getResilienceConfig();
+let defaultBridgeTrafficGuard = new AbdmTrafficGuard({ config: defaultBridgeResilienceConfig });
+let defaultBridgeRetryBudget = new RetryBudget(defaultBridgeResilienceConfig.retryBudget);
+
+function resetBridgeResilience() {
+    defaultBridgeTrafficGuard = new AbdmTrafficGuard({ config: defaultBridgeResilienceConfig });
+    defaultBridgeRetryBudget = new RetryBudget(defaultBridgeResilienceConfig.retryBudget);
+}
+
+function getBridgeResilienceSnapshot() {
+    return {
+        trafficGuard: defaultBridgeTrafficGuard.snapshot(),
+        retryBudget: typeof defaultBridgeRetryBudget.snapshot === 'function' ? defaultBridgeRetryBudget.snapshot() : null,
+    };
+}
+
+function assertValidProbeTargetUrl(rawBaseUrl, abdmCfg = config) {
+    const cleanBase = String(rawBaseUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanBase) {
+        throw httpError(400, 'Bridge probe baseUrl is required');
+    }
+    let parsed;
     try {
-        const r = await axios.post(url, {}, { timeout: 8000, validateStatus: () => true });
-        const isJson = /json/i.test(String(r.headers['content-type'] || ''));
+        parsed = new URL(`${cleanBase}/v0.5/users/auth/on-init`);
+    } catch (_) {
+        throw httpError(400, 'Bridge probe baseUrl is not a valid URL');
+    }
+    if (parsed.username || parsed.password) {
+        throw httpError(400, 'Bridge URL must not include embedded credentials');
+    }
+    const host = String(parsed.hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    const isTestEnv = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'test';
+    const isLoopback = host === '127.0.0.1' || host === 'localhost';
+    const allowLocalTestHttp = isTestEnv && host === '127.0.0.1' && parsed.protocol === 'http:';
+
+    if (!allowLocalTestHttp) {
+        if (parsed.protocol !== 'https:') {
+            throw httpError(400, 'Bridge URL must be HTTPS');
+        }
+        if (isLoopback || host.endsWith('.local') || host.endsWith('.internal') || net.isIP(host)) {
+            throw httpError(400, 'Bridge URL must be a public domain name (no localhost or raw IP)');
+        }
+        const forbidden = (abdmCfg && Array.isArray(abdmCfg.forbiddenBridgeHosts)) ? abdmCfg.forbiddenBridgeHosts : [];
+        if (forbidden.includes(host)) {
+            throw httpError(400, `"${host}" is your website, not your backend. Use the host that runs the Node API.`);
+        }
+    }
+    return { cleanBase, url: parsed.toString() };
+}
+
+async function dispatchProbeHttp(transport, url, timeoutCtx, effectiveTimeoutMs) {
+    const baseCfg = {
+        method: 'post',
+        url,
+        data: {},
+        headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+        },
+        timeout: effectiveTimeoutMs,
+        maxRedirects: 0,
+        validateStatus: () => true,
+    };
+    const axiosCfg = timeoutCtx ? attachTimeoutSignalsToAxiosConfig(baseCfg, timeoutCtx) : baseCfg;
+
+    if (typeof transport === 'function') {
+        return await transport(axiosCfg);
+    }
+    if (transport && typeof transport.post === 'function') {
+        return await transport.post(url, {}, {
+            headers: axiosCfg.headers,
+            timeout: axiosCfg.timeout,
+            maxRedirects: axiosCfg.maxRedirects,
+            validateStatus: axiosCfg.validateStatus,
+            ...(axiosCfg.signal ? { signal: axiosCfg.signal } : {}),
+            ...(axiosCfg.httpAgent ? { httpAgent: axiosCfg.httpAgent } : {}),
+            ...(axiosCfg.httpsAgent ? { httpsAgent: axiosCfg.httpsAgent } : {}),
+        });
+    }
+    if (transport && typeof transport.request === 'function') {
+        return await transport.request(axiosCfg);
+    }
+    throw new Error('Invalid httpClient supplied to probeBridge');
+}
+
+/** Does the public URL actually reach OUR callback handler (JSON 4xx), not a static site? */
+async function probeBridge(baseUrl, options = {}) {
+    const activeClient = (options && options.abdmClient) || client;
+    const activeCfg = (options && options.abdmConfig) || config;
+    const { url } = assertValidProbeTargetUrl(baseUrl, activeCfg);
+
+    const hasInjectedHttpClient = Boolean(options && options.httpClient);
+    const blockAll = String(process.env.ABDM_BLOCK_OUTBOUND || '').trim().toLowerCase();
+    if (!hasInjectedHttpClient || blockAll === 'all' || blockAll === 'strict') {
+        activeClient.assertOutboundAllowed(url, { method: 'POST', operation: 'probeBridge' });
+    }
+
+    const resCfg = getResilienceConfig((options && options.resilienceConfig) || {});
+    const operationGroup = 'bridge_probe';
+    const requestTimeoutMs = resolveOperationTimeoutMs(operationGroup, resCfg);
+    const connectTimeoutMs = resCfg.connectTimeoutMs;
+    const guard = (options && options.trafficGuard)
+        || ((hasInjectedHttpClient || (options && options.resilienceConfig))
+            ? new AbdmTrafficGuard({ config: resCfg })
+            : defaultBridgeTrafficGuard);
+    const budget = (options && options.retryBudget)
+        || ((hasInjectedHttpClient || (options && options.resilienceConfig))
+            ? new RetryBudget(resCfg.retryBudget)
+            : defaultBridgeRetryBudget);
+    const transport = (options && options.httpClient) || axios;
+    const requestId = uuidv4();
+    const signal = (options && options.signal) || null;
+
+    try {
+        const retryOut = await executeWithRetry(
+            async () => guard.execute(
+                () => executeWithTimeouts(
+                    (timeoutCtx) => dispatchProbeHttp(transport, url, timeoutCtx, requestTimeoutMs),
+                    {
+                        connectTimeoutMs,
+                        requestTimeoutMs,
+                        signal,
+                        operationGroup,
+                        urlLabel: safeUrlLabel(url),
+                    }
+                ),
+                {
+                    operationGroup,
+                    targetUrl: url,
+                    signal,
+                    requestId,
+                }
+            ),
+            {
+                operationGroup,
+                method: 'POST',
+                explicitRetryable: false,
+                config: resCfg,
+                retryBudget: budget,
+                signal,
+            }
+        );
+
+        const r = retryOut.result;
+        const headers = (r && r.headers) || {};
+        const isJson = /json/i.test(String(headers['content-type'] || ''));
         const ours = isJson && r.data && typeof r.data === 'object' && 'error' in r.data;
         return {
             reachable: true,
@@ -465,7 +612,38 @@ async function probeBridge(baseUrl) {
         };
     } catch (err) {
         if (err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw err;
-        return { reachable: false, status: null, reachesCallbackHandler: false, hint: `Not reachable: ${err.code || err.message}` };
+        const normalized = normalizeAbdmError(err, {
+            method: 'POST',
+            url: safeUrlLabel(url),
+            requestId,
+            xCmId: (activeCfg && activeCfg.xCmId) || null,
+            operationGroup,
+        });
+        const safeHintMsg = redactSensitiveText(normalized.message || (err && (err.code || err.message)) || 'unknown error');
+        const safeCode = normalized.abdmCode || normalized.code || (err && err.code) || 'BRIDGE_PROBE_ERROR';
+        const result = {
+            reachable: false,
+            status: null,
+            reachesCallbackHandler: false,
+            hint: `Not reachable: ${safeHintMsg}`,
+            code: safeCode,
+            abdmCode: safeCode,
+            category: normalized.category,
+            isTimeout: Boolean((err && err.isTimeout) || normalized.isTimeout),
+            isPreConnectFailure: Boolean((err && err.isPreConnectFailure) || normalized.isPreConnectFailure),
+            isCircuitOpen: Boolean((err && err.isCircuitOpen) || normalized.isCircuitOpen),
+            isConcurrencyLimit: Boolean((err && err.isConcurrencyLimit) || normalized.isConcurrencyLimit),
+            isQueueTimeout: Boolean((err && err.isQueueTimeout) || normalized.isQueueTimeout),
+            isRateLimited: Boolean((err && err.isRateLimited) || normalized.isRateLimited),
+            retryAfterMs: (err && err.retryAfterMs !== undefined) ? err.retryAfterMs : (normalized.retryAfterMs ?? null),
+            retryAttempts: (err && err.retryAttempts) || 1,
+            abdmDiagnostics: normalized.abdmDiagnostics || null,
+        };
+        if (options && options.throwOnError) {
+            normalized.message = safeHintMsg;
+            throw normalized;
+        }
+        return result;
     }
 }
 
@@ -855,7 +1033,7 @@ function resolveEnrichedGatewayErrorMessage(err, fallbackMsg = 'ABDM Gateway rej
         const bridgeHint = config.clientId ? ` (Bridge ID: ${config.clientId})` : '';
         baseMsg = `${baseMsg} — Legacy /devservice/v1/bridges/addUpdateServices rejected/unavailable${facHint}. Link the official HFR Facility/HIP ID under Bridge${bridgeHint} in the ABDM HFR/Facility portal or verify via Gateway services (PATCH /gateway/v3/bridge/url & GET /gateway/v3/bridge-services).`;
     }
-    return baseMsg.slice(0, 500);
+    return redactSensitiveText(baseMsg).slice(0, 500);
 }
 
 async function saveHospitalHipMapping(
@@ -1239,6 +1417,14 @@ async function registerHospitalHip(
                 thrownErr.gatewayStatus = gatewayStatus;
                 thrownErr.gatewayResponse = gatewaySummary;
                 thrownErr.abdmCode = err?.abdmCode || null;
+                thrownErr.abdmDetails = err?.abdmDetails || null;
+                thrownErr.abdmDiagnostics = err?.abdmDiagnostics || null;
+                thrownErr.isCircuitOpen = Boolean(err?.isCircuitOpen);
+                thrownErr.isConcurrencyLimit = Boolean(err?.isConcurrencyLimit);
+                thrownErr.isQueueTimeout = Boolean(err?.isQueueTimeout);
+                thrownErr.isRateLimited = Boolean(err?.isRateLimited);
+                thrownErr.isTimeout = Boolean(err?.isTimeout);
+                thrownErr.retryAfterMs = err?.retryAfterMs ?? null;
                 thrownErr.hipId = id;
                 thrownErr.hiuId = effectiveHiuId;
                 thrownErr.mappingPreserved = true;
@@ -1400,6 +1586,15 @@ async function verifyHospitalHip(hospitalId, userId = null, actorMeta = {}) {
         const thrownErr = httpError(propagateStatus, errMsg);
         thrownErr.gatewayStatus = gatewayStatus;
         thrownErr.gatewayResponse = gatewaySummary;
+        thrownErr.abdmCode = err?.abdmCode || null;
+        thrownErr.abdmDetails = err?.abdmDetails || null;
+        thrownErr.abdmDiagnostics = err?.abdmDiagnostics || null;
+        thrownErr.isCircuitOpen = Boolean(err?.isCircuitOpen);
+        thrownErr.isConcurrencyLimit = Boolean(err?.isConcurrencyLimit);
+        thrownErr.isQueueTimeout = Boolean(err?.isQueueTimeout);
+        thrownErr.isRateLimited = Boolean(err?.isRateLimited);
+        thrownErr.isTimeout = Boolean(err?.isTimeout);
+        thrownErr.retryAfterMs = err?.retryAfterMs ?? null;
         throw thrownErr;
     }
 
@@ -1571,9 +1766,312 @@ async function getHospitalStatus(hospitalId, { existingReadiness = null, hospita
     };
 }
 
+function createBridgeService({ httpClient = null, resilienceConfig = null, abdmClient = null, abdmConfig = null } = {}) {
+    const instCfg = getResilienceConfig(resilienceConfig || {});
+    const instGuard = new AbdmTrafficGuard({ config: instCfg });
+    const instBudget = new RetryBudget(instCfg.retryBudget);
+
+    const boundProbeBridge = (baseUrl, extraOpts = {}) => probeBridge(baseUrl, {
+        httpClient: extraOpts.httpClient || httpClient,
+        resilienceConfig: extraOpts.resilienceConfig || resilienceConfig,
+        abdmClient: extraOpts.abdmClient || abdmClient,
+        abdmConfig: extraOpts.abdmConfig || abdmConfig,
+        trafficGuard: extraOpts.trafficGuard || instGuard,
+        retryBudget: extraOpts.retryBudget || instBudget,
+        signal: extraOpts.signal || null,
+        throwOnError: extraOpts.throwOnError,
+    });
+
+    const boundRegisterBridgeUrl = async ({ userId = null, skipProbe = false } = {}) => {
+        const activeClient = abdmClient || client;
+        const activeCfg = abdmConfig || config;
+        activeClient.assertConfigured();
+        const url = validateBridgeUrl(activeCfg.bridgeUrl);
+        const probe = await boundProbeBridge(url);
+        if (!skipProbe && !probe.reachesCallbackHandler) {
+            throw httpError(409, `Refusing to register: ${probe.hint} (pass skipProbe=true only if this server cannot reach its own public URL)`);
+        }
+        let status = 'ACCEPTED';
+        let message = 'Accepted by ABDM. It can take 5-15 minutes to apply.';
+        let gateway = null;
+        try {
+            gateway = await activeClient.patchBridgeUrl(url);
+        } catch (err) {
+            if (err && (err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw err;
+            status = 'FAILED';
+            message = redactSensitiveText(err.message || 'Bridge registration failed');
+        }
+        try {
+            await AbdmBridge.findOneAndUpdate(
+                { clientId: activeCfg.clientId },
+                { $set: { bridgeUrl: url, lastRegisteredAt: new Date(), lastStatus: status, lastMessage: message, updatedBy: userId } },
+                { upsert: true }
+            );
+        } catch (err) {
+            console.error('[ABDM] could not persist bridge state:', redactSensitiveText(err.message || ''));
+        }
+        if (status === 'FAILED') throw httpError(502, message);
+        return { success: true, bridgeUrl: url, probe, gatewayStatus: gateway && gateway.status, message };
+    };
+
+    return {
+        validateBridgeUrl,
+        probeBridge: boundProbeBridge,
+        getBridgeConfig,
+        getPlatformReadiness,
+        getOperationalReadiness,
+        getDbIndexReadiness,
+        listBridgeFacilities,
+        registerBridgeUrl: boundRegisterBridgeUrl,
+        verifyServices,
+        saveHospitalHipMapping,
+        registerHospitalHip,
+        verifyHospitalHip,
+        getHospitalStatus,
+        resolveEffectiveRegistrationStatus,
+        resetResilience: () => instGuard.resetAll(),
+        getResilienceSnapshot: () => ({
+            trafficGuard: instGuard.snapshot(),
+            retryBudget: typeof instBudget.snapshot === 'function' ? instBudget.snapshot() : null,
+        }),
+    };
+}
+
+async function collectTenantOperationalCounts(hospitalId, hipId = null) {
+    const counts = {
+        pendingReviews: 0,
+        consentGrants: 0,
+        consentWithdrawals: 0,
+        scanSharePending: 0,
+        scanShareProcessed: 0,
+        scanShareFailed: 0,
+        m3ConsentRequests: 0,
+        m3HealthInfoRequests: 0,
+        m3RetrievedRecords: 0,
+        lastInboxAt: null,
+        lastInboxStatus: null,
+    };
+    if (!mongoose.connection || mongoose.connection.readyState !== 1) {
+        return counts;
+    }
+    const scope = hospitalId ? { hospitalId } : {};
+    const hipScope = hospitalId
+        ? (hipId ? { hipId } : { _id: null })
+        : {};
+
+    let M3ConsentReq = null;
+    let M3HiReq = null;
+    let M3Record = null;
+    try { M3ConsentReq = require('../../models/abdmM3ConsentRequest.model'); } catch (_) {}
+    try { M3HiReq = require('../../models/abdmM3HealthInfoRequest.model'); } catch (_) {}
+    try { M3Record = require('../../models/abdmM3RetrievedRecord.model'); } catch (_) {}
+
+    const [
+        pendingReviews,
+        consentGrants,
+        consentWithdrawals,
+        scanSharePending,
+        scanShareProcessed,
+        scanShareFailed,
+        inboxDoc,
+        m3ConsentRequests,
+        m3HealthInfoRequests,
+        m3RetrievedRecords,
+    ] = await Promise.all([
+        AbdmReviewAudit.countDocuments({ ...scope, reviewStatus: 'PENDING_REVIEW' }).catch(() => 0),
+        AbdmConsentAgreement.countDocuments({ ...scope, status: 'GRANTED' }).catch(() => 0),
+        AbdmConsentAgreement.countDocuments({ ...scope, status: 'WITHDRAWN' }).catch(() => 0),
+        AbdmScanShareQueue.countDocuments({ ...scope, status: 'PENDING' }).catch(() => 0),
+        AbdmScanShareQueue.countDocuments({ ...scope, status: 'PROCESSED' }).catch(() => 0),
+        AbdmScanShareQueue.countDocuments({ ...scope, status: 'FAILED' }).catch(() => 0),
+        AbdmInbox.findOne(hipScope).sort({ createdAt: -1 }).select('status receivedAt createdAt').lean().catch(() => null),
+        M3ConsentReq ? M3ConsentReq.countDocuments(scope).catch(() => 0) : Promise.resolve(0),
+        M3HiReq ? M3HiReq.countDocuments(scope).catch(() => 0) : Promise.resolve(0),
+        M3Record ? M3Record.countDocuments(scope).catch(() => 0) : Promise.resolve(0),
+    ]);
+
+    return {
+        pendingReviews,
+        consentGrants,
+        consentWithdrawals,
+        scanSharePending,
+        scanShareProcessed,
+        scanShareFailed,
+        m3ConsentRequests,
+        m3HealthInfoRequests,
+        m3RetrievedRecords,
+        lastInboxAt: inboxDoc ? (inboxDoc.receivedAt || inboxDoc.createdAt || null) : null,
+        lastInboxStatus: inboxDoc ? (inboxDoc.status || null) : null,
+    };
+}
+
+function resolveRuntimeMonitoringFlags(abdmCfg = config) {
+    let m3Enabled = false;
+    try {
+        const m3Config = require('./m3/m3.config');
+        m3Enabled = Boolean(typeof m3Config.isM3Enabled === 'function' && m3Config.isM3Enabled());
+    } catch (_) {}
+
+    let outboundBlocked = false;
+    try {
+        const blockCheck = typeof abdmCfg.shouldBlockOutboundUrl === 'function'
+            ? abdmCfg.shouldBlockOutboundUrl(abdmCfg.gatewayBase || 'https://dev.abdm.gov.in')
+            : { blocked: false };
+        outboundBlocked = Boolean(blockCheck && blockCheck.blocked);
+    } catch (_) {}
+
+    return { m3Enabled, outboundBlocked };
+}
+
+async function getPlatformMonitoring({ hospitalId = null, monitor = defaultMonitor } = {}) {
+    const activeMonitor = monitor || defaultMonitor;
+    const { m3Enabled, outboundBlocked } = resolveRuntimeMonitoringFlags(config);
+    const snapshot = activeMonitor.getSnapshot({ m3Enabled, outboundBlocked });
+
+    let facilityScope = null;
+    let tenantCounts = null;
+    if (hospitalId) {
+        if (!mongoose.Types.ObjectId.isValid(String(hospitalId))) {
+            throw httpError(400, 'Invalid facility ID');
+        }
+        if (mongoose.connection && mongoose.connection.readyState === 1) {
+            const h = await Hospital.findById(hospitalId)
+                .select('_id name clinicType abdm.hipId abdm.hiuId abdm.enabled abdm.registrationStatus')
+                .lean();
+            if (!h) throw httpError(404, 'Facility not found');
+            facilityScope = {
+                hospitalId: String(h._id),
+                facilityName: h.name,
+                facilityType: h.clinicType === 'clinic' ? 'clinic' : 'hospital',
+                registrationStatus: resolveEffectiveRegistrationStatus(h.abdm),
+                enabled: Boolean(h.abdm && h.abdm.enabled),
+                hipId: (h.abdm && h.abdm.hipId) || null,
+                hiuId: (h.abdm && h.abdm.hiuId) || null,
+            };
+            tenantCounts = await collectTenantOperationalCounts(h._id, facilityScope.hipId);
+        }
+    } else if (mongoose.connection && mongoose.connection.readyState === 1) {
+        tenantCounts = await collectTenantOperationalCounts(null, null);
+    }
+
+    const baseConfigReport = typeof config.getReadinessReport === 'function' ? config.getReadinessReport() : {};
+    const callbacks = require('./abdm.callbacks');
+    const callbackStats = typeof callbacks.getLastCallbackStats === 'function' ? callbacks.getLastCallbackStats() : null;
+
+    return {
+        success: true,
+        scope: 'PLATFORM',
+        environment: config.env || 'sandbox',
+        configuration: {
+            configured: Boolean(baseConfigReport.configured),
+            tokenEncryptionReady: Boolean(baseConfigReport.tokenEncryptionReady),
+            bridgeUrlValid: Boolean(baseConfigReport.bridgeUrlValid && baseConfigReport.httpsBridge),
+            callbackVerificationReady: Boolean(baseConfigReport.callbackVerificationReady),
+            m3Enabled,
+            outboundBlocked,
+        },
+        callbackStats,
+        facilityScope,
+        operationalCounts: tenantCounts,
+        monitoring: snapshot,
+    };
+}
+
+async function getInternalAbdmHealth({ monitor = defaultMonitor } = {}) {
+    const activeMonitor = monitor || defaultMonitor;
+    const { m3Enabled, outboundBlocked } = resolveRuntimeMonitoringFlags(config);
+    const snap = activeMonitor.getSnapshot({ m3Enabled, outboundBlocked });
+    const mongoReadyState = mongoose.connection ? mongoose.connection.readyState : 0;
+    const mongoConnected = mongoReadyState === 1;
+    const baseCfg = typeof config.getReadinessReport === 'function' ? config.getReadinessReport() : {};
+
+    let overallStatus = 'HEALTHY';
+    if (!mongoConnected || snap.circuitBreakers.summary.open > 0 || snap.gatewayReachability.status === 'UNREACHABLE') {
+        overallStatus = 'DEGRADED';
+    } else if (snap.gatewayReachability.status === 'UNVERIFIED' || snap.gatewayReachability.status === 'OUTBOUND_BLOCKED') {
+        overallStatus = 'UNVERIFIED';
+    } else if (snap.circuitBreakers.summary.halfOpen > 0 || snap.gatewayReachability.status === 'DEGRADED') {
+        overallStatus = 'DEGRADED';
+    }
+
+    return {
+        success: true,
+        checkedAt: new Date().toISOString(),
+        status: overallStatus,
+        localProcessHealth: {
+            status: mongoConnected ? 'healthy' : 'degraded',
+            mongoConnected,
+            uptimeSeconds: snap.localProcessHealth.uptimeSeconds,
+        },
+        configuration: {
+            configured: Boolean(baseCfg.configured),
+            readyForLiveTraffic: Boolean(baseCfg.readyForLiveTraffic),
+            m3RuntimeActive: m3Enabled,
+            outboundBlocked,
+        },
+        gatewayReachability: snap.gatewayReachability,
+        milestones: snap.milestones,
+        circuitBreakers: snap.circuitBreakers.summary,
+    };
+}
+
+async function getHospitalMonitoring(hospitalId, { monitor = defaultMonitor, hospitalDoc = null } = {}) {
+    if (!hospitalId || !mongoose.Types.ObjectId.isValid(String(hospitalId))) {
+        throw httpError(400, 'Invalid facility ID');
+    }
+    let h = hospitalDoc;
+    if (!h && mongoose.connection && mongoose.connection.readyState === 1) {
+        h = await Hospital.findById(hospitalId)
+            .select('_id name clinicType hospitalCode clinicCode isActive abdm.enabled abdm.hipId abdm.hiuId abdm.registrationStatus abdm.environment')
+            .lean();
+    }
+    if (!h && mongoose.connection && mongoose.connection.readyState === 1) {
+        throw httpError(404, 'Hospital not found');
+    }
+
+    const { m3Enabled, outboundBlocked } = resolveRuntimeMonitoringFlags(config);
+    const activeMonitor = monitor || defaultMonitor;
+    const sanitizedSummary = activeMonitor.getSanitizedTenantSummary({ m3Enabled, outboundBlocked });
+    const hipId = (h && h.abdm && h.abdm.hipId) || null;
+    const regStatus = h ? resolveEffectiveRegistrationStatus(h.abdm) : 'NOT_REGISTERED';
+    const operationalCounts = await collectTenantOperationalCounts(h ? h._id : hospitalId, hipId);
+
+    return {
+        success: true,
+        scope: 'TENANT',
+        facility: {
+            hospitalId: String((h && h._id) || hospitalId),
+            facilityName: (h && h.name) || null,
+            facilityType: (h && h.clinicType === 'clinic') ? 'clinic' : 'hospital',
+            environment: (h && h.abdm && h.abdm.environment) || config.env || 'sandbox',
+            registrationStatus: regStatus,
+            enabled: Boolean(h && h.abdm && h.abdm.enabled),
+            hipId,
+            hiuId: (h && h.abdm && h.abdm.hiuId) || null,
+            m3EnabledForFacility: Boolean(m3Enabled && h && h.abdm && h.abdm.enabled && regStatus === 'REGISTERED'),
+        },
+        operationalCounts,
+        monitoring: sanitizedSummary,
+    };
+}
+
+function getPublicAbdmHealthSummary() {
+    const { m3Enabled, outboundBlocked } = resolveRuntimeMonitoringFlags(config);
+    return defaultMonitor.getPublicSafeSummary({ m3Enabled, outboundBlocked });
+}
+
+defaultMonitor.registerSnapshotSource('bridge_service', () => getBridgeResilienceSnapshot());
+
 module.exports = {
     validateBridgeUrl,
     probeBridge,
+    createBridgeService,
+    resetBridgeResilience,
+    getBridgeResilienceSnapshot,
+    getPlatformMonitoring,
+    getInternalAbdmHealth,
+    getHospitalMonitoring,
+    getPublicAbdmHealthSummary,
     getBridgeConfig,
     getPlatformReadiness,
     getOperationalReadiness,

@@ -3155,18 +3155,19 @@ class AbhaService {
         if (index === undefined || index === null || String(index).trim() === '') {
             throw httpError(400, 'Selected ABHA account index is required');
         }
-        const scope = ['abha-login', 'mobile-verify', 'search-abha'];
+        const requestScope = ['abha-login', 'search-abha', 'mobile-verify'];
+        const verifyScope = ['abha-login', 'mobile-verify'];
         return this._initiatePatientOtpFlow({
             hospitalId,
             patientId,
             userId,
             flow: 'SEARCH_MOBILE',
-            meta: { index: String(index).trim(), scope },
+            meta: { index: String(index).trim(), scope: requestScope, verifyScope },
             requestFn: () => client.requestLoginOtp({
                 loginHint: 'index',
                 loginId: String(index).trim(),
                 otpSystem: 'abdm',
-                scope,
+                scope: requestScope,
                 txnId: String(txnId).trim(),
             }),
         });
@@ -3180,11 +3181,15 @@ class AbhaService {
             flow: 'SEARCH_MOBILE',
             txnId,
             resendFn: ({ tracked }) => {
-                const scope = (tracked.meta && tracked.meta.scope) || ['abha-login', 'mobile-verify', 'search-abha'];
-                const resolvedIndex = (index !== undefined && index !== null) ? String(index).trim() : (tracked.meta && tracked.meta.index);
+                const rawScope = tracked.meta && tracked.meta.scope;
+                const isLegacyOrder = Array.isArray(rawScope) && rawScope.join(',') === 'abha-login,mobile-verify,search-abha';
+                const scope = (!rawScope || isLegacyOrder) ? ['abha-login', 'search-abha', 'mobile-verify'] : rawScope;
+                const resolvedIndex = (index !== undefined && index !== null && String(index).trim() !== '')
+                    ? String(index).trim()
+                    : ((tracked.meta && tracked.meta.index !== undefined && tracked.meta.index !== null) ? String(tracked.meta.index).trim() : '1');
                 return client.requestLoginOtp({
                     loginHint: 'index',
-                    loginId: String(resolvedIndex || '1'),
+                    loginId: resolvedIndex,
                     otpSystem: 'abdm',
                     scope,
                     txnId: String(txnId).trim(),
@@ -3201,10 +3206,13 @@ class AbhaService {
             flow: 'SEARCH_MOBILE',
             txnId,
             otp,
-            fallbackScope: ['abha-login', 'mobile-verify', 'search-abha'],
+            fallbackScope: ['abha-login', 'mobile-verify'],
             successMessage: 'Recovered ABHA verified and linked',
-            verifyFn: async ({ otp: otpStr, scopeUsed }) => {
-                const resp = await client.verifyLogin({ txnId: String(txnId).trim(), otp: otpStr, scope: scopeUsed });
+            verifyFn: async ({ claimed, otp: otpStr }) => {
+                const verifyScope = (claimed && claimed.meta && Array.isArray(claimed.meta.verifyScope) && claimed.meta.verifyScope.length)
+                    ? claimed.meta.verifyScope
+                    : ['abha-login', 'mobile-verify'];
+                const resp = await client.verifyLogin({ txnId: String(txnId).trim(), otp: otpStr, scope: verifyScope });
                 const profile = (resp && resp.profile) || (resp && Array.isArray(resp.accounts) && resp.accounts[0]) || null;
                 return { profile, tokens: (resp && resp.tokens) || null };
             },
@@ -3835,7 +3843,8 @@ class AbhaService {
                 meta.scope = ['abha-login', 'aadhaar-verify'];
                 r = await client.requestLoginOtp({ loginHint: 'aadhaar', loginId: validatedAadhaar, otpSystem: 'aadhaar', scope: meta.scope });
             } else if (flow === 'SEARCH_MOBILE') {
-                meta.scope = ['abha-login', 'mobile-verify', 'search-abha'];
+                meta.scope = ['abha-login', 'search-abha', 'mobile-verify'];
+                meta.verifyScope = ['abha-login', 'mobile-verify'];
                 meta.index = String(payload.index).trim();
                 r = await client.requestLoginOtp({
                     loginHint: 'index',
@@ -3929,8 +3938,10 @@ class AbhaService {
                 const aadhaar = this._assertValidAadhaarInput(payload.aadhaarNumber);
                 r = await client.requestLoginOtp({ loginHint: 'aadhaar', loginId: aadhaar, otpSystem: 'aadhaar', scope: ['abha-login', 'aadhaar-verify'], txnId: String(payload.txnId).trim() });
             } else if (flow === 'SEARCH_MOBILE') {
-                const idx = (payload.index !== undefined && payload.index !== null) ? String(payload.index).trim() : (tracked.meta && tracked.meta.index);
-                r = await client.requestLoginOtp({ loginHint: 'index', loginId: String(idx || '1'), otpSystem: 'abdm', scope: ['abha-login', 'mobile-verify', 'search-abha'], txnId: String(payload.txnId).trim() });
+                const idx = (payload.index !== undefined && payload.index !== null && String(payload.index).trim() !== '')
+                    ? String(payload.index).trim()
+                    : ((tracked.meta && tracked.meta.index !== undefined && tracked.meta.index !== null) ? String(tracked.meta.index).trim() : '1');
+                r = await client.requestLoginOtp({ loginHint: 'index', loginId: idx, otpSystem: 'abdm', scope: ['abha-login', 'search-abha', 'mobile-verify'], txnId: String(payload.txnId).trim() });
             }
         } catch (err) {
             await this._rollbackFailedResend(tracked);
@@ -3972,7 +3983,10 @@ class AbhaService {
             throw httpError(locked ? 429 : 400, locked ? 'Maximum OTP attempts exceeded. Transaction locked.' : 'A valid 6-digit OTP is required');
         }
 
-        const scopeUsed = (claimed.meta && claimed.meta.scope) || (flow === 'ENROL' ? ['abha-enrol'] : ['abha-login', 'aadhaar-verify']);
+        const scopeUsed = (claimed.meta && claimed.meta.verifyScope)
+            || (flow === 'SEARCH_MOBILE' ? ['abha-login', 'mobile-verify'] : null)
+            || (claimed.meta && claimed.meta.scope)
+            || (flow === 'ENROL' ? ['abha-enrol'] : ['abha-login', 'aadhaar-verify']);
         let profile = null;
         let tokens = null;
         let isNewEnrol = flow === 'ENROL';
@@ -4097,6 +4111,8 @@ class AbhaService {
                 monthOfBirth: f.monthOfBirth || null,
                 age: computedAge,
                 maskedMobile: this.maskMobile(f.mobile),
+                maskedAadhaar: f.maskedAadhaar || (f.aadhaarNumber ? `XXXX XXXX ${f.aadhaarNumber.slice(-4)}` : null),
+                isAadhaarVerified: Boolean(f.aadhaarNumber),
                 email: f.email || '',
                 address: f.address || '',
                 stateName: f.stateName || '',
@@ -4111,6 +4127,9 @@ class AbhaService {
                     dob: f.isoDob || '',
                     age: computedAge ? String(computedAge) : '',
                     mobile: f.mobile || '',
+                    aadhaarNumber: f.aadhaarNumber || '',
+                    maskedAadhaar: f.maskedAadhaar || '',
+                    isAadhaarVerified: Boolean(f.aadhaarNumber),
                     email: f.email || '',
                     address: [f.address, f.districtName, f.stateName, f.pincode].filter(Boolean).join(', '),
                     stateName: f.stateName || '',

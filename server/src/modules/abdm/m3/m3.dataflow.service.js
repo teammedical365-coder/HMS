@@ -204,15 +204,37 @@ function shouldRollbackQuotaOnGatewayError(gwErr, cleanErr) {
     // 1. Pre-Gateway failures (never sent HTTP packet to ABDM Gateway): always roll back
     if (cleanErr && cleanErr.isOutboundBlocked) return true;
     const rawCode = String((gwErr && (gwErr.code || gwErr.abdmCode)) || '').toUpperCase();
+
+    // 2. Ambiguous timeouts: request may have reached/executed at Gateway -> NEVER roll back quota
+    if (
+        (cleanErr && cleanErr.isTimeout) ||
+        (gwErr && gwErr.isTimeout) ||
+        ['ETIMEDOUT', 'ECONNABORTED', 'ESOCKETTIMEDOUT', 'ABDM_CONNECT_TIMEOUT', 'ABDM_RESPONSE_TIMEOUT', 'GATEWAY_TIMEOUT'].includes(rawCode)
+    ) {
+        return false;
+    }
+
+    // 3. Local Phase 4 traffic-guard rejections guaranteed to have occurred BEFORE any upstream dispatch:
+    //    safe to release reserved HI quota slot.
+    if (
+        (gwErr && gwErr.isCircuitOpen) ||
+        rawCode === 'ABDM_CIRCUIT_OPEN' ||
+        (gwErr && gwErr.isConcurrencyLimit) ||
+        (gwErr && gwErr.isQueueTimeout) ||
+        ['ABDM_CONCURRENCY_LIMIT', 'ABDM_QUEUE_TIMEOUT'].includes(rawCode) ||
+        (gwErr && gwErr.isRateLimited) ||
+        rawCode === 'ABDM_RATE_LIMITED'
+    ) {
+        return true;
+    }
+
     if (
         (gwErr && gwErr.isConfigError) ||
         ['ABDM_NOT_CONFIGURED', 'ABDM_M3_DISABLED', 'MISSING_HIU_ID', 'INVALID_GATEWAY_PATH', 'M3_GATEWAY_VALIDATION_ERROR', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(rawCode)
     ) {
         return true;
     }
-    // 2. Post-Gateway timeouts: request reached/may have reached Gateway -> preserve quota
-    if (cleanErr && cleanErr.isTimeout) return false;
-    // 3. Post-Gateway explicit synchronous 4xx rejection (e.g. 400 Bad Request per existing contract) releases quota;
+    // 4. Post-Gateway explicit synchronous 4xx rejection (e.g. 400 Bad Request per existing contract) releases quota;
     //    post-Gateway 5xx errors MUST NOT silently roll back quota because the request already reached the Gateway.
     const status = (gwErr && Number.isInteger(gwErr.status)) ? gwErr.status : ((gwErr && gwErr.response && gwErr.response.status) || null);
     if (status && status >= 400 && status < 500) {
@@ -245,7 +267,9 @@ function sanitizeGatewayError(err, fallbackMsg) {
     }
     const rawCode = (err && (err.code || err.abdmCode)) || '';
     const status = (err && Number.isInteger(err.status)) ? err.status : 502;
-    const isTimeout = ['ETIMEDOUT', 'ECONNABORTED', 'ESOCKETTIMEDOUT'].includes(String(rawCode).toUpperCase()) || status === 504;
+    const isTimeout = Boolean(err && err.isTimeout)
+        || ['ETIMEDOUT', 'ECONNABORTED', 'ESOCKETTIMEDOUT', 'ABDM_CONNECT_TIMEOUT', 'ABDM_RESPONSE_TIMEOUT'].includes(String(rawCode).toUpperCase())
+        || status === 504;
     return {
         status: isTimeout ? 504 : status,
         code: String(rawCode || (isTimeout ? 'GATEWAY_TIMEOUT' : 'GATEWAY_CALL_FAILED')).slice(0, 64),
@@ -3100,4 +3124,6 @@ module.exports = {
     getRetrievedRecordDetail,
     purgeExpiredRetrievedRecords,
     purgeTransactionStagingMaterial,
+    shouldRollbackQuotaOnGatewayError,
+    sanitizeGatewayError,
 };

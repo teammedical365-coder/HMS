@@ -167,6 +167,52 @@ function extractPatientDobParts(patient = {}) {
     return { isoDob, yob, approxYobFromAge };
 }
 
+function extractAadhaarMetadata(profile = {}, abhaNumber = null) {
+    if (!profile || typeof profile !== 'object') {
+        return { aadhaarNumber: null, maskedAadhaar: null };
+    }
+    const abhaDigits = String(abhaNumber || profile.ABHANumber || profile.healthIdNumber || profile.abhaNumber || '').replace(/\D/g, '');
+    const rawCandidates = [
+        profile.aadhaarNumber,
+        profile.aadhaarNo,
+        profile.aadhaar,
+        profile.uid,
+        profile.kycAadhaar,
+        profile.maskedAadhaar,
+        profile.aadhaarMasked,
+    ];
+
+    let exactAadhaar = null;
+    let maskedAadhaar = null;
+
+    for (const raw of rawCandidates) {
+        if (raw === undefined || raw === null) continue;
+        const text = String(raw).trim();
+        if (!text || text.includes('@')) continue;
+
+        const cleanedDigits = text.replace(/[\s-]/g, '');
+        if (/^\d{12}$/.test(cleanedDigits)) {
+            if (abhaDigits && (cleanedDigits === abhaDigits || abhaDigits.includes(cleanedDigits))) {
+                continue;
+            }
+            if (!exactAadhaar) exactAadhaar = cleanedDigits;
+            continue;
+        }
+
+        // Preserve genuinely masked Aadhaar like XXXX-XXXX-1234 or ********1234 without inventing digits
+        if (/^[xX*\s-]*\d{4}$/.test(text) && /[xX*]{4,}/.test(text)) {
+            const last4 = text.slice(-4);
+            if (!maskedAadhaar) maskedAadhaar = `XXXX XXXX ${last4}`;
+        }
+    }
+
+    if (!maskedAadhaar && exactAadhaar) {
+        maskedAadhaar = `XXXX XXXX ${exactAadhaar.slice(-4)}`;
+    }
+
+    return { aadhaarNumber: exactAadhaar, maskedAadhaar };
+}
+
 function extractAbdmProfileFields(profile = {}) {
     if (!profile || typeof profile !== 'object') {
         return {
@@ -186,11 +232,14 @@ function extractAbdmProfileFields(profile = {}) {
             abhaAddress: null,
             abhaAddressList: [],
             abhaStatus: null,
+            aadhaarNumber: null,
+            maskedAadhaar: null,
             kycVerified: false,
         };
     }
 
     const abhaNumber = profile.ABHANumber || profile.healthIdNumber || profile.abhaNumber || null;
+    const { aadhaarNumber, maskedAadhaar } = extractAadhaarMetadata(profile, abhaNumber);
     const rawAddrList = [
         ...(Array.isArray(profile.phrAddress) ? profile.phrAddress : []),
         ...(Array.isArray(profile.abhaAddressList) ? profile.abhaAddressList : []),
@@ -257,6 +306,8 @@ function extractAbdmProfileFields(profile = {}) {
         abhaAddress,
         abhaAddressList,
         abhaStatus,
+        aadhaarNumber,
+        maskedAadhaar,
         kycVerified: Boolean(profile.kycVerified),
     };
 }
@@ -567,6 +618,7 @@ async function auditExistingMappings({ hospitalId = null, limit = 250 } = {}) {
 module.exports = {
     verifyIdentityMatch,
     extractAbdmProfileFields,
+    extractAadhaarMetadata,
     compareNames,
     compareGender,
     compareDobOrYob,

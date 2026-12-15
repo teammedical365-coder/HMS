@@ -273,21 +273,24 @@ async function verifyAbdmCallback(req, res, next) {
         const rawCmHeader = req.get('X-CM-ID');
         const cmHeaderPresent = rawCmHeader !== undefined;
         const cm = String(rawCmHeader || '').trim().toLowerCase();
-        const allowOmittedCmHeader = !cmHeaderPresent && OPTIONAL_X_CM_ID_CALLBACK_PATH.test(String(req.path || ''));
+        const normalizedPath = String(req.path || '').replace(/\/+$/, '') || '/';
+        const allowOmittedCmHeader = !cmHeaderPresent && OPTIONAL_X_CM_ID_CALLBACK_PATH.test(normalizedPath);
         if (cmHeaderPresent) {
-            if (!cm || cm !== config.xCmId.toLowerCase()) {
+            if (!cm) {
                 return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
             }
+            if (cm !== config.xCmId.toLowerCase()) {
+                return deny(res, 401, 'Invalid X-CM-ID header', reqMeta);
+            }
         } else if (!allowOmittedCmHeader) {
-            return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
+            return deny(res, 401, 'Missing X-CM-ID header on callback route', reqMeta);
         } else {
             const hasCorrelationProof = Boolean(
                 String(req.get('X-HIP-ID') || '').trim() ||
                 (req.body && ((req.body.response && req.body.response.requestId) || (req.body.resp && req.body.resp.requestId)))
             );
-            const hasAuthBearer = /^Bearer\s+\S+/i.test(String(req.get('Authorization') || ''));
-            if (!hasAuthBearer && !hasCorrelationProof) {
-                return deny(res, 401, 'Invalid or missing X-CM-ID', reqMeta);
+            if (!hasCorrelationProof) {
+                return deny(res, 401, 'Missing correlation proof on callback omitting X-CM-ID', reqMeta);
             }
         }
 

@@ -18,6 +18,12 @@ const {
     validateGenerateTokenPayload,
     validateLinkCareContextPayload,
 } = require('./hipConstants');
+const { getResilienceConfig, resolveOperationTimeoutMs } = require('../abdm/resilience/abdmResilienceConfig');
+const { normalizeAbdmError, redactSensitiveText, safeUrlLabel } = require('../abdm/resilience/abdmResilienceErrors');
+const { executeWithTimeouts, attachTimeoutSignalsToAxiosConfig } = require('../abdm/resilience/abdmTimeout');
+const { RetryBudget, executeWithRetry } = require('../abdm/resilience/abdmRetryPolicy');
+const { AbdmTrafficGuard } = require('../abdm/resilience/abdmTrafficGuard');
+const { defaultMonitor } = require('../abdm/resilience/abdmResilienceMonitor');
 
 const FORBIDDEN_DATA_PUSH_HOSTS = new Set([
     'localhost',
@@ -139,6 +145,59 @@ const stripTrailingSlash = (s) => String(s || '').replace(/\/+$/, '');
 
 const SENSITIVE_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-client-secret|client-secret|x-auth-token|x-link-token)$/i;
 const SENSITIVE_HEADER_FRAGMENT_RE = /authorization|secret|password|token/i;
+const SENSITIVE_LOG_KEY_RE = /^(?:clientsecret|accesstoken|refreshtoken|xtoken|linktoken|privatekey|otp|otpvalue|aadhaar|mobile|phoneno|phone|password|authorization|secret|token|jwt|patientname|firstname|lastname|fullname|abhanumber|abhaaddress)$/i;
+
+const HIP_PATH_TO_OPERATION_GROUP = Object.freeze({
+    [HIP_V3_PATHS.GENERATE_LINK_TOKEN]: 'hip_linking',
+    [HIP_V3_PATHS.LINK_CARE_CONTEXT]: 'hip_linking',
+    [HIP_V3_PATHS.LINK_CONTEXT_NOTIFY]: 'hip_linking',
+    [HIP_V3_PATHS.SMS_NOTIFY]: 'hip_sms',
+    [HIP_V3_PATHS.ON_DISCOVER]: 'hip_callbacks',
+    [HIP_V3_PATHS.ON_LINK_INIT]: 'hip_callbacks',
+    [HIP_V3_PATHS.ON_LINK_CONFIRM]: 'hip_callbacks',
+    [HIP_V3_PATHS.ON_CONSENT_NOTIFY]: 'hip_callbacks',
+    [HIP_V3_PATHS.ON_HEALTH_INFO_REQUEST]: 'hip_callbacks',
+    [HIP_V3_PATHS.HEALTH_INFO_NOTIFY]: 'hip_callbacks',
+});
+
+function resolveGatewayPostOperationGroup(path, explicitGroup = null) {
+    if (explicitGroup) return explicitGroup;
+    return HIP_PATH_TO_OPERATION_GROUP[path] || 'hip_callbacks';
+}
+
+function sanitizeErrorLogData(value, parentKey = '', depth = 0) {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') return redactSensitiveText(value);
+    if (typeof value !== 'object') return value;
+    if (depth > 6) return '[Truncated]';
+    if (Array.isArray(value)) {
+        return value.slice(0, 25).map((item) => sanitizeErrorLogData(item, parentKey, depth + 1));
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(value)) {
+        const keyStr = String(k);
+        const isPatientName = keyStr.toLowerCase() === 'name' && String(parentKey || '').toLowerCase() !== 'hip';
+        if (isPatientName || SENSITIVE_LOG_KEY_RE.test(keyStr)) {
+            if (/^(?:mobile|phoneno|phone)$/i.test(keyStr) && typeof v === 'string' && v.trim()) {
+                const digits = v.replace(/\D/g, '');
+                clean[k] = digits.length >= 4 ? `******${digits.slice(-4)}` : '[REDACTED]';
+            } else if (/^abhanumber$/i.test(keyStr)) {
+                clean[k] = typeof v === 'string' && /^\*+\d{0,4}$/.test(v.trim())
+                    ? v.trim()
+                    : (maskAbhaNumberForLog(v) || '[REDACTED]');
+            } else if (/^abhaaddress$/i.test(keyStr)) {
+                clean[k] = typeof v === 'string' && /\*\*\*@/.test(v)
+                    ? v.trim()
+                    : (maskAbhaAddressForLog(v) || '[REDACTED]');
+            } else {
+                clean[k] = '[REDACTED]';
+            }
+        } else {
+            clean[k] = sanitizeErrorLogData(v, keyStr, depth + 1);
+        }
+    }
+    return clean;
+}
 
 function isMockLinkTokenEnabled(abdmConfig = defaultConfig) {
     const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
@@ -264,6 +323,33 @@ function sanitizeOutboundLogBody(path, body) {
             yearOfBirth: body.yearOfBirth ?? null,
         };
     }
+    if (path === HIP_V3_PATHS.LINK_CARE_CONTEXT) {
+        return {
+            abhaNumber: maskAbhaNumberForLog(body.abhaNumber),
+            abhaAddress: maskAbhaAddressForLog(body.abhaAddress),
+            patient: Array.isArray(body.patient)
+                ? body.patient.map((p) => ({
+                    referenceNumber: p && p.referenceNumber ? p.referenceNumber : null,
+                    display: p && p.display ? '[REDACTED]' : null,
+                    hiType: p && p.hiType ? p.hiType : null,
+                    careContextsCount: Array.isArray(p && p.careContexts) ? p.careContexts.length : 0,
+                }))
+                : [],
+        };
+    }
+    if (path === HIP_V3_PATHS.LINK_CONTEXT_NOTIFY && body.notification) {
+        return {
+            notification: {
+                patient: body.notification.patient
+                    ? { id: maskAbhaAddressForLog(body.notification.patient.id) }
+                    : null,
+                careContext: body.notification.careContext || null,
+                hiTypes: body.notification.hiTypes || [],
+                date: body.notification.date || null,
+                hip: body.notification.hip || null,
+            },
+        };
+    }
     return body;
 }
 
@@ -303,26 +389,31 @@ function logUpstreamHttpError(err, {
     requestHeaders = undefined,
     requestData = undefined,
     includeOutboundRequest = false,
+    treatDiagnosticsAsUpstream = true,
 } = {}) {
     if (!err) return;
-    const hasUpstreamHttp = Boolean(err.response || err.abdmDiagnostics);
-    if (!hasUpstreamHttp && !includeOutboundRequest) return;
+    const hasUpstreamHttp = Boolean(err.response || err._fromTokenProvider);
+    const hasHttpOrDiag = Boolean(err.response || (treatDiagnosticsAsUpstream && err.abdmDiagnostics));
+    if (!hasHttpOrDiag && !includeOutboundRequest) return;
 
     const status = err.response ? err.response.status : err.status;
     const headers = err.response && err.response.headers ? sanitizeHeaders(err.response.headers) : undefined;
-    const data = err.response ? err.response.data : err.abdmDetails;
+    const rawData = err.response ? err.response.data : err.abdmDetails;
+    const data = sanitizeErrorLogData(rawData);
     const reqMethod = (err.config && err.config.method ? String(err.config.method).toUpperCase() : null)
         || (err.abdmDiagnostics && err.abdmDiagnostics.method)
         || String(method || 'POST').toUpperCase();
-    const reqUrl = (err.config && err.config.url)
+    const rawReqUrl = (err.config && err.config.url)
         || (err.abdmDiagnostics && err.abdmDiagnostics.url)
         || url
         || null;
+    const reqUrl = rawReqUrl ? safeUrlLabel(rawReqUrl) : null;
+    const safeOutboundUrl = (requestUrl || url) ? safeUrlLabel(requestUrl || url) : null;
 
     const logPayload = {
         method: reqMethod,
         url: reqUrl,
-        message: err.message,
+        message: redactSensitiveText(err.message || ''),
         status,
         headers,
         headersJson: safeStringify(headers),
@@ -333,7 +424,7 @@ function logUpstreamHttpError(err, {
     if (includeOutboundRequest) {
         logPayload.outboundRequest = {
             method: String(method || 'POST').toUpperCase(),
-            url: requestUrl || url || null,
+            url: safeOutboundUrl,
             headers: sanitizeHeaders(requestHeaders),
             data: requestData !== undefined ? requestData : null,
         };
@@ -407,11 +498,68 @@ function assertOutboundAllowed({ url, hasInjectedTransport = false, config = def
 }
 
 class HipGatewayAdapter {
-    constructor({ config, abdmClient, httpClient, tokenProvider } = {}) {
+    constructor({ config, abdmClient, httpClient, tokenProvider, resilienceConfig } = {}) {
         this.config = config || defaultConfig;
         this.abdmClient = abdmClient || defaultAbdmClient;
         this.httpClient = httpClient || null;
         this.tokenProvider = typeof tokenProvider === 'function' ? tokenProvider : null;
+        this._resilienceOverrides = (resilienceConfig && typeof resilienceConfig === 'object')
+            ? { ...resilienceConfig }
+            : null;
+        this._initialConfigValues = {
+            timeoutMs: this.config && this.config.timeoutMs,
+            retryCount: this.config && this.config.retryCount,
+            retryDelayMs: this.config && this.config.retryDelayMs,
+        };
+        this.resilienceConfig = this._buildResilienceConfig();
+        this.trafficGuard = new AbdmTrafficGuard({ config: this.resilienceConfig });
+        this.retryBudget = new RetryBudget(this.resilienceConfig.retryBudget);
+    }
+
+    _buildResilienceConfig() {
+        return getResilienceConfig(this._resilienceOverrides || {});
+    }
+
+    _getEffectiveResilienceConfig(operationGroup = 'hip_linking') {
+        const runtimeOverrides = {};
+        if (this.config && this.config.timeoutMs !== this._initialConfigValues.timeoutMs && Number.isFinite(Number(this.config.timeoutMs))) {
+            const t = Math.max(1, Number(this.config.timeoutMs));
+            runtimeOverrides.requestTimeoutMs = t;
+            runtimeOverrides.operationTimeouts = {
+                ...((this.resilienceConfig && this.resilienceConfig.operationTimeouts) || {}),
+                [operationGroup]: t,
+            };
+        }
+        if (this.config && this.config.retryCount !== this._initialConfigValues.retryCount && Number.isFinite(Number(this.config.retryCount))) {
+            runtimeOverrides.maxRetries = Math.max(0, Number(this.config.retryCount));
+        }
+        if (this.config && this.config.retryDelayMs !== this._initialConfigValues.retryDelayMs && Number.isFinite(Number(this.config.retryDelayMs))) {
+            runtimeOverrides.baseRetryDelayMs = Math.max(1, Number(this.config.retryDelayMs));
+        }
+        if (Object.keys(runtimeOverrides).length === 0) {
+            return this.resilienceConfig;
+        }
+        return getResilienceConfig({
+            ...(this._resilienceOverrides || {}),
+            ...runtimeOverrides,
+        });
+    }
+
+    resetResilience() {
+        this.resilienceConfig = this._buildResilienceConfig();
+        this.trafficGuard.resetAll();
+        if (typeof this.retryBudget.reset === 'function') {
+            this.retryBudget.reset();
+        } else {
+            this.retryBudget = new RetryBudget(this.resilienceConfig.retryBudget);
+        }
+    }
+
+    getResilienceSnapshot() {
+        return {
+            trafficGuard: this.trafficGuard.snapshot(),
+            retryBudget: typeof this.retryBudget.snapshot === 'function' ? this.retryBudget.snapshot() : null,
+        };
     }
 
     _hasInjectedTransport() {
@@ -440,44 +588,141 @@ class HipGatewayAdapter {
         return String(url || '').startsWith('https://') ? ipv4HttpsAgent : undefined;
     }
 
-    async _dispatchPost(url, payload, headers) {
+    async _dispatchPost(url, payload, headers, timeoutCtx = null, effectiveTimeoutMs = null) {
         const transport = this.httpClient || axios;
         const httpsAgent = !this.httpClient ? this._agentFor(url) : undefined;
+        const resolvedTimeout = effectiveTimeoutMs || (this.config && this.config.timeoutMs) || 25000;
+        const baseConfig = {
+            method: 'post',
+            url,
+            data: payload,
+            headers,
+            timeout: resolvedTimeout,
+            maxRedirects: 0,
+            ...(httpsAgent ? { httpsAgent } : {}),
+        };
+        const axiosCfg = timeoutCtx
+            ? attachTimeoutSignalsToAxiosConfig(baseConfig, timeoutCtx)
+            : baseConfig;
+
         if (typeof transport === 'function') {
-            return await transport({
-                method: 'post',
-                url,
-                data: payload,
-                headers,
-                timeout: (this.config && this.config.timeoutMs) || 25000,
-                maxRedirects: 0,
-                ...(httpsAgent ? { httpsAgent } : {}),
-            });
+            return await transport(axiosCfg);
         }
         if (typeof transport.post === 'function') {
-            return await transport.post(url, payload, {
-                headers,
-                timeout: (this.config && this.config.timeoutMs) || 25000,
-                maxRedirects: 0,
-                ...(httpsAgent ? { httpsAgent } : {}),
-            });
+            const postOpts = {
+                headers: axiosCfg.headers,
+                timeout: axiosCfg.timeout,
+                maxRedirects: axiosCfg.maxRedirects,
+                ...(axiosCfg.signal ? { signal: axiosCfg.signal } : {}),
+                ...(axiosCfg.httpAgent ? { httpAgent: axiosCfg.httpAgent } : {}),
+                ...(axiosCfg.httpsAgent ? { httpsAgent: axiosCfg.httpsAgent } : {}),
+            };
+            return await transport.post(url, payload, postOpts);
         }
         if (typeof transport.request === 'function') {
-            return await transport.request({
-                method: 'post',
-                url,
-                data: payload,
-                headers,
-                timeout: (this.config && this.config.timeoutMs) || 25000,
-                maxRedirects: 0,
-                ...(httpsAgent ? { httpsAgent } : {}),
-            });
+            return await transport.request(axiosCfg);
         }
         throw new Error('Invalid httpClient supplied to HipGatewayAdapter');
     }
 
-    async _sendGatewayPost({ path, hipId, body, linkToken, requestId, timestamp, validator, omitHipIdHeader = false }) {
+    async _executeResilientPost({
+        url,
+        payload,
+        headers,
+        operationGroup,
+        requestId = null,
+        explicitRetryable = null,
+        signal = null,
+    }) {
+        const resCfg = this._getEffectiveResilienceConfig(operationGroup);
+        const connectTimeoutMs = resCfg.connectTimeoutMs;
+        const requestTimeoutMs = resolveOperationTimeoutMs(operationGroup, resCfg);
+
+        const retryOutcome = await executeWithRetry(
+            async () => this.trafficGuard.execute(
+                () => executeWithTimeouts(
+                    (timeoutCtx) => this._dispatchPost(url, payload, headers, timeoutCtx, requestTimeoutMs),
+                    {
+                        connectTimeoutMs,
+                        requestTimeoutMs,
+                        signal: signal || null,
+                        operationGroup,
+                        urlLabel: safeUrlLabel(url),
+                    }
+                ),
+                {
+                    operationGroup,
+                    targetUrl: url,
+                    signal: signal || null,
+                    requestId: requestId || (headers && headers['REQUEST-ID']) || null,
+                }
+            ),
+            {
+                operationGroup,
+                method: 'POST',
+                explicitRetryable,
+                config: resCfg,
+                retryBudget: this.retryBudget,
+                signal: signal || null,
+            }
+        );
+
+        return retryOutcome.result;
+    }
+
+    _enrichResilienceError(err, { url, requestId, operationGroup } = {}) {
+        if (!err || err.isOutboundBlocked || err.code === 'ABDM_OUTBOUND_BLOCKED' ||
+            err.isConfigError || err.code === 'INVALID_DATA_PUSH_URL' || err.code === 'SSRF_BLOCKED_DATA_PUSH_URL') {
+            return err;
+        }
+        if (err._fromTokenProvider) {
+            return err;
+        }
+
+        const isResilienceGuardErr = Boolean(
+            err.isCircuitOpen ||
+            err.isConcurrencyLimit ||
+            err.isQueueTimeout ||
+            err.isRateLimited ||
+            err.isTimeout ||
+            err.isAborted
+        );
+        const hadExistingDiagnostics = Boolean(err.abdmDiagnostics);
+
+        normalizeAbdmError(err, {
+            method: 'POST',
+            url: safeUrlLabel(url),
+            requestId: requestId || null,
+            xCmId: (this.config && this.config.xCmId) || null,
+            operationGroup,
+        });
+
+        if (isResilienceGuardErr || hadExistingDiagnostics || err.response) {
+            if (!err.abdmCode) {
+                err.abdmCode = err.code || 'ABDM_API_ERROR';
+            }
+            if (err.abdmDetails === undefined) {
+                if (err.response && err.response.data !== undefined) {
+                    err.abdmDetails = sanitizeErrorLogData(err.response.data);
+                } else if (isResilienceGuardErr) {
+                    err.abdmDetails = {
+                        code: err.abdmCode || err.code || 'ABDM_RESILIENCE_ERROR',
+                        message: redactSensitiveText(err.message || ''),
+                        ...(err.retryAfterMs !== undefined && err.retryAfterMs !== null ? { retryAfterMs: err.retryAfterMs } : {}),
+                    };
+                }
+            }
+        }
+        if (err.abdmDiagnostics && typeof err.abdmDiagnostics === 'object') {
+            if (err.retryAttempts !== undefined) err.abdmDiagnostics.retryAttempts = err.retryAttempts;
+            if (err.retryStopReason) err.abdmDiagnostics.retryStopReason = err.retryStopReason;
+        }
+        return err;
+    }
+
+    async _sendGatewayPost({ path, hipId, body, linkToken, requestId, timestamp, validator, omitHipIdHeader = false, operationGroup = null, signal = null }) {
         const url = this._gatewayUrl(path);
+        const resolvedGroup = resolveGatewayPostOperationGroup(path, operationGroup);
 
         // Enforce outbound network guard BEFORE fetching token or hitting transport
         assertOutboundAllowed({
@@ -497,10 +742,24 @@ class HipGatewayAdapter {
         const shouldLogSanitizedOutbound = isGenerateToken || path === HIP_V3_PATHS.SMS_NOTIFY;
         let headers;
         let retriedAuth = false;
+        let outboundLogged = false;
 
         while (true) {
+            let tokenResolved = false;
             try {
-                const accessToken = await this._resolveAccessToken();
+                let accessToken;
+                try {
+                    accessToken = await this._resolveAccessToken();
+                    tokenResolved = true;
+                } catch (tokErr) {
+                    if (tokErr && typeof tokErr === 'object') {
+                        try {
+                            Object.defineProperty(tokErr, '_fromTokenProvider', { value: true, configurable: true });
+                        } catch (_) { /* ignore */ }
+                    }
+                    throw tokErr;
+                }
+
                 headers = buildGatewayHeaders({
                     accessToken,
                     cmId: this.config && this.config.xCmId,
@@ -511,7 +770,8 @@ class HipGatewayAdapter {
                     omitHipIdHeader,
                 });
 
-                if (shouldLogSanitizedOutbound) {
+                if (shouldLogSanitizedOutbound && !outboundLogged) {
+                    outboundLogged = true;
                     const logData = sanitizeOutboundLogBody(path, body);
                     console.log('[ABDM-HIP Gateway] Outbound request:', {
                         method: 'POST',
@@ -521,7 +781,14 @@ class HipGatewayAdapter {
                     });
                 }
 
-                const response = await this._dispatchPost(url, body, headers);
+                const response = await this._executeResilientPost({
+                    url,
+                    payload: body,
+                    headers,
+                    operationGroup: resolvedGroup,
+                    requestId: headers['REQUEST-ID'],
+                    signal,
+                });
                 return {
                     status: (response && response.status) || 202,
                     requestId: headers['REQUEST-ID'],
@@ -532,7 +799,7 @@ class HipGatewayAdapter {
                 };
             } catch (err) {
                 const status = (err && err.response && err.response.status) || (err && err.status);
-                if (status === 401 && !retriedAuth) {
+                if (tokenResolved && status === 401 && !retriedAuth) {
                     retriedAuth = true;
                     if (this.abdmClient) {
                         if (typeof this.abdmClient.clearTokenCache === 'function') {
@@ -544,6 +811,23 @@ class HipGatewayAdapter {
                     }
                     continue;
                 }
+
+                const isPlainGenericTransportError = Boolean(
+                    err &&
+                    !err.response &&
+                    !err.abdmDiagnostics &&
+                    !err.isCircuitOpen &&
+                    !err.isConcurrencyLimit &&
+                    !err.isQueueTimeout &&
+                    !err.isRateLimited &&
+                    !err.isTimeout &&
+                    !err.isAborted
+                );
+                this._enrichResilienceError(err, {
+                    url,
+                    requestId: headers && headers['REQUEST-ID'],
+                    operationGroup: resolvedGroup,
+                });
                 logUpstreamHttpError(err, {
                     method: 'POST',
                     url,
@@ -553,6 +837,7 @@ class HipGatewayAdapter {
                         ? sanitizeOutboundLogBody(path, body)
                         : undefined,
                     includeOutboundRequest: shouldLogSanitizedOutbound,
+                    treatDiagnosticsAsUpstream: !isPlainGenericTransportError,
                 });
                 throw err;
             }
@@ -834,7 +1119,7 @@ class HipGatewayAdapter {
      * Pushes Fidelius-encrypted health information directly to the HIU's `dataPushUrl`
      * with HTTPS/SSRF enforcement, ABDM correlation headers, and NEVER attaching Gateway tokens.
      */
-    async pushEncryptedHealthInfo(dataPushUrl, payload, extraHeaders = {}) {
+    async pushEncryptedHealthInfo(dataPushUrl, payload, extraHeaders = {}, options = {}) {
         const { url } = validateDataPushUrl(dataPushUrl, { allowTestLoopback: true });
 
         assertOutboundAllowed({
@@ -883,17 +1168,34 @@ class HipGatewayAdapter {
             headers.TIMESTAMP = formatAbdmTimestamp();
         }
 
-        const response = await this._dispatchPost(url, payload, headers);
-        return {
-            status: (response && response.status) || 202,
-            url,
-            headers,
-            data: response ? response.data : null,
-        };
+        try {
+            const response = await this._executeResilientPost({
+                url,
+                payload,
+                headers,
+                operationGroup: 'hip_datapush',
+                requestId: headers['REQUEST-ID'],
+                explicitRetryable: false,
+                signal: (options && options.signal) || null,
+            });
+            return {
+                status: (response && response.status) || 202,
+                url,
+                headers,
+                data: response ? response.data : null,
+            };
+        } catch (err) {
+            throw this._enrichResilienceError(err, {
+                url,
+                requestId: headers['REQUEST-ID'],
+                operationGroup: 'hip_datapush',
+            });
+        }
     }
 }
 
 const defaultAdapter = new HipGatewayAdapter();
+defaultMonitor.registerSnapshotSource('hip_gateway', () => defaultAdapter.getResilienceSnapshot());
 
 module.exports = defaultAdapter;
 module.exports.HipGatewayAdapter = HipGatewayAdapter;

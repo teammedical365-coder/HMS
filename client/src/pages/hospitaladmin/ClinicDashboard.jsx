@@ -11,7 +11,7 @@ import AbdmRegistrationWidget from '../../components/abdm/AbdmRegistrationWidget
 import ScanShareDashboard from '../../components/abdm/ScanShareDashboard';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
-import { getAbdmLockedFields } from '../../utils/abdmValidation';
+import { getAbdmLockedFields, resolveAuthorizedAadhaarFill } from '../../utils/abdmValidation';
 import {
     canAccessAbhaForUser,
     canAccessHipForUser,
@@ -1671,16 +1671,20 @@ const PatientsMode = ({ onBookToken, setPendingDownload, currentUser = null }) =
                                     }}
                                     onVerifiedChange={setAbdmPreReg}
                                     onApplyDemographics={(fill) => {
-                                        setForm((prev) => ({
-                                            ...prev,
-                                            name: fill.fullName || [fill.firstName, fill.lastName].filter(Boolean).join(' ') || prev.name,
-                                            gender: fill.gender || prev.gender,
-                                            dob: fill.dob || prev.dob,
-                                            age: fill.age || prev.age,
-                                            phone: fill.mobile || prev.phone,
-                                            email: fill.email || prev.email,
-                                            address: fill.address || prev.address,
-                                        }));
+                                        setForm((prev) => {
+                                            const aadhaarFill = resolveAuthorizedAadhaarFill(fill, prev.aadhaarNumber);
+                                            return {
+                                                ...prev,
+                                                aadhaarNumber: aadhaarFill.aadhaar,
+                                                name: fill.fullName || [fill.firstName, fill.lastName].filter(Boolean).join(' ') || prev.name,
+                                                gender: fill.gender || prev.gender,
+                                                dob: fill.dob || prev.dob,
+                                                age: fill.age || prev.age,
+                                                phone: fill.mobile || prev.phone,
+                                                email: fill.email || prev.email,
+                                                address: fill.address || prev.address,
+                                            };
+                                        });
                                     }}
                                     onSelectExistingPatient={(ep) => navigate(`/patient/${ep._id}`, { state: { isClinicPatient: true } })}
                                 />
@@ -1741,11 +1745,21 @@ const PatientsMode = ({ onBookToken, setPendingDownload, currentUser = null }) =
                                     />
                                 </div>
                                 <div className="clinic-form-group">
-                                    <label>Aadhaar Number *</label>
+                                    <label>
+                                        Aadhaar Number *
+                                        {abdmPreReg?.verifiedAbha?.isAadhaarVerified && /^\d{12}$/.test(form.aadhaarNumber || '') && (
+                                            <span style={{ marginLeft: '6px', fontSize: '0.72rem', color: '#047857', fontWeight: 600 }}>(ABHA Aadhaar Verified)</span>
+                                        )}
+                                    </label>
                                     <input className="clinic-input" type="text" placeholder="12-digit Aadhaar" maxLength={12}
                                         value={form.aadhaarNumber} 
                                         onChange={e => setForm(f => ({ ...f, aadhaarNumber: e.target.value.replace(/\D/g, '').slice(0, 12) }))} 
                                         required pattern="^\d{12}$" title="Aadhaar number must be exactly 12 digits" />
+                                    {abdmPreReg?.verifiedAbha?.maskedAadhaar && !/^\d{12}$/.test(form.aadhaarNumber || '') && (
+                                        <small style={{ display: 'block', marginTop: '4px', fontSize: '0.75rem', color: '#475569' }}>
+                                            ABHA Aadhaar on file: <strong>{abdmPreReg.verifiedAbha.maskedAadhaar}</strong> (full 12 digits not returned by ABHA — please enter manually)
+                                        </small>
+                                    )}
                                 </div>
                                 <div className="clinic-form-group">
                                     <label>Email *</label>

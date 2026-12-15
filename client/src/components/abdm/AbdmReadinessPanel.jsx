@@ -15,6 +15,7 @@ import {
 } from 'react-icons/fi';
 import { abdmPhase3API } from '../../utils/abdmApi';
 import { toast } from '../../utils/confirmToast';
+import AbdmResilienceMonitoringSection from './AbdmResilienceMonitoringSection';
 import './AbdmSection.css';
 
 const REGISTRATION_STATUS_META = {
@@ -177,6 +178,26 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
     // Hospital / Clinic Admin own tenant status
     const [ownStatus, setOwnStatus] = useState(null);
 
+    // Phase 4D Monitoring & Resilience Observability state
+    const [monitoringData, setMonitoringData] = useState(null);
+    const [monitoringLoading, setMonitoringLoading] = useState(false);
+    const [monitoringError, setMonitoringError] = useState('');
+
+    const loadMonitoring = useCallback(async (facilityId = '') => {
+        setMonitoringLoading(true);
+        setMonitoringError('');
+        try {
+            const res = isPlatform
+                ? await abdmPhase3API.getPlatformMonitoring(facilityId ? { hospitalId: facilityId } : {})
+                : await abdmPhase3API.getFacilityMonitoring();
+            setMonitoringData(res || null);
+        } catch (err) {
+            setMonitoringError(err?.response?.data?.message || err?.message || 'Failed to load ABDM monitoring');
+        } finally {
+            setMonitoringLoading(false);
+        }
+    }, [isPlatform]);
+
     const loadPlatformOverview = useCallback(async (activeFacilityId = '') => {
         setLoading(true);
         setLoadError('');
@@ -185,6 +206,7 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
                 abdmPhase3API.getPlatformBridgeConfig(activeFacilityId ? { hospitalId: activeFacilityId } : {}),
                 abdmPhase3API.listBridgeFacilities({ limit: 250 }).catch(() => null),
             ]);
+            loadMonitoring(activeFacilityId);
             setPlatformConfig(cfgRes || null);
 
             if (facRes?.success && Array.isArray(facRes.facilities)) {
@@ -210,7 +232,7 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
         } finally {
             setLoading(false);
         }
-    }, [hospitals]);
+    }, [hospitals, loadMonitoring]);
 
     const loadOwnHospitalStatus = useCallback(async () => {
         setLoading(true);
@@ -218,12 +240,13 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
         try {
             const res = await abdmPhase3API.getFacilityBridgeStatus();
             setOwnStatus(res || null);
+            loadMonitoring('');
         } catch (err) {
             setLoadError(err?.response?.data?.message || err?.message || 'Failed to load facility ABDM status');
         } finally {
             setLoading(false);
         }
-    }, []);
+    }, [loadMonitoring]);
 
     useEffect(() => {
         let active = true;
@@ -261,6 +284,7 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
                 abdmPhase3API.getPlatformHospitalBridgeStatus(facilityId),
                 abdmPhase3API.getPlatformBridgeConfig({ hospitalId: facilityId }).catch(() => null),
             ]);
+            loadMonitoring(facilityId);
             setSelectedFacilityStatus(statusRes || null);
             if (cfgRes) setPlatformConfig(cfgRes);
             setHipIdInput(statusRes?.hipId || '');
@@ -274,7 +298,7 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
         } finally {
             setLoadingFacilityDetail(false);
         }
-    }, []);
+    }, [loadMonitoring]);
 
     const handleSelectFacility = (facilityId) => {
         setSelectedFacilityId(facilityId);
@@ -940,6 +964,15 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
                     </div>
                 </div>
             </div>
+
+            {/* Phase 4D Operational Monitoring & Gateway Resilience Section */}
+            <AbdmResilienceMonitoringSection
+                isPlatform={isPlatform}
+                monitoringData={monitoringData}
+                loading={monitoringLoading}
+                error={monitoringError}
+                onRefresh={() => loadMonitoring(selectedFacilityId)}
+            />
 
             {/* SUPER ADMIN ONLY: Facility HIP Registration Lifecycle + Bridge Gateway Controls */}
             {isPlatform && (

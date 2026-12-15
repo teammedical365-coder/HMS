@@ -1,7 +1,7 @@
 'use strict';
 const mongoose = require('mongoose');
 const defaultLinkingService = require('./hipLinking.service');
-const { extractGatewayErrorDetails } = defaultLinkingService;
+const { extractGatewayErrorDetails, computeCareContextStatusMeta } = defaultLinkingService;
 const defaultDataFlowService = require('./hipDataFlow.service');
 const defaultFhirBuilder = require('./hipFhirBuilder.service');
 const defaultPatientResolver = require('./hipPatientResolver.service');
@@ -170,6 +170,21 @@ function createAbdmHipController({
 
     const resolvePatientModel = (raw) => (String(raw || '').trim() === 'ClinicPatient' ? 'ClinicPatient' : 'User');
 
+    const setNoStoreHeaders = (res) => {
+        if (!res) return;
+        if (typeof res.set === 'function') {
+            res.set({
+                'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+                Pragma: 'no-cache',
+                Expires: '0',
+            });
+        } else if (typeof res.setHeader === 'function') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+        }
+    };
+
     async function listPatientCareContexts(req, res) {
         try {
             const { patientId } = req.params;
@@ -178,12 +193,21 @@ function createAbdmHipController({
             }
             const patientModel = resolvePatientModel(req.query.patientModel);
             const { HipCareContext } = getModels();
-            const items = await HipCareContext.find({
+            const rawItems = await HipCareContext.find({
                 hospitalId: req.effectiveHospitalId,
                 patientId,
                 patientModel,
             }).sort({ recordDate: -1, createdAt: -1 }).lean();
 
+            const statusComputer = (linkingService && typeof linkingService.computeCareContextStatusMeta === 'function')
+                ? linkingService.computeCareContextStatusMeta
+                : computeCareContextStatusMeta;
+            const items = (Array.isArray(rawItems) ? rawItems : []).map((doc) => ({
+                ...doc,
+                ...statusComputer(doc),
+            }));
+
+            setNoStoreHeaders(res);
             return res.json({ success: true, data: items });
         } catch (err) {
             return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });
@@ -341,6 +365,7 @@ function createAbdmHipController({
                 }
             }
 
+            setNoStoreHeaders(res);
             return res.json({
                 success: true,
                 data: responseData,
@@ -385,6 +410,16 @@ function createAbdmHipController({
         const isLinkTokenConflict = contextLabel === 'link-token/generate' && Boolean(
             err && (err.code === 'LINK_TOKEN_PENDING' || err.code === 'ABDM-1092' || effectiveAbdmCode === 'ABDM-1092')
         );
+        const isCareContextConflict = Boolean(
+            err && (
+                err.code === 'CARE_CONTEXT_LINK_PENDING'
+                || err.code === 'CARE_CONTEXT_RETRY_COOLDOWN'
+                || err.code === 'CARE_CONTEXT_MAX_RETRIES'
+                || err.code === 'CARE_CONTEXT_NOTIFY_PENDING'
+                || err.code === 'CARE_CONTEXT_NOTIFY_COOLDOWN'
+                || err.code === 'UNVERIFIED_CARE_CONTEXT_LINK'
+            )
+        );
         const preserveLegacyTokenShape = contextLabel === 'link-token/generate' && !isLinkTokenConflict;
         const rawMsg = err && err.message ? String(err.message).trim() : '';
         const cleanMsg = preserveLegacyTokenShape
@@ -407,7 +442,7 @@ function createAbdmHipController({
                 errorBody.hint = err.diagnosticHint || err.hint;
             }
         }
-        if (includeSmsMeta || isLinkTokenConflict) {
+        if (includeSmsMeta || isLinkTokenConflict || isCareContextConflict) {
             errorBody.responseStatus = (err && err.responseStatus)
                 || (httpStatus === 409 ? 'CONFLICT'
                     : (err && (err.response || err.abdmDiagnostics || effectiveAbdmCode))
@@ -494,7 +529,7 @@ function createAbdmHipController({
                 success: true,
                 deliveryMode: 'LIVE_GATEWAY',
                 responseStatus: 'GATEWAY_ACCEPTED',
-                linkStatus: 'LINK_REQUESTED',
+                linkStatus: (result && result.status) || 'LINK_REQUESTED',
                 ...result,
             });
         } catch (err) {
@@ -755,6 +790,7 @@ function createAbdmHipController({
                     limit,
                 })
                 : [];
+            setNoStoreHeaders(res);
             return res.json({ success: true, data: items });
         } catch (err) {
             return res.status(resolveHttpErrorStatus(err)).json({ success: false, code: err.code || 'HIP_ERROR', message: err.message });

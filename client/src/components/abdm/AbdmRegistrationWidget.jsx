@@ -471,9 +471,36 @@ const AbdmRegistrationWidget = ({
             }
             if (res.success && res.verified) {
                 const shouldAutoApply = !res.existingPatient && (!res.identityCheck || res.identityCheck.allowAutoLink !== false);
-                const nextVerified = shouldAutoApply ? { ...res, _demographicsApplied: true } : res;
+                const enteredAadhaarDigits = String(aadhaarNumber || '').replace(/\D/g, '');
+                const apiSuggestedFill = res.verifiedAbha?.suggestedFormFill || null;
+                const apiAadhaarDigits = String(apiSuggestedFill?.aadhaarNumber || '').replace(/[\s-]/g, '');
+                const resolvedAadhaar = (/^\d{12}$/.test(apiAadhaarDigits))
+                    ? apiAadhaarDigits
+                    : ((mode === 'create' || mode === 'aadhaar_login') && /^\d{12}$/.test(enteredAadhaarDigits)
+                        ? enteredAadhaarDigits
+                        : '');
+                const resolvedFill = apiSuggestedFill
+                    ? {
+                        ...apiSuggestedFill,
+                        aadhaarNumber: resolvedAadhaar,
+                        maskedAadhaar: apiSuggestedFill.maskedAadhaar || res.verifiedAbha?.maskedAadhaar || (resolvedAadhaar ? `XXXX XXXX ${resolvedAadhaar.slice(-4)}` : ''),
+                        isAadhaarVerified: Boolean(apiSuggestedFill.isAadhaarVerified || resolvedAadhaar),
+                    }
+                    : null;
+                const enrichedRes = {
+                    ...res,
+                    verifiedAbha: res.verifiedAbha
+                        ? {
+                            ...res.verifiedAbha,
+                            maskedAadhaar: res.verifiedAbha.maskedAadhaar || resolvedFill?.maskedAadhaar || null,
+                            isAadhaarVerified: Boolean(res.verifiedAbha.isAadhaarVerified || resolvedFill?.isAadhaarVerified),
+                            suggestedFormFill: resolvedFill || res.verifiedAbha.suggestedFormFill,
+                        }
+                        : res.verifiedAbha,
+                };
+                const nextVerified = shouldAutoApply ? { ...enrichedRes, _demographicsApplied: true } : enrichedRes;
                 const verifiedEnrolTxn = mode === 'create' ? (res.txnId || txnId) : '';
-                setAadhaarNumber(''); // Never retain Aadhaar in client state after verification
+                setAadhaarNumber(''); // Clear OTP widget Aadhaar input after capturing into registration form fill
                 setOtp('');
                 setTxnId('');
                 setEnrolTxnId(verifiedEnrolTxn);
@@ -490,8 +517,8 @@ const AbdmRegistrationWidget = ({
                         })
                         .catch(() => {});
                 }
-                if (shouldAutoApply && onApplyDemographics && res.verifiedAbha?.suggestedFormFill) {
-                    onApplyDemographics(res.verifiedAbha.suggestedFormFill);
+                if (shouldAutoApply && onApplyDemographics && resolvedFill) {
+                    onApplyDemographics(resolvedFill);
                 }
                 if (onVerifiedChange) onVerifiedChange(nextVerified);
                 toast.success('ABHA verified with ABDM!');

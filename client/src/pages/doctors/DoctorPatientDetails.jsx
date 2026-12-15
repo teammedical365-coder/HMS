@@ -89,8 +89,10 @@ const DoctorPatientDetails = () => {
     const navigate = useNavigate();
     const { user } = useAuth();
     
-    // Check if the current user is a Junior Doctor
+    // Check if the current user is a Junior Doctor and whether they may record/update vitals
     const roleName = user?._roleData?.name?.toLowerCase() || (typeof user?.role === 'string' ? user.role.toLowerCase() : '');
+    const userPermissions = Array.isArray(user?._roleData?.permissions) ? user._roleData.permissions : [];
+    const canEditVitals = roleName.includes('nurse') || userPermissions.includes('nurse_access') || userPermissions.includes('vitals_write');
     const isJrDoctor = roleName.includes('jr') && roleName.includes('doctor');
     const [medSearch, setMedSearch] = useState('');
     const [labSearch, setLabSearch] = useState('');
@@ -821,12 +823,38 @@ const DoctorPatientDetails = () => {
         toast.success("Full clinical intake & questionnaire responses imported to notes!");
     };
 
+    const buildProfilePayload = (data) => {
+        if (!data || typeof data !== 'object') return {};
+        if (canEditVitals) return data;
+        const {
+            vitals: _vitals,
+            vitalsHistory: _vitalsHistory,
+            height: _height,
+            weight: _weight,
+            bmi: _bmi,
+            historyBp: _historyBp,
+            bp: _bp,
+            bloodPressure: _bloodPressure,
+            historyPulse: _historyPulse,
+            pulse: _pulse,
+            pulseRate: _pulseRate,
+            temperature: _temperature,
+            temp: _temp,
+            spo2: _spo2,
+            respiratoryRate: _respiratoryRate,
+            rr: _rr,
+            lastRecorded: _lastRecorded,
+            ...clinicalOnly
+        } = data;
+        return clinicalOnly;
+    };
+
     const handleSaveProfile = async () => {
         const patientId = appointment?.clinicPatientId?._id || appointment?.userId?._id;
         if (!patientId) return;
         setSaving(true);
         try {
-            await doctorAPI.updatePatientProfile(patientId, intakeData);
+            await doctorAPI.updatePatientProfile(patientId, buildProfilePayload(intakeData));
             toast.success("Patient profile saved successfully!");
         } catch (err) {
             toast.error("Error saving profile: " + (err.response?.data?.message || err.message));
@@ -837,10 +865,11 @@ const DoctorPatientDetails = () => {
         if (!(await confirmToast("Save all changes and finish session?", { title: "Finish Consultation", danger: false, confirmText: "Save & Finish" }))) return;
         setSaving(true);
         try {
-            // 1. Save Profile
+            // 1. Save Profile (non-vitals clinical history/intake for doctors; full for nurses)
             const patientId = appointment?.clinicPatientId?._id || appointment?.userId?._id;
-            if (patientId) {
-                await doctorAPI.updatePatientProfile(patientId, intakeData);
+            const profilePayload = buildProfilePayload(intakeData);
+            if (patientId && Object.keys(profilePayload).length > 0) {
+                await doctorAPI.updatePatientProfile(patientId, profilePayload);
             }
 
             // 2. Save Session

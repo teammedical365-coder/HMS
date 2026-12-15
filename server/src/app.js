@@ -318,6 +318,13 @@ app.get('/healthz', (req, res) => {
     const mongoStatus = mongoose.connection.readyState;
     const isHealthy = mongoStatus === 1;
     const mem = process.memoryUsage();
+    let abdmSummary = null;
+    try {
+        const { getPublicAbdmHealthSummary } = require('./modules/abdm/abdm.bridge.service');
+        abdmSummary = getPublicAbdmHealthSummary();
+    } catch (_) {
+        abdmSummary = { localRuntimeInitialized: false, anyCircuitOpen: false, gatewayReachability: 'UNVERIFIED' };
+    }
     
     res.status(isHealthy ? 200 : 503).json({
         status: isHealthy ? 'healthy' : 'degraded',
@@ -327,6 +334,7 @@ app.get('/healthz', (req, res) => {
             connected: isHealthy,
             state: ['disconnected', 'connected', 'connecting', 'disconnecting'][mongoStatus] || 'unknown'
         },
+        abdm: abdmSummary,
         memory: {
             heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
             heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),

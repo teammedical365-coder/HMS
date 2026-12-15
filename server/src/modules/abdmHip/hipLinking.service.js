@@ -37,7 +37,104 @@ const DEFAULT_LINK_TOKEN_PENDING_WINDOW_MS =
     Number(process.env.ABDM_LINK_TOKEN_PENDING_TTL_MS) > 0
         ? Number(process.env.ABDM_LINK_TOKEN_PENDING_TTL_MS)
         : 2 * 60 * 1000;
+const DEFAULT_CARE_CONTEXT_PENDING_TTL_MS =
+    Number(process.env.ABDM_CARE_CONTEXT_PENDING_TTL_MS) > 0
+        ? Number(process.env.ABDM_CARE_CONTEXT_PENDING_TTL_MS)
+        : 2 * 60 * 1000;
+const DEFAULT_CARE_CONTEXT_RETRY_BASE_MS =
+    process.env.ABDM_CARE_CONTEXT_RETRY_BASE_MS !== undefined && Number(process.env.ABDM_CARE_CONTEXT_RETRY_BASE_MS) >= 0
+        ? Number(process.env.ABDM_CARE_CONTEXT_RETRY_BASE_MS)
+        : 15 * 1000;
+const MAX_CARE_CONTEXT_RETRY_BACKOFF_MS = 15 * 60 * 1000;
+const DEFAULT_CARE_CONTEXT_MAX_RETRIES =
+    Number(process.env.ABDM_CARE_CONTEXT_MAX_RETRIES) > 0
+        ? Number(process.env.ABDM_CARE_CONTEXT_MAX_RETRIES)
+        : 5;
 const MAX_PENDING_REQUEST_ID_HISTORY = 10;
+
+function isUnverifiedOrMockLinkedCareContext(cc) {
+    if (!cc || typeof cc !== 'object') return true;
+    const meta = cc.metadata && typeof cc.metadata === 'object' ? cc.metadata : {};
+    if (meta.mockLinked === true || Boolean(meta.mockRequestId)) return true;
+    if (meta.unverifiedLegacyLink === true) return true;
+    if (cc.linkMethod === 'LOCAL_MOCK') return true;
+    if (/^mock-/i.test(String(cc.lastRequestId || ''))) return true;
+    if (cc.hipId && String(cc.hipId).trim().toUpperCase() === 'IN1234567890') return true;
+    return false;
+}
+
+function computeCareContextRetryDelayMs(retryCount, baseMs = DEFAULT_CARE_CONTEXT_RETRY_BASE_MS) {
+    const cleanBase = Number(baseMs);
+    if (!Number.isFinite(cleanBase) || cleanBase <= 0) return 0;
+    const exp = Math.min(8, Math.max(0, (Number(retryCount) || 1) - 1));
+    return Math.min(MAX_CARE_CONTEXT_RETRY_BACKOFF_MS, cleanBase * (2 ** exp));
+}
+
+function computeCareContextStatusMeta(doc, {
+    pendingWindowMs = DEFAULT_CARE_CONTEXT_PENDING_TTL_MS,
+    maxRetries = DEFAULT_CARE_CONTEXT_MAX_RETRIES,
+    nowMs = Date.now(),
+} = {}) {
+    const meta = doc && doc.metadata && typeof doc.metadata === 'object' ? doc.metadata : {};
+    const retryCount = Math.max(0, Number(doc && doc.retryCount) || 0);
+    const maxRetriesReached = retryCount >= maxRetries;
+    const rawRequestedAt = doc && (doc.linkRequestedAt || (doc.linkStatus === 'LINK_REQUESTED' ? doc.updatedAt : null));
+    const requestedAtMs = rawRequestedAt ? new Date(rawRequestedAt).getTime() : NaN;
+    const nextRetryAtMs = doc && doc.nextRetryAt ? new Date(doc.nextRetryAt).getTime() : NaN;
+
+    const isMockLinked = Boolean(
+        meta.mockLinked === true
+        || meta.mockRequestId
+        || (doc && doc.linkMethod === 'LOCAL_MOCK')
+        || /^mock-/i.test(String((doc && doc.lastRequestId) || ''))
+    );
+    const isUnverifiedLegacyLink = isUnverifiedOrMockLinkedCareContext(doc);
+
+    const stalePending = Boolean(
+        doc
+        && doc.linkStatus === 'LINK_REQUESTED'
+        && Number.isFinite(requestedAtMs)
+        && (nowMs - requestedAtMs) >= pendingWindowMs
+    );
+
+    const retryAvailable = Boolean(
+        doc && !maxRetriesReached && (
+            (doc.linkStatus === 'LINK_REQUESTED' && stalePending)
+            || (doc.linkStatus === 'FAILED' && (!Number.isFinite(nextRetryAtMs) || nowMs >= nextRetryAtMs))
+        )
+    );
+
+    const pendingExpiresAt = (doc && doc.linkStatus === 'LINK_REQUESTED' && Number.isFinite(requestedAtMs))
+        ? new Date(requestedAtMs + pendingWindowMs).toISOString()
+        : null;
+
+    const lastNotify = meta.lastContextNotify && typeof meta.lastContextNotify === 'object'
+        ? meta.lastContextNotify
+        : null;
+    const notifyRequestedAtMs = lastNotify && lastNotify.requestedAt
+        ? new Date(lastNotify.requestedAt).getTime()
+        : NaN;
+    const notifyStalePending = Boolean(
+        lastNotify
+        && lastNotify.status === 'PENDING'
+        && Number.isFinite(notifyRequestedAtMs)
+        && (nowMs - notifyRequestedAtMs) >= pendingWindowMs
+    );
+
+    return {
+        retryAvailable,
+        stalePending,
+        retryCount,
+        maxRetries,
+        maxRetriesReached,
+        nextRetryAt: Number.isFinite(nextRetryAtMs) ? new Date(nextRetryAtMs).toISOString() : null,
+        linkRequestedAt: Number.isFinite(requestedAtMs) ? new Date(requestedAtMs).toISOString() : null,
+        pendingExpiresAt,
+        isMockLinked,
+        isUnverifiedLegacyLink,
+        notifyStalePending,
+    };
+}
 
 function appendPendingRequestId(existingList, requestIds = []) {
     const out = [];
@@ -338,6 +435,7 @@ function createHipLinkingService({
     let cachedModels = null;
     const inFlightSmsKeys = new Set();
     const inFlightLinkTokenRequests = new Map();
+    const inFlightCareContextLinkKeys = new Set();
     const getModels = () => {
         if (models) return models;
         if (!cachedModels) cachedModels = getDefaultModels();
@@ -348,6 +446,32 @@ function createHipLinkingService({
         config && Number.isFinite(Number(config.linkTokenPendingTtlMs)) && Number(config.linkTokenPendingTtlMs) > 0
             ? Number(config.linkTokenPendingTtlMs)
             : DEFAULT_LINK_TOKEN_PENDING_WINDOW_MS
+    );
+
+    const resolveCareContextPendingWindowMs = () => {
+        if (config && Number.isFinite(Number(config.careContextPendingTtlMs)) && Number(config.careContextPendingTtlMs) > 0) {
+            return Number(config.careContextPendingTtlMs);
+        }
+        if (Number(process.env.ABDM_CARE_CONTEXT_PENDING_TTL_MS) > 0) {
+            return Number(process.env.ABDM_CARE_CONTEXT_PENDING_TTL_MS);
+        }
+        return DEFAULT_CARE_CONTEXT_PENDING_TTL_MS;
+    };
+
+    const resolveCareContextRetryBaseMs = () => {
+        if (config && config.careContextRetryBaseMs !== undefined && Number.isFinite(Number(config.careContextRetryBaseMs)) && Number(config.careContextRetryBaseMs) >= 0) {
+            return Number(config.careContextRetryBaseMs);
+        }
+        if (process.env.ABDM_CARE_CONTEXT_RETRY_BASE_MS !== undefined && Number(process.env.ABDM_CARE_CONTEXT_RETRY_BASE_MS) >= 0) {
+            return Number(process.env.ABDM_CARE_CONTEXT_RETRY_BASE_MS);
+        }
+        return DEFAULT_CARE_CONTEXT_RETRY_BASE_MS;
+    };
+
+    const resolveCareContextMaxRetries = () => (
+        config && Number.isFinite(Number(config.careContextMaxRetries)) && Number(config.careContextMaxRetries) > 0
+            ? Number(config.careContextMaxRetries)
+            : DEFAULT_CARE_CONTEXT_MAX_RETRIES
     );
 
     const acquireInFlightLinkTokenLock = (keys, entry) => {
@@ -1116,133 +1240,324 @@ function createHipLinkingService({
             patientId: patient.patientId,
             patientModel: patient.patientModel,
         };
-        if (mockCareContextLink) {
-            ccQuery.linkStatus = { $in: ['CREATED', 'FAILED'] };
-        } else {
-            ccQuery.$or = [
-                { linkStatus: { $in: ['CREATED', 'FAILED'] } },
-                { linkStatus: 'LINKED', 'metadata.mockLinked': true },
-            ];
-        }
         if (Array.isArray(careContextRefs) && careContextRefs.length > 0) {
             ccQuery.referenceNumber = { $in: careContextRefs.map((r) => String(r).trim()) };
         }
 
-        const contexts = await execMany(HipCareContext, ccQuery, { recordDate: 1 });
-        if (contexts.length === 0) {
-            return {
-                accepted: false,
-                status: 'NO_CARE_CONTEXTS',
-                requested: 0,
-                careContextRefs: [],
-            };
-        }
-
-        const patientGroups = groupCareContextsByHiType(contexts, patient.patientReference, patient.name);
-        const body = {
-            abhaNumber: patient.abhaNumber ? normalizeAbhaNumber14(patient.abhaNumber) : patient.abhaNumber,
-            abhaAddress: String(patient.abhaAddress || '').trim().toLowerCase(),
-            patient: patientGroups,
-        };
-        validateLinkCareContextPayload(body);
-
-        const requestId = idGenerator();
-        const sentRefs = contexts.map((c) => c.referenceNumber);
-
-        if (isMockCareContextLinkEnabled(config)) {
-            const now = new Date();
-            await HipCareContext.updateMany(
-                { hospitalId, referenceNumber: { $in: sentRefs } },
-                {
-                    $set: {
-                        linkStatus: 'LINKED',
-                        linkMethod: 'HIP_INITIATED',
-                        linkedAt: now,
-                        lastRequestId: requestId,
-                        abhaAddress: patient.abhaAddress,
-                        'metadata.mockLinked': true,
-                        'metadata.mockRequestId': requestId,
-                        error: { code: null, message: null },
-                    },
-                }
+        const inFlightLockKey = `${String(hospitalId)}:${patient.patientModel}:${String(patient.patientId)}`;
+        if (inFlightCareContextLinkKeys.has(inFlightLockKey)) {
+            const err = createServiceError(
+                'A care context linking request is already in progress for this patient. Please wait before retrying.',
+                409,
+                'CARE_CONTEXT_LINK_PENDING'
             );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'CARE_CONTEXT_LINK_IN_FLIGHT';
+            err.retryAfterSeconds = 5;
+            throw err;
+        }
+        inFlightCareContextLinkKeys.add(inFlightLockKey);
 
-            tokenDoc.lastUsedAt = now;
-            await tokenDoc.save();
+        try {
+            const pendingWindowMs = resolveCareContextPendingWindowMs();
+            const retryBaseMs = resolveCareContextRetryBaseMs();
+            const maxRetries = resolveCareContextMaxRetries();
+            const nowMs = Date.now();
 
-            console.log(
-                '[ABDM-HIP LinkCareContext] [MOCK MODE] Skipping outbound ABDM Sandbox link/carecontext call (NODE_ENV=%s)',
-                String(process.env.NODE_ENV || 'development'),
-                {
-                    hospitalId: String(hospitalId),
-                    hipId: hospital.abdm.hipId,
-                    patientId: String(patient.patientId),
-                    patientModel: patient.patientModel,
-                    abhaAddress: patient.abhaAddress,
+            const candidateDocs = await execMany(HipCareContext, ccQuery, { recordDate: 1 });
+            let activePendingCount = 0;
+            let earliestPendingRemainingMs = pendingWindowMs;
+            let coolingDownCount = 0;
+            let earliestCooldownRemainingMs = Infinity;
+            let maxRetryBlockedCount = 0;
+
+            const contexts = [];
+            for (const doc of candidateDocs) {
+                const statusMeta = computeCareContextStatusMeta(doc, {
+                    pendingWindowMs,
+                    maxRetries,
+                    nowMs,
+                });
+
+                if (doc.linkStatus === 'CREATED') {
+                    contexts.push(doc);
+                    continue;
+                }
+                if (!mockCareContextLink && doc.linkStatus === 'LINKED' && statusMeta.isUnverifiedLegacyLink) {
+                    contexts.push(doc);
+                    continue;
+                }
+                if (doc.linkStatus === 'LINK_REQUESTED') {
+                    if (statusMeta.stalePending && !statusMeta.maxRetriesReached) {
+                        contexts.push(doc);
+                    } else if (statusMeta.maxRetriesReached) {
+                        maxRetryBlockedCount += 1;
+                    } else {
+                        activePendingCount += 1;
+                        const startedMs = statusMeta.linkRequestedAt ? new Date(statusMeta.linkRequestedAt).getTime() : nowMs;
+                        const rem = Math.max(1000, pendingWindowMs - Math.max(0, nowMs - startedMs));
+                        if (rem < earliestPendingRemainingMs) earliestPendingRemainingMs = rem;
+                    }
+                    continue;
+                }
+                if (doc.linkStatus === 'FAILED') {
+                    if (statusMeta.maxRetriesReached) {
+                        maxRetryBlockedCount += 1;
+                    } else if (!statusMeta.nextRetryAt || nowMs >= new Date(statusMeta.nextRetryAt).getTime()) {
+                        contexts.push(doc);
+                    } else {
+                        coolingDownCount += 1;
+                        const rem = Math.max(1000, new Date(statusMeta.nextRetryAt).getTime() - nowMs);
+                        if (rem < earliestCooldownRemainingMs) earliestCooldownRemainingMs = rem;
+                    }
+                }
+            }
+
+            if (contexts.length === 0) {
+                if (activePendingCount > 0) {
+                    const retryAfterSeconds = Math.max(1, Math.ceil(earliestPendingRemainingMs / 1000));
+                    const err = createServiceError(
+                        `Care context linking is already awaiting ABDM callback (${activePendingCount} pending). Retry in ${retryAfterSeconds}s if no callback arrives.`,
+                        409,
+                        'CARE_CONTEXT_LINK_PENDING'
+                    );
+                    err.responseStatus = 'CONFLICT';
+                    err.conflictReason = 'CARE_CONTEXT_LINK_PENDING';
+                    err.retryAfterSeconds = retryAfterSeconds;
+                    throw err;
+                }
+                if (coolingDownCount > 0) {
+                    const retryAfterSeconds = Math.max(1, Math.ceil(earliestCooldownRemainingMs / 1000));
+                    const err = createServiceError(
+                        `Care context linking retry is in backoff cooldown. Retry in ${retryAfterSeconds}s.`,
+                        409,
+                        'CARE_CONTEXT_RETRY_COOLDOWN'
+                    );
+                    err.responseStatus = 'CONFLICT';
+                    err.conflictReason = 'CARE_CONTEXT_RETRY_COOLDOWN';
+                    err.retryAfterSeconds = retryAfterSeconds;
+                    throw err;
+                }
+                if (maxRetryBlockedCount > 0) {
+                    const err = createServiceError(
+                        `Care context linking reached maximum retry limit (${maxRetries}). Refresh clinical records or inspect Gateway logs before retrying.`,
+                        409,
+                        'CARE_CONTEXT_MAX_RETRIES'
+                    );
+                    err.responseStatus = 'CONFLICT';
+                    err.conflictReason = 'CARE_CONTEXT_MAX_RETRIES';
+                    throw err;
+                }
+                return {
+                    accepted: false,
+                    status: 'NO_CARE_CONTEXTS',
+                    requested: 0,
+                    careContextRefs: [],
+                };
+            }
+
+            const patientGroups = groupCareContextsByHiType(contexts, patient.patientReference, patient.name);
+            const body = {
+                abhaNumber: patient.abhaNumber ? normalizeAbhaNumber14(patient.abhaNumber) : patient.abhaNumber,
+                abhaAddress: String(patient.abhaAddress || '').trim().toLowerCase(),
+                patient: patientGroups,
+            };
+            validateLinkCareContextPayload(body);
+
+            const requestId = idGenerator();
+            const sentRefs = contexts.map((c) => c.referenceNumber);
+
+            if (isMockCareContextLinkEnabled(config)) {
+                const now = new Date();
+                await HipCareContext.updateMany(
+                    { hospitalId, referenceNumber: { $in: sentRefs } },
+                    {
+                        $set: {
+                            linkStatus: 'LINKED',
+                            linkMethod: 'HIP_INITIATED',
+                            linkedAt: now,
+                            lastRequestId: requestId,
+                            linkRequestedAt: null,
+                            retryCount: 0,
+                            nextRetryAt: null,
+                            abhaAddress: patient.abhaAddress,
+                            'metadata.mockLinked': true,
+                            'metadata.mockRequestId': requestId,
+                            error: { code: null, message: null },
+                        },
+                    }
+                );
+
+                tokenDoc.lastUsedAt = now;
+                await tokenDoc.save();
+
+                console.log(
+                    '[ABDM-HIP LinkCareContext] [MOCK MODE] Skipping outbound ABDM Sandbox link/carecontext call (NODE_ENV=%s)',
+                    String(process.env.NODE_ENV || 'development'),
+                    {
+                        hospitalId: String(hospitalId),
+                        hipId: hospital.abdm.hipId,
+                        patientId: String(patient.patientId),
+                        patientModel: patient.patientModel,
+                        abhaAddress: maskAbhaAddressForLog(patient.abhaAddress),
+                        requestId,
+                        linked: sentRefs.length,
+                        careContextRefs: sentRefs,
+                        linkedAt: now.toISOString(),
+                        mocked: true,
+                    }
+                );
+
+                return {
+                    accepted: true,
+                    mocked: true,
+                    note: 'Local development mock care context linking completed; outbound ABDM Sandbox link call skipped.',
+                    status: 'LINKED',
+                    linkStatus: 'LINKED',
+                    linkMethod: 'HIP_INITIATED',
+                    linkedAt: now.toISOString(),
                     requestId,
+                    requested: sentRefs.length,
                     linked: sentRefs.length,
                     careContextRefs: sentRefs,
-                    linkedAt: now.toISOString(),
-                    mocked: true,
+                };
+            }
+
+            // Persist LINK_REQUESTED and request correlation IDs BEFORE outbound Gateway call
+            // so fast async /on_carecontext callbacks arriving before HTTP return correlate safely.
+            const requestStartedAt = new Date();
+            for (const doc of contexts) {
+                const nextPendingIds = appendPendingRequestId(
+                    doc.pendingRequestIds,
+                    [doc.lastRequestId, requestId]
+                );
+                await HipCareContext.findOneAndUpdate(
+                    { hospitalId, referenceNumber: doc.referenceNumber },
+                    {
+                        $set: {
+                            linkStatus: 'LINK_REQUESTED',
+                            lastRequestId: requestId,
+                            pendingRequestIds: nextPendingIds,
+                            linkRequestedAt: requestStartedAt,
+                            nextRetryAt: null,
+                            abhaAddress: patient.abhaAddress,
+                            'metadata.mockLinked': false,
+                            'metadata.ambiguousTimeout': false,
+                            error: { code: null, message: null },
+                        },
+                    }
+                );
+            }
+
+            let gwRes = null;
+            try {
+                gwRes = await gateway.linkCareContext({
+                    hipId: hospital.abdm.hipId,
+                    linkToken: decryptedLinkToken,
+                    body,
+                    requestId,
+                });
+            } catch (gwErr) {
+                enrichGatewayError(gwErr, {
+                    defaultMessage: 'Care-context linking gateway request failed',
+                    hipId: hospital.abdm.hipId,
+                });
+                const { abdmCode, message } = extractGatewayErrorDetails(gwErr);
+                const sanitizedCode = String(abdmCode || gwErr.code || 'GATEWAY_ERROR').slice(0, 64);
+                const sanitizedMsg = String(message || gwErr.message || 'Care-context linking gateway request failed').slice(0, 300);
+                const isAmbiguousTimeout = isAmbiguousGatewayTimeoutError(gwErr);
+
+                const latestDocs = await execMany(HipCareContext, {
+                    hospitalId,
+                    referenceNumber: { $in: sentRefs },
+                });
+                const failAt = new Date();
+                for (const latestDoc of latestDocs) {
+                    // Never clobber a callback that already confirmed LINKED during the HTTP call
+                    if (latestDoc.linkStatus === 'LINKED' && !isUnverifiedOrMockLinkedCareContext(latestDoc)) {
+                        continue;
+                    }
+                    if (isAmbiguousTimeout) {
+                        await HipCareContext.findOneAndUpdate(
+                            { hospitalId, referenceNumber: latestDoc.referenceNumber, linkStatus: 'LINK_REQUESTED' },
+                            {
+                                $set: {
+                                    'metadata.ambiguousTimeout': true,
+                                    error: {
+                                        code: 'GATEWAY_TIMEOUT',
+                                        message: sanitizedMsg,
+                                    },
+                                },
+                            }
+                        ).catch(() => {});
+                    } else {
+                        const nextRetryCount = (Number(latestDoc.retryCount) || 0) + 1;
+                        const delayMs = computeCareContextRetryDelayMs(nextRetryCount, retryBaseMs);
+                        const nextRetryAt = delayMs > 0 ? new Date(failAt.getTime() + delayMs) : null;
+                        await HipCareContext.findOneAndUpdate(
+                            { hospitalId, referenceNumber: latestDoc.referenceNumber, linkStatus: 'LINK_REQUESTED' },
+                            {
+                                $set: {
+                                    linkStatus: 'FAILED',
+                                    retryCount: nextRetryCount,
+                                    nextRetryAt,
+                                    'metadata.ambiguousTimeout': false,
+                                    error: {
+                                        code: sanitizedCode,
+                                        message: sanitizedMsg,
+                                    },
+                                },
+                            }
+                        ).catch(() => {});
+                    }
                 }
+                throw gwErr;
+            }
+
+            const sentRequestId = (gwRes && gwRes.requestId) || requestId;
+            if (sentRequestId && sentRequestId !== requestId) {
+                const currentDocs = await execMany(HipCareContext, {
+                    hospitalId,
+                    referenceNumber: { $in: sentRefs },
+                });
+                for (const latestDoc of currentDocs) {
+                    if (latestDoc.linkStatus === 'LINKED' && !isUnverifiedOrMockLinkedCareContext(latestDoc)) {
+                        continue;
+                    }
+                    const nextIds = appendPendingRequestId(latestDoc.pendingRequestIds, [sentRequestId]);
+                    await HipCareContext.findOneAndUpdate(
+                        { hospitalId, referenceNumber: latestDoc.referenceNumber, linkStatus: 'LINK_REQUESTED' },
+                        {
+                            $set: {
+                                lastRequestId: sentRequestId,
+                                pendingRequestIds: nextIds,
+                            },
+                        }
+                    );
+                }
+            }
+
+            tokenDoc.lastUsedAt = new Date();
+            await tokenDoc.save();
+
+            const finalDocs = await execMany(HipCareContext, {
+                hospitalId,
+                referenceNumber: { $in: sentRefs },
+            });
+            const allConfirmedLinked = finalDocs.length > 0 && finalDocs.every(
+                (d) => d.linkStatus === 'LINKED' && !isUnverifiedOrMockLinkedCareContext(d)
             );
 
             return {
                 accepted: true,
-                mocked: true,
-                note: 'Local development mock care context linking completed; outbound ABDM Sandbox link call skipped.',
-                status: 'LINKED',
-                linkStatus: 'LINKED',
-                linkMethod: 'HIP_INITIATED',
-                linkedAt: now.toISOString(),
-                requestId,
+                status: allConfirmedLinked ? 'LINKED' : 'LINK_REQUESTED',
+                requestId: sentRequestId,
                 requested: sentRefs.length,
-                linked: sentRefs.length,
                 careContextRefs: sentRefs,
             };
+        } finally {
+            inFlightCareContextLinkKeys.delete(inFlightLockKey);
         }
-
-        let gwRes = null;
-        try {
-            gwRes = await gateway.linkCareContext({
-                hipId: hospital.abdm.hipId,
-                linkToken: decryptedLinkToken,
-                body,
-                requestId,
-            });
-        } catch (gwErr) {
-            enrichGatewayError(gwErr, {
-                defaultMessage: 'Care-context linking gateway request failed',
-                hipId: hospital.abdm.hipId,
-            });
-            throw gwErr;
-        }
-
-        const sentRequestId = (gwRes && gwRes.requestId) || requestId;
-
-        await HipCareContext.updateMany(
-            { hospitalId, referenceNumber: { $in: sentRefs } },
-            {
-                $set: {
-                    linkStatus: 'LINK_REQUESTED',
-                    lastRequestId: sentRequestId,
-                    abhaAddress: patient.abhaAddress,
-                    'metadata.mockLinked': false,
-                    error: { code: null, message: null },
-                },
-            }
-        );
-
-        tokenDoc.lastUsedAt = new Date();
-        await tokenDoc.save();
-
-        return {
-            accepted: true,
-            status: 'LINK_REQUESTED',
-            requestId: sentRequestId,
-            requested: sentRefs.length,
-            careContextRefs: sentRefs,
-        };
     }
 
     /**
@@ -1258,7 +1573,13 @@ function createHipLinkingService({
         }
 
         const { HipCareContext, HipLinkToken } = getModels();
-        const matchedContexts = await execMany(HipCareContext, { hospitalId, lastRequestId: corrRequestId });
+        let matchedContexts = await execMany(HipCareContext, { hospitalId, lastRequestId: corrRequestId });
+        if (matchedContexts.length === 0) {
+            const hospitalContexts = await execMany(HipCareContext, { hospitalId });
+            matchedContexts = hospitalContexts.filter(
+                (doc) => Array.isArray(doc.pendingRequestIds) && doc.pendingRequestIds.includes(corrRequestId)
+            );
+        }
         if (matchedContexts.length === 0) {
             return { handled: true, result: 'NO_MATCHING_CONTEXTS', matched: 0, updated: 0 };
         }
@@ -1271,23 +1592,30 @@ function createHipLinkingService({
         const now = new Date();
 
         if (!errObj && !explicitFailure) {
-            const res = await HipCareContext.updateMany(
-                { hospitalId, lastRequestId: corrRequestId },
-                {
-                    $set: {
-                        linkStatus: 'LINKED',
-                        linkMethod: 'HIP_INITIATED',
-                        linkedAt: now,
-                        'metadata.mockLinked': false,
-                        error: { code: null, message: null },
-                    },
-                }
-            );
+            let updatedCount = 0;
+            for (const doc of matchedContexts) {
+                const alreadyVerifiedLinked = doc.linkStatus === 'LINKED' && !isUnverifiedOrMockLinkedCareContext(doc);
+                doc.linkStatus = 'LINKED';
+                doc.linkMethod = 'HIP_INITIATED';
+                doc.linkedAt = doc.linkedAt || now;
+                doc.retryCount = 0;
+                doc.nextRetryAt = null;
+                doc.error = { code: null, message: null };
+                doc.metadata = {
+                    ...(doc.metadata || {}),
+                    mockLinked: false,
+                    ambiguousTimeout: false,
+                    callbackVerifiedAt: (doc.metadata && doc.metadata.callbackVerifiedAt) || now.toISOString(),
+                    confirmedRequestId: corrRequestId,
+                };
+                await doc.save();
+                if (!alreadyVerifiedLinked) updatedCount += 1;
+            }
             return {
                 handled: true,
                 result: 'LINKED',
                 matched: matchedContexts.length,
-                updated: (res && (res.modifiedCount ?? res.nModified)) || matchedContexts.length,
+                updated: updatedCount,
             };
         }
 
@@ -1302,11 +1630,16 @@ function createHipLinkingService({
                 doc.linkStatus = 'LINKED';
                 doc.linkMethod = 'HIP_INITIATED';
                 doc.linkedAt = doc.linkedAt || now;
+                doc.retryCount = 0;
+                doc.nextRetryAt = null;
                 doc.error = { code: null, message: null };
                 doc.metadata = {
                     ...(doc.metadata || {}),
+                    mockLinked: false,
+                    ambiguousTimeout: false,
                     reconciledFrom: 'ABDM-1056',
                     reconciledAt: now.toISOString(),
+                    callbackVerifiedAt: (doc.metadata && doc.metadata.callbackVerifiedAt) || now.toISOString(),
                 };
                 await doc.save();
             }
@@ -1352,22 +1685,50 @@ function createHipLinkingService({
             }
         }
 
-        const failRes = await HipCareContext.updateMany(
-            { hospitalId, lastRequestId: corrRequestId },
-            {
-                $set: {
-                    linkStatus: 'FAILED',
-                    error: { code: errCode, message: errMsg },
-                },
+        const retryBaseMs = resolveCareContextRetryBaseMs();
+        let failedCount = 0;
+        let staleIgnoredCount = 0;
+        for (const doc of matchedContexts) {
+            const isVerifiedLinked = doc.linkStatus === 'LINKED' && !isUnverifiedOrMockLinkedCareContext(doc);
+            const supersededByNewerRequest = Boolean(
+                doc.lastRequestId
+                && doc.lastRequestId !== corrRequestId
+                && doc.linkStatus === 'LINK_REQUESTED'
+            );
+            if (isVerifiedLinked || supersededByNewerRequest) {
+                staleIgnoredCount += 1;
+                continue;
             }
-        );
+            const nextRetryCount = (Number(doc.retryCount) || 0) + 1;
+            const delayMs = computeCareContextRetryDelayMs(nextRetryCount, retryBaseMs);
+            doc.linkStatus = 'FAILED';
+            doc.retryCount = nextRetryCount;
+            doc.nextRetryAt = delayMs > 0 ? new Date(now.getTime() + delayMs) : null;
+            doc.error = { code: errCode, message: errMsg };
+            doc.metadata = {
+                ...(doc.metadata || {}),
+                ambiguousTimeout: false,
+            };
+            await doc.save();
+            failedCount += 1;
+        }
+
+        if (failedCount === 0 && staleIgnoredCount > 0) {
+            return {
+                handled: true,
+                ignored: true,
+                reason: 'STALE_ERROR_CALLBACK_IGNORED',
+                matched: matchedContexts.length,
+                updated: 0,
+            };
+        }
 
         return {
             handled: true,
             result: 'FAILED',
             errorCode: errCode,
             matched: matchedContexts.length,
-            updated: (failRes && (failRes.modifiedCount ?? failRes.nModified)) || matchedContexts.length,
+            updated: failedCount,
         };
     }
 
@@ -1402,6 +1763,53 @@ function createHipLinkingService({
         if (cc.linkStatus !== 'LINKED') {
             throw createServiceError('Care context must be LINKED before sending context/notify', 409, 'CARE_CONTEXT_NOT_LINKED');
         }
+        if (isUnverifiedOrMockLinkedCareContext(cc)) {
+            const err = createServiceError(
+                'Care context link was simulated locally or is unverified with ABDM Gateway. Re-link this care context with ABDM Gateway before sending context/notify.',
+                409,
+                'UNVERIFIED_CARE_CONTEXT_LINK'
+            );
+            err.responseStatus = 'CONFLICT';
+            err.conflictReason = 'UNVERIFIED_CARE_CONTEXT_LINK';
+            throw err;
+        }
+
+        const pendingWindowMs = resolveCareContextPendingWindowMs();
+        const retryBaseMs = resolveCareContextRetryBaseMs();
+        const prevNotify = cc.metadata && cc.metadata.lastContextNotify && typeof cc.metadata.lastContextNotify === 'object'
+            ? cc.metadata.lastContextNotify
+            : null;
+        if (prevNotify && prevNotify.status === 'PENDING') {
+            const requestedAtMs = prevNotify.requestedAt ? new Date(prevNotify.requestedAt).getTime() : NaN;
+            const elapsedMs = Number.isFinite(requestedAtMs) ? Date.now() - requestedAtMs : 0;
+            if (elapsedMs >= 0 && elapsedMs < pendingWindowMs) {
+                const retryAfterSeconds = Math.max(1, Math.ceil((pendingWindowMs - elapsedMs) / 1000));
+                const err = createServiceError(
+                    `A context update notification is already pending acknowledgement for this care context (retry in ${retryAfterSeconds}s).`,
+                    409,
+                    'CARE_CONTEXT_NOTIFY_PENDING'
+                );
+                err.responseStatus = 'CONFLICT';
+                err.conflictReason = 'CARE_CONTEXT_NOTIFY_PENDING';
+                err.retryAfterSeconds = retryAfterSeconds;
+                throw err;
+            }
+        }
+        if (prevNotify && prevNotify.status === 'FAILED' && prevNotify.nextRetryAt) {
+            const nextAtMs = new Date(prevNotify.nextRetryAt).getTime();
+            if (Number.isFinite(nextAtMs) && Date.now() < nextAtMs) {
+                const retryAfterSeconds = Math.max(1, Math.ceil((nextAtMs - Date.now()) / 1000));
+                const err = createServiceError(
+                    `Context update notification retry cooldown active (retry in ${retryAfterSeconds}s).`,
+                    409,
+                    'CARE_CONTEXT_NOTIFY_COOLDOWN'
+                );
+                err.responseStatus = 'CONFLICT';
+                err.conflictReason = 'CARE_CONTEXT_NOTIFY_COOLDOWN';
+                err.retryAfterSeconds = retryAfterSeconds;
+                throw err;
+            }
+        }
 
         let patient = null;
         if (!cc.abhaAddress) {
@@ -1417,6 +1825,7 @@ function createHipLinkingService({
         }
 
         const requestId = idGenerator();
+        const requestedAtIso = new Date().toISOString();
         const notifyBody = {
             notification: {
                 patient: { id: abhaAddress },
@@ -1430,6 +1839,28 @@ function createHipLinkingService({
             },
         };
 
+        // Persist lastNotifyRequestId + PENDING status BEFORE outbound Gateway call
+        // so early /links/context/on-notify callbacks resolve without race conditions.
+        const pendingNotifyRequestIds = appendPendingRequestId(
+            cc.metadata && cc.metadata.pendingNotifyRequestIds,
+            [cc.lastNotifyRequestId, requestId]
+        );
+        cc.lastNotifyRequestId = requestId;
+        cc.metadata = {
+            ...(cc.metadata || {}),
+            pendingNotifyRequestIds,
+            lastContextNotify: {
+                status: 'PENDING',
+                requestId,
+                requestedAt: requestedAtIso,
+                retryCount: Number(prevNotify && prevNotify.retryCount) || 0,
+                nextRetryAt: null,
+                error: null,
+                acknowledgedAt: null,
+            },
+        };
+        await cc.save();
+
         let gwRes = null;
         try {
             gwRes = await gateway.notifyContextUpdated({
@@ -1442,26 +1873,75 @@ function createHipLinkingService({
                 defaultMessage: 'Context update notification gateway request failed',
                 hipId: hospital.abdm.hipId,
             });
+            const { abdmCode, message } = extractGatewayErrorDetails(gwErr);
+            const sanitizedCode = String(abdmCode || gwErr.code || 'GATEWAY_ERROR').slice(0, 64);
+            const sanitizedMsg = String(message || gwErr.message || 'Context update notification gateway request failed').slice(0, 300);
+
+            const latest = await execOne(HipCareContext, {
+                hospitalId,
+                referenceNumber: cc.referenceNumber,
+            }).catch(() => null);
+            const targetDoc = latest || cc;
+            const latestNotify = targetDoc.metadata && targetDoc.metadata.lastContextNotify;
+            if (!(latestNotify && latestNotify.requestId === requestId && latestNotify.status === 'ACKNOWLEDGED')) {
+                const nextRetryCount = (Number(prevNotify && prevNotify.retryCount) || 0) + 1;
+                const delayMs = computeCareContextRetryDelayMs(nextRetryCount, retryBaseMs);
+                // Strictly preserve linkStatus='LINKED' — only record notify failure in metadata
+                targetDoc.linkStatus = 'LINKED';
+                targetDoc.metadata = {
+                    ...(targetDoc.metadata || {}),
+                    lastContextNotify: {
+                        status: 'FAILED',
+                        requestId,
+                        requestedAt: requestedAtIso,
+                        failedAt: new Date().toISOString(),
+                        retryCount: nextRetryCount,
+                        nextRetryAt: delayMs > 0 ? new Date(Date.now() + delayMs).toISOString() : null,
+                        error: {
+                            code: sanitizedCode,
+                            message: sanitizedMsg,
+                        },
+                        acknowledgedAt: null,
+                    },
+                };
+                await targetDoc.save().catch(() => {});
+            }
             throw gwErr;
         }
 
-        cc.lastNotifyRequestId = (gwRes && gwRes.requestId) || requestId;
-        cc.metadata = {
-            ...(cc.metadata || {}),
-            lastContextNotify: {
-                status: 'PENDING',
-                requestId: cc.lastNotifyRequestId,
-                requestedAt: new Date().toISOString(),
-                error: null,
-                acknowledgedAt: null,
-            },
-        };
-        await cc.save();
+        const sentRequestId = (gwRes && gwRes.requestId) || requestId;
+        if (sentRequestId && sentRequestId !== requestId) {
+            const latest = await execOne(HipCareContext, {
+                hospitalId,
+                referenceNumber: cc.referenceNumber,
+            }).catch(() => null);
+            if (latest) {
+                const latestNotify = latest.metadata && latest.metadata.lastContextNotify;
+                const updatedIds = appendPendingRequestId(
+                    latest.metadata && latest.metadata.pendingNotifyRequestIds,
+                    [sentRequestId]
+                );
+                latest.lastNotifyRequestId = sentRequestId;
+                latest.metadata = {
+                    ...(latest.metadata || {}),
+                    pendingNotifyRequestIds: updatedIds,
+                    lastContextNotify: (latestNotify && latestNotify.status === 'ACKNOWLEDGED')
+                        ? latestNotify
+                        : {
+                            ...(latestNotify || {}),
+                            status: 'PENDING',
+                            requestId: sentRequestId,
+                            requestedAt: requestedAtIso,
+                        },
+                };
+                await latest.save();
+            }
+        }
 
         return {
             accepted: true,
             status: 'NOTIFY_REQUESTED',
-            requestId: cc.lastNotifyRequestId,
+            requestId: sentRequestId,
             careContextReference: cc.referenceNumber,
         };
     }
@@ -1478,9 +1958,27 @@ function createHipLinkingService({
         }
 
         const { HipCareContext } = getModels();
-        const cc = await execOne(HipCareContext, { hospitalId, lastNotifyRequestId: corrRequestId });
+        let cc = await execOne(HipCareContext, { hospitalId, lastNotifyRequestId: corrRequestId });
+        if (!cc) {
+            const hospitalContexts = await execMany(HipCareContext, { hospitalId });
+            cc = hospitalContexts.find(
+                (doc) => doc.metadata && Array.isArray(doc.metadata.pendingNotifyRequestIds) && doc.metadata.pendingNotifyRequestIds.includes(corrRequestId)
+            ) || null;
+        }
         if (!cc) {
             return { handled: true, result: 'NO_MATCHING_CONTEXT' };
+        }
+
+        const existingNotify = cc.metadata && cc.metadata.lastContextNotify && typeof cc.metadata.lastContextNotify === 'object'
+            ? cc.metadata.lastContextNotify
+            : null;
+        if (existingNotify && existingNotify.requestId === corrRequestId && existingNotify.status === 'ACKNOWLEDGED') {
+            return {
+                handled: true,
+                duplicate: true,
+                result: 'ACKNOWLEDGED',
+                careContextReference: cc.referenceNumber,
+            };
         }
 
         const rawErr = body.error || null;
@@ -1497,10 +1995,27 @@ function createHipLinkingService({
         const explicitFailure = !errObj && statusText && /error|fail/i.test(statusText);
         const failed = Boolean(errObj || explicitFailure);
 
+        if (failed && cc.lastNotifyRequestId && cc.lastNotifyRequestId !== corrRequestId && existingNotify && existingNotify.status === 'ACKNOWLEDGED') {
+            return {
+                handled: true,
+                ignored: true,
+                reason: 'STALE_ERROR_CALLBACK_IGNORED',
+                careContextReference: cc.referenceNumber,
+            };
+        }
+
+        const retryBaseMs = resolveCareContextRetryBaseMs();
+        const nextRetryCount = failed ? ((Number(existingNotify && existingNotify.retryCount) || 0) + 1) : 0;
+        const delayMs = failed ? computeCareContextRetryDelayMs(nextRetryCount, retryBaseMs) : 0;
+
         cc.metadata = {
             ...(cc.metadata || {}),
             lastContextNotify: {
                 status: failed ? 'FAILED' : 'ACKNOWLEDGED',
+                requestId: corrRequestId,
+                requestedAt: (existingNotify && existingNotify.requestedAt) || new Date().toISOString(),
+                retryCount: nextRetryCount,
+                nextRetryAt: (failed && delayMs > 0) ? new Date(Date.now() + delayMs).toISOString() : null,
                 error: failed
                     ? {
                         code: normalizeAbdmErrorCode(errObj && errObj.code) || 'ABDM-9999',
@@ -1814,5 +2329,7 @@ module.exports = {
     extractGatewayErrorDetails,
     extractGatewayErrorMessage,
     enrichGatewayError,
+    computeCareContextStatusMeta,
+    isUnverifiedOrMockLinkedCareContext,
     ...defaultService,
 };

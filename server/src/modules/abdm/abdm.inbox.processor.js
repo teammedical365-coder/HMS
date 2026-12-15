@@ -104,7 +104,15 @@ async function processInbox(id) {
             if (!resolvedHospitalId && corrRequestId) {
                 const cleanCorr = String(corrRequestId).trim();
                 const corrDoc = await HipLinkToken.findOne({ requestId: cleanCorr }).select('hospitalId hipId').lean()
-                    || await HipCareContext.findOne({ $or: [{ lastRequestId: cleanCorr }, { lastNotifyRequestId: cleanCorr }] }).select('hospitalId hipId').lean()
+                    || await HipLinkToken.findOne({ pendingRequestIds: cleanCorr }).select('hospitalId hipId').lean()
+                    || await HipCareContext.findOne({ lastRequestId: cleanCorr }).select('hospitalId hipId').lean()
+                    || await HipCareContext.findOne({
+                        $or: [
+                            { pendingRequestIds: cleanCorr },
+                            { lastNotifyRequestId: cleanCorr },
+                            { 'metadata.pendingNotifyRequestIds': cleanCorr },
+                        ],
+                    }).select('hospitalId hipId').lean()
                     || await HipSmsNotification.findOne({ requestId: cleanCorr }).select('hospitalId hipId').lean();
                 if (corrDoc) {
                     resolvedHospitalId = corrDoc.hospitalId || null;

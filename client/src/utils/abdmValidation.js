@@ -251,3 +251,41 @@ export function getAbdmLockedFields(abdmPreReg) {
         verifiedFields,
     };
 }
+
+/**
+ * Resolves Aadhaar auto-population for Patient Registration forms from a verified ABHA/Aadhaar fetch:
+ * - Accepts ONLY a valid 12-digit unmasked Aadhaar (never ABHA Number, ABHA Address, or masked patterns).
+ * - Never fabricates missing digits from masked Aadhaar values.
+ * - Preserves manually entered Aadhaar if the verified payload carries no unmasked 12-digit Aadhaar.
+ */
+export function resolveAuthorizedAadhaarFill(fill = {}, currentAadhaar = '') {
+    const manualClean = String(currentAadhaar || '').replace(/\D/g, '').slice(0, 12);
+    if (!fill || typeof fill !== 'object') {
+        return { aadhaar: manualClean || String(currentAadhaar || ''), isAadhaarVerified: false, maskedAadhaarHint: '' };
+    }
+
+    const abhaDigits = String(fill.abhaNumber || '').replace(/\D/g, '');
+    const rawCandidate = fill.aadhaarNumber !== undefined && fill.aadhaarNumber !== null
+        ? String(fill.aadhaarNumber).trim()
+        : (fill.aadhaar !== undefined && fill.aadhaar !== null ? String(fill.aadhaar).trim() : '');
+
+    let valid12Aadhaar = '';
+    if (rawCandidate && !rawCandidate.includes('@')) {
+        const cleaned = rawCandidate.replace(/[\s-]/g, '');
+        if (/^\d{12}$/.test(cleaned) && (!abhaDigits || (cleaned !== abhaDigits && !abhaDigits.includes(cleaned)))) {
+            valid12Aadhaar = cleaned;
+        }
+    }
+
+    let maskedAadhaarHint = '';
+    const rawMasked = String(fill.maskedAadhaar || (!valid12Aadhaar ? rawCandidate : '') || '').trim();
+    if (!valid12Aadhaar && rawMasked && !rawMasked.includes('@') && /[xX*]{4,}/.test(rawMasked) && /\d{4}$/.test(rawMasked)) {
+        maskedAadhaarHint = rawMasked;
+    }
+
+    return {
+        aadhaar: valid12Aadhaar || manualClean || String(currentAadhaar || ''),
+        isAadhaarVerified: Boolean(valid12Aadhaar && fill.isAadhaarVerified !== false),
+        maskedAadhaarHint,
+    };
+}

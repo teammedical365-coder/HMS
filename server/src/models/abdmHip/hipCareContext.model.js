@@ -104,6 +104,23 @@ const hipCareContextSchema = new mongoose.Schema({
         trim: true,
         default: null,
     },
+    pendingRequestIds: {
+        type: [{ type: String, trim: true }],
+        default: [],
+    },
+    linkRequestedAt: {
+        type: Date,
+        default: null,
+    },
+    retryCount: {
+        type: Number,
+        default: 0,
+        min: 0,
+    },
+    nextRetryAt: {
+        type: Date,
+        default: null,
+    },
     lastNotifyRequestId: {
         type: String,
         trim: true,
@@ -125,6 +142,8 @@ const hipCareContextSchema = new mongoose.Schema({
 hipCareContextSchema.index({ hospitalId: 1, referenceNumber: 1 }, { unique: true });
 hipCareContextSchema.index({ hospitalId: 1, patientId: 1, patientModel: 1, linkStatus: 1 });
 hipCareContextSchema.index({ hospitalId: 1, lastRequestId: 1 });
+hipCareContextSchema.index({ hospitalId: 1, pendingRequestIds: 1 });
+hipCareContextSchema.index({ hospitalId: 1, linkStatus: 1, nextRetryAt: 1 });
 hipCareContextSchema.index({ hospitalId: 1, sourceModel: 1, sourceRecordId: 1, hiType: 1 });
 
 hipCareContextSchema.statics.HI_TYPES = HI_TYPES;

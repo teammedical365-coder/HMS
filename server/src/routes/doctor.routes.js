@@ -18,6 +18,12 @@ const doctorOpdCtrl = require('../controllers/doctorOpd.controller');
 const appointmentQuotaService = require('../services/appointmentQuota.service');
 const { PACIFIC_DEMO_HOSPITAL_ID } = require('../config/pacificDemoConfig');
 const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
+const {
+    getClinicalActorContext,
+    hasVitalsKeys,
+    stripVitalsKeys,
+    hasActualVitalsChange,
+} = require('../utils/clinicalAuthorization');
 
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
@@ -248,42 +254,25 @@ router.get('/patients/:patientId/full-profile', verifyToken, async (req, res) =>
 router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
     try {
         const { patientId } = req.params;
-        const updates = req.body || {};
+        const rawUpdates = req.body || {};
         const hospitalId = req.user.hospitalId;
+        const actor = getClinicalActorContext(req.user);
 
-        const hasVitalsMutation = Boolean(
-            updates.vitals !== undefined ||
-            updates.height !== undefined ||
-            updates.weight !== undefined ||
-            updates.bmi !== undefined ||
-            updates.historyBp !== undefined ||
-            updates.bp !== undefined ||
-            updates.bloodPressure !== undefined ||
-            updates.historyPulse !== undefined ||
-            updates.pulse !== undefined ||
-            updates.pulseRate !== undefined ||
-            updates.temperature !== undefined ||
-            updates.temp !== undefined ||
-            updates.spo2 !== undefined ||
-            updates.respiratoryRate !== undefined ||
-            updates.rr !== undefined
-        );
-        if (hasVitalsMutation) {
-            const roleRaw = String(req.user?._roleData?.name || req.user?.role || '').toLowerCase().replace(/\s+/g, '');
-            const perms = req.user?._roleData?.permissions || [];
-            const isNurse = ['nurse', 'staffnurse', 'headnurse', 'nursingstaff'].includes(roleRaw) ||
-                roleRaw.includes('nurse') ||
-                perms.includes('nurse_access') ||
-                perms.includes('vitals_write');
-            if (!isNurse) {
-                return res.status(403).json({
-                    success: false,
-                    message: 'Access denied: Only authorized nursing staff can record or update patient vitals.'
-                });
-            }
+        if (!actor.isClinicalProfileEditor) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied: Clinical staff authorization required.'
+            });
+        }
+        if (!hospitalId && !actor.isSuperAdmin) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied: Facility context missing.'
+            });
         }
 
         const mongoose = require('mongoose');
+        const Appointment = require('../models/appointment.model');
         const isObjectId = mongoose.Types.ObjectId.isValid(patientId) && patientId.length === 24;
 
         // Verify patient belongs to same hospital
@@ -298,7 +287,29 @@ router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
             user = await User.findOne(findQuery);
         }
 
+        const incomingHasVitals = hasVitalsKeys(rawUpdates);
+
         if (user) {
+            let updates = rawUpdates;
+            let hasVitalsMutation = actor.isNurse && incomingHasVitals;
+
+            if (!actor.isNurse && incomingHasVitals) {
+                const apptQuery = { userId: user._id };
+                if (hospitalId || user.hospitalId) apptQuery.hospitalId = hospitalId || user.hospitalId;
+                const latestApptForCheck = await Appointment.findOne(apptQuery)
+                    .sort({ appointmentDate: -1, createdAt: -1 })
+                    .select('vitals')
+                    .lean();
+                if (hasActualVitalsChange(rawUpdates, user.fertilityProfile || {}, latestApptForCheck || {})) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Access denied: Only authorized nursing staff can record or update patient vitals.'
+                    });
+                }
+                updates = stripVitalsKeys(rawUpdates);
+                hasVitalsMutation = false;
+            }
+
             // Merge existing profile with updates (attach Nurse identity on vitals updates)
             if (hasVitalsMutation && updates.vitals && typeof updates.vitals === 'object') {
                 updates.vitals.recordedBy = req.user._id || req.user.userId || null;
@@ -349,12 +360,11 @@ router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
             user.markModified('fertilityProfile');
             await user.save();
 
-            // Sync to latest hospital appointment
-            if (updates.vitals || updates.height || updates.weight || updates.bmi || updates.historyBp || updates.historyPulse) {
-                const Appointment = require('../models/appointment.model');
+            // Sync to latest hospital appointment (only when authorized vitals mutation occurred)
+            if (hasVitalsMutation && (updates.vitals || updates.height || updates.weight || updates.bmi || updates.historyBp || updates.historyPulse)) {
                 const latestAppt = await Appointment.findOne({
                     userId: user._id,
-                    hospitalId: hospitalId
+                    hospitalId: hospitalId || user.hospitalId
                 }).sort({ appointmentDate: -1, createdAt: -1 });
 
                 if (latestAppt) {
@@ -382,6 +392,26 @@ router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
         const clinicPatient = await ClinicPatient.findOne(clinicQuery);
 
         if (clinicPatient) {
+            let updates = rawUpdates;
+            let hasClinicVitalsMutation = actor.isNurse && incomingHasVitals;
+
+            if (!actor.isNurse && incomingHasVitals) {
+                const apptQuery = { clinicPatientId: clinicPatient._id };
+                if (hospitalId || clinicPatient.clinicId) apptQuery.hospitalId = hospitalId || clinicPatient.clinicId;
+                const latestClinicAppt = await Appointment.findOne(apptQuery)
+                    .sort({ appointmentDate: -1, createdAt: -1 })
+                    .select('vitals')
+                    .lean();
+                if (hasActualVitalsChange(rawUpdates, clinicPatient, latestClinicAppt || {})) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Access denied: Only authorized nursing staff can record or update patient vitals.'
+                    });
+                }
+                updates = stripVitalsKeys(rawUpdates);
+                hasClinicVitalsMutation = false;
+            }
+
             if (updates.previousReports) {
                 // Map frontend previousReports structure to ClinicPatient.reports array
                 const mappedReports = updates.previousReports.map(r => {
@@ -405,8 +435,8 @@ router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
                 }
             });
 
-            // Save and Sync Vitals
-            if (updates.vitals !== undefined) {
+            // Save and Sync Vitals (strictly authorized nurse/vitals_write actors)
+            if (hasClinicVitalsMutation && updates.vitals !== undefined) {
                 clinicPatient.vitals = {
                     weight: updates.vitals.weight || '',
                     height: updates.vitals.height || '',
@@ -420,10 +450,9 @@ router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
                 };
 
                 // Sync to latest clinic appointment
-                const Appointment = require('../models/appointment.model');
                 const latestAppt = await Appointment.findOne({
                     clinicPatientId: clinicPatient._id,
-                    hospitalId: hospitalId
+                    hospitalId: hospitalId || clinicPatient.clinicId
                 }).sort({ appointmentDate: -1, createdAt: -1 });
 
                 if (latestAppt) {
@@ -660,9 +689,40 @@ router.get('/all-appointments', verifyToken, async (req, res) => {
 });
 
 
-// 6. UPDATE Session (Notes)
+// 6. UPDATE Session (Notes & Prescriptions)
 router.patch('/appointments/:id/prescription', verifyToken, upload.single('prescriptionFile'), async (req, res) => {
     try {
+        const actor = getClinicalActorContext(req.user);
+        if (!req.user?.hospitalId && !actor.isSuperAdmin) {
+            return res.status(403).json({ success: false, message: 'Access denied: Facility context missing.' });
+        }
+
+        const hasClinicalPrescriptionPayload = Boolean(
+            req.file ||
+            req.body?.pharmacy !== undefined ||
+            req.body?.diagnosis !== undefined ||
+            req.body?.labTests !== undefined ||
+            req.body?.dietPlan !== undefined ||
+            String(req.body?.status || '').toLowerCase() === 'completed'
+        );
+        const hasOnlyNotesOrProgress = !hasClinicalPrescriptionPayload && (
+            req.body?.notes !== undefined || req.body?.status !== undefined
+        );
+
+        if (!actor.isDoctorOrPrescriber && !(actor.isNurse && hasOnlyNotesOrProgress)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied: Only authorized doctors can prescribe medicines or update consultation prescriptions.'
+            });
+        }
+
+        if (hasVitalsKeys(req.body) && !actor.isNurse) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied: Only authorized nursing staff can record or update patient vitals.'
+            });
+        }
+
         let uploadedFileEntry = null;
         if (req.file) {
             const typeErr = await validateFileType(req.file, ['image/jpeg', 'image/png', 'application/pdf']);

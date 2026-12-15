@@ -88,10 +88,30 @@ exports.verifyHospital = async (req, res) => {
     } catch (e) { fail(res, e); }
 };
 
-// Hospital admins may only READ their own hospital's status
+// Hospital admins may only READ their own hospital's status & tenant-scoped monitoring
 exports.ownHospitalStatus = async (req, res) => {
     try {
         if (!req.user || !req.user.hospitalId) return res.status(400).json({ success: false, message: 'No hospital on this account' });
         res.json(await svc.getHospitalStatus(req.user.hospitalId));
+    } catch (e) { fail(res, e); }
+};
+
+exports.ownHospitalMonitoring = async (req, res) => {
+    try {
+        if (!req.user || !req.user.hospitalId) return res.status(400).json({ success: false, message: 'No hospital on this account' });
+        res.json(await svc.getHospitalMonitoring(req.user.hospitalId));
+    } catch (e) { fail(res, e); }
+};
+
+exports.getMonitoring = async (req, res) => {
+    try {
+        res.json(await svc.getPlatformMonitoring({ hospitalId: req.query?.hospitalId || null }));
+    } catch (e) { fail(res, e); }
+};
+
+exports.getInternalHealth = async (req, res) => {
+    try {
+        const health = await svc.getInternalAbdmHealth();
+        res.status(health.localProcessHealth?.mongoConnected === false ? 503 : 200).json(health);
     } catch (e) { fail(res, e); }
 };

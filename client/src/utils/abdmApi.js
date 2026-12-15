@@ -240,6 +240,12 @@ export const abdmPhase3API = {
         (await apiClient.post(`/api/abdm/bridge/hospitals/${hospitalId}/verify`)).data,
     getFacilityBridgeStatus: async () =>
         (await apiClient.get('/api/abdm/bridge/hospital')).data,
+    getPlatformMonitoring: async (params = {}) =>
+        (await apiClient.get('/api/abdm/bridge/monitoring', { params })).data,
+    getInternalAbdmHealth: async () =>
+        (await apiClient.get('/api/abdm/bridge/health')).data,
+    getFacilityMonitoring: async () =>
+        (await apiClient.get('/api/abdm/bridge/hospital/monitoring')).data,
 };
 
 function getM3HttpClient(requestOpts = {}) {

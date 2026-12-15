@@ -13,6 +13,12 @@ const dns = require('dns');
 const https = require('https');
 const { v4: uuidv4 } = require('uuid');
 const config = require('./abdm.config');
+const { getResilienceConfig, resolveOperationTimeoutMs } = require('./resilience/abdmResilienceConfig');
+const { normalizeAbdmError, redactSensitiveText } = require('./resilience/abdmResilienceErrors');
+const { executeWithTimeouts, attachTimeoutSignalsToAxiosConfig } = require('./resilience/abdmTimeout');
+const { RetryBudget, executeWithRetry } = require('./resilience/abdmRetryPolicy');
+const { AbdmTrafficGuard } = require('./resilience/abdmTrafficGuard');
+const { defaultMonitor } = require('./resilience/abdmResilienceMonitor');
 
 try { dns.setDefaultResultOrder('ipv4first'); } catch (_) { /* older Node */ }
 const ipv4HttpsAgent = new https.Agent({ family: 4, keepAlive: true });
@@ -24,6 +30,27 @@ function safeUrlLabel(rawUrl) {
     } catch (_) {
         return String(rawUrl || '');
     }
+}
+
+const SENSITIVE_DETAIL_KEY_RE = /^(?:clientsecret|accesstoken|refreshtoken|xtoken|linktoken|privatekey|otp|otpvalue|aadhaar|mobile|phoneno|password|authorization|secret|token|jwt)$/i;
+
+function sanitizeAbdmErrorDetails(value, depth = 0) {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') return redactSensitiveText(value);
+    if (typeof value !== 'object') return value;
+    if (depth > 5) return '[Truncated]';
+    if (Array.isArray(value)) {
+        return value.slice(0, 25).map((item) => sanitizeAbdmErrorDetails(item, depth + 1));
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(value)) {
+        if (SENSITIVE_DETAIL_KEY_RE.test(String(k))) {
+            clean[k] = '[REDACTED]';
+        } else {
+            clean[k] = sanitizeAbdmErrorDetails(v, depth + 1);
+        }
+    }
+    return clean;
 }
 
 function extractNonJsonErrorMessage(raw) {
@@ -121,7 +148,7 @@ class AbdmOutboundBlockedError extends Error {
 }
 
 class AbdmClient {
-    constructor() {
+    constructor(options = {}) {
         this.token = null;
         this.tokenExpiry = 0;
         this._tokenPromise = null;
@@ -130,6 +157,129 @@ class AbdmClient {
         this.certOaepHash = null;
         this.certExpiry = 0;
         this._certPromise = null;
+        this._resilienceOverrides = (options && options.resilienceConfig && typeof options.resilienceConfig === 'object')
+            ? { ...options.resilienceConfig }
+            : null;
+        this._httpClient = (options && typeof options.httpClient === 'function') ? options.httpClient : axios;
+        this._initialConfigValues = {
+            retryCount: config.retryCount,
+            retryDelayMs: config.retryDelayMs,
+            timeoutMs: config.timeoutMs,
+        };
+        this.resilienceConfig = this._buildResilienceConfig();
+        this.trafficGuard = new AbdmTrafficGuard({ config: this.resilienceConfig });
+        this.retryBudget = new RetryBudget(this.resilienceConfig.retryBudget);
+    }
+
+    _buildResilienceConfig() {
+        return getResilienceConfig(this._resilienceOverrides || {});
+    }
+
+    _getEffectiveResilienceConfig(operationGroup = 'default') {
+        const runtimeOverrides = {};
+        if (config.timeoutMs !== this._initialConfigValues.timeoutMs && Number.isFinite(Number(config.timeoutMs))) {
+            const t = Math.max(1, Number(config.timeoutMs));
+            runtimeOverrides.requestTimeoutMs = t;
+            runtimeOverrides.operationTimeouts = {
+                ...((this.resilienceConfig && this.resilienceConfig.operationTimeouts) || {}),
+                [operationGroup]: t,
+            };
+        }
+        if (config.retryCount !== this._initialConfigValues.retryCount && Number.isFinite(Number(config.retryCount))) {
+            runtimeOverrides.maxRetries = Math.max(0, Number(config.retryCount));
+        }
+        if (config.retryDelayMs !== this._initialConfigValues.retryDelayMs && Number.isFinite(Number(config.retryDelayMs))) {
+            runtimeOverrides.baseRetryDelayMs = Math.max(1, Number(config.retryDelayMs));
+        }
+        if (Object.keys(runtimeOverrides).length === 0) {
+            return this.resilienceConfig;
+        }
+        return getResilienceConfig({
+            ...(this._resilienceOverrides || {}),
+            ...runtimeOverrides,
+        });
+    }
+
+    resetResilience() {
+        this.clearTokenCache();
+        this.clearCertCache();
+        this.resilienceConfig = this._buildResilienceConfig();
+        this.trafficGuard.resetAll();
+        if (typeof this.retryBudget.reset === 'function') {
+            this.retryBudget.reset();
+        } else {
+            this.retryBudget = new RetryBudget(this.resilienceConfig.retryBudget);
+        }
+    }
+
+    getResilienceSnapshot() {
+        return {
+            trafficGuard: this.trafficGuard.snapshot(),
+            retryBudget: typeof this.retryBudget.snapshot === 'function' ? this.retryBudget.snapshot() : null,
+        };
+    }
+
+    async _executeResilientHttp({
+        method,
+        url,
+        data,
+        headers,
+        responseType = 'json',
+        operationGroup = 'default',
+        requestId = null,
+        explicitRetryable = null,
+        signal = null,
+    }) {
+        const httpMethod = String(method || 'GET').toUpperCase();
+        const resCfg = this._getEffectiveResilienceConfig(operationGroup);
+        const connectTimeoutMs = resCfg.connectTimeoutMs;
+        const requestTimeoutMs = resolveOperationTimeoutMs(operationGroup, resCfg);
+        const httpClient = this._httpClient || axios;
+
+        const retryOutcome = await executeWithRetry(
+            async ({ signal: attemptSignal }) => {
+                const effectiveSignal = attemptSignal || signal || null;
+                return this.trafficGuard.execute(
+                    () => executeWithTimeouts(
+                        async (timeoutCtx) => {
+                            const axiosCfg = attachTimeoutSignalsToAxiosConfig({
+                                method: httpMethod.toLowerCase(),
+                                url,
+                                data,
+                                headers,
+                                maxRedirects: 0,
+                                responseType,
+                                httpsAgent: this._agentFor(url),
+                            }, timeoutCtx);
+                            return httpClient(axiosCfg);
+                        },
+                        {
+                            connectTimeoutMs,
+                            requestTimeoutMs,
+                            signal: effectiveSignal,
+                            operationGroup,
+                            urlLabel: safeUrlLabel(url),
+                        }
+                    ),
+                    {
+                        operationGroup,
+                        targetUrl: url,
+                        signal: effectiveSignal,
+                        requestId,
+                    }
+                );
+            },
+            {
+                operationGroup,
+                method: httpMethod,
+                explicitRetryable,
+                config: resCfg,
+                retryBudget: this.retryBudget,
+                signal,
+            }
+        );
+
+        return retryOutcome.result;
     }
 
     isConfigured() { return config.isConfigured(); }
@@ -206,11 +356,14 @@ class AbdmClient {
         this._tokenPromise = (async () => {
             const v3ReqHeaders = this.headers(null);
             try {
-                const res = await axios.post(
-                    v3Url,
-                    { clientId: config.clientId, clientSecret: config.clientSecret, grantType: 'client_credentials' },
-                    { headers: v3ReqHeaders, timeout: config.timeoutMs, maxRedirects: 0, httpsAgent: this._agentFor(v3Url) }
-                );
+                const res = await this._executeResilientHttp({
+                    method: 'POST',
+                    url: v3Url,
+                    data: { clientId: config.clientId, clientSecret: config.clientSecret, grantType: 'client_credentials' },
+                    headers: v3ReqHeaders,
+                    operationGroup: 'gateway_session',
+                    requestId: v3ReqHeaders['REQUEST-ID'],
+                });
                 const data = res.data || {};
                 const token = data.accessToken || data.token;
                 if (!token) throw new Error('Gateway did not return an accessToken');
@@ -221,7 +374,7 @@ class AbdmClient {
                 if (v3Err && (v3Err.isOutboundBlocked || v3Err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
                     throw v3Err;
                 }
-                const v3Status = v3Err && v3Err.response && v3Err.response.status;
+                const v3Status = (v3Err && v3Err.response && v3Err.response.status) || (v3Err && v3Err.status);
                 // Only fall back to legacy v0.5 in sandbox if the V3 route itself returns 404.
                 // Never overwrite a V3 400/401/403 or hit sandbox legacy URLs in production.
                 const canFallbackLegacy = config.env === 'sandbox' && v3Status === 404 && Boolean(config.legacyGatewayBase);
@@ -231,6 +384,7 @@ class AbdmClient {
                         url: v3Url,
                         requestId: v3ReqHeaders['REQUEST-ID'],
                         xCmId: config.xCmId,
+                        operationGroup: 'gateway_session',
                     });
                 }
 
@@ -238,11 +392,14 @@ class AbdmClient {
                 this.assertOutboundAllowed(legacyUrl, { method: 'POST', operation: 'getGatewayTokenLegacy' });
                 const legacyReqHeaders = this.headers(null);
                 try {
-                    const res = await axios.post(
-                        legacyUrl,
-                        { clientId: config.clientId, clientSecret: config.clientSecret },
-                        { headers: legacyReqHeaders, timeout: config.timeoutMs, maxRedirects: 0, httpsAgent: this._agentFor(legacyUrl) }
-                    );
+                    const res = await this._executeResilientHttp({
+                        method: 'POST',
+                        url: legacyUrl,
+                        data: { clientId: config.clientId, clientSecret: config.clientSecret },
+                        headers: legacyReqHeaders,
+                        operationGroup: 'gateway_session',
+                        requestId: legacyReqHeaders['REQUEST-ID'],
+                    });
                     const data = res.data || {};
                     const token = data.accessToken || data.token;
                     if (!token) throw new Error('Gateway did not return an accessToken');
@@ -255,6 +412,7 @@ class AbdmClient {
                         url: legacyUrl,
                         requestId: legacyReqHeaders['REQUEST-ID'],
                         xCmId: config.xCmId,
+                        operationGroup: 'gateway_session',
                     });
                 }
             }
@@ -273,58 +431,62 @@ class AbdmClient {
      * - Retries once on 401 by refreshing the gateway session token.
      * - Controlled retry ONLY for safe idempotent GET calls on transient 5xx/429/network errors.
      */
-    async call(method, url, { body, extraHeaders = {}, auth = true, responseType = 'json', correlationId = null, retryable = null } = {}) {
+    async call(method, url, {
+        body,
+        extraHeaders = {},
+        auth = true,
+        responseType = 'json',
+        correlationId = null,
+        retryable = null,
+        operationGroup = null,
+        signal = null,
+    } = {}) {
         const httpMethod = String(method || 'get').toUpperCase();
         const requestId = correlationId ? String(correlationId).trim() : uuidv4();
-        this.assertOutboundAllowed(url, { method: httpMethod, requestId, operation: 'call' });
+        const resolvedOperationGroup = operationGroup || (httpMethod === 'GET' ? 'abha_read' : 'default');
+        this.assertOutboundAllowed(url, { method: httpMethod, requestId, operation: resolvedOperationGroup || 'call' });
         this.assertConfigured();
-        const allowTransientRetry = retryable !== null ? Boolean(retryable) : httpMethod === 'GET';
-        const maxTransientAttempts = allowTransientRetry ? Math.max(0, Number(config.retryCount) || 0) : 0;
 
-        const attempt = async () => {
-            const token = auth ? await this.getGatewayToken() : null;
-            const res = await axios({
-                method: httpMethod.toLowerCase(),
-                url,
-                data: body,
-                headers: this.headers(token, { 'REQUEST-ID': requestId, ...extraHeaders }),
-                timeout: config.timeoutMs,
-                maxRedirects: 0,
-                responseType,
-                httpsAgent: this._agentFor(url),
-            });
-            return {
-                data: res.data,
-                status: res.status,
-                requestId,
-                contentType: (res.headers && res.headers['content-type']) || null,
-            };
-        };
-
-        let transientAttempt = 0;
         let refreshedAuth = false;
         while (true) {
+            let tokenFetched = !auth;
             try {
-                return await attempt();
+                const token = auth ? await this.getGatewayToken() : null;
+                tokenFetched = true;
+                const res = await this._executeResilientHttp({
+                    method: httpMethod,
+                    url,
+                    data: body,
+                    headers: this.headers(token, { 'REQUEST-ID': requestId, ...extraHeaders }),
+                    responseType,
+                    operationGroup: resolvedOperationGroup,
+                    requestId,
+                    explicitRetryable: retryable,
+                    signal,
+                });
+                return {
+                    data: res.data,
+                    status: res.status,
+                    requestId,
+                    contentType: (res.headers && res.headers['content-type']) || null,
+                };
             } catch (err) {
                 if (err && (err.isConfigError || err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) {
                     throw err;
                 }
-                const status = err && err.response && err.response.status;
-                if (status === 401 && auth && !refreshedAuth) {
+                const status = (err && err.response && err.response.status) || (err && err.status);
+                if (tokenFetched && status === 401 && auth && !refreshedAuth) {
                     refreshedAuth = true;
                     this.clearTokenCache();
                     continue;
                 }
-                const isTransientStatus = status === 429 || (status >= 500 && status < 600);
-                const isTransientNet = !status && Boolean(err && err.code && ['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EAI_AGAIN'].includes(err.code));
-                if (transientAttempt < maxTransientAttempts && (isTransientStatus || isTransientNet)) {
-                    transientAttempt += 1;
-                    const delay = (Number(config.retryDelayMs) || 350) * transientAttempt;
-                    await new Promise((resolve) => setTimeout(resolve, delay));
-                    continue;
-                }
-                this.fail(err, `ABDM ${httpMethod} call failed`, { method: httpMethod, url, requestId, xCmId: config.xCmId });
+                this.fail(err, `ABDM ${httpMethod} call failed`, {
+                    method: httpMethod,
+                    url,
+                    requestId,
+                    xCmId: config.xCmId,
+                    operationGroup: resolvedOperationGroup,
+                });
             }
         }
     }
@@ -344,7 +506,9 @@ class AbdmClient {
         if (this._certPromise) return this._certPromise;
 
         this._certPromise = (async () => {
-            const { data } = await this.call('get', `${config.abhaBase}/v3/profile/public/certificate`);
+            const { data } = await this.call('get', `${config.abhaBase}/v3/profile/public/certificate`, {
+                operationGroup: 'abha_read',
+            });
             const b64 = String((data && data.publicKey) || '').replace(/\s+/g, '');
             if (!b64) throw new Error('ABDM did not return a public key');
             const { algorithm, oaepHash } = resolveOaepHashFromAlgorithm(data && data.encryptionAlgorithm);
@@ -383,6 +547,7 @@ class AbdmClient {
     async requestEnrolOtp({ aadhaar, txnId = '' }) {
         const loginId = await this.rsaEncrypt(aadhaar);
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 txnId: txnId ? String(txnId).trim() : '',
                 scope: ['abha-enrol'],
@@ -398,6 +563,7 @@ class AbdmClient {
         const otpBlock = { txnId, otpValue: await this.rsaEncrypt(otp) };
         if (mobile) otpBlock.mobile = String(mobile).replace(/\D/g, '').slice(-10);
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/enrol/byAadhaar`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 authData: { authMethods: ['otp'], otp: otpBlock },
                 consent: { code: 'abha-enrollment', version: '1.4' },
@@ -418,6 +584,7 @@ class AbdmClient {
         const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
         const loginId = await this.rsaEncrypt(cleanMobile);
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 txnId: String(txnId || '').trim(),
                 scope: ['abha-enrol', 'mobile-verify'],
@@ -431,6 +598,7 @@ class AbdmClient {
 
     async verifyEnrolMobileOtp({ txnId, otp }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/auth/byAbdm`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 scope: ['abha-enrol', 'mobile-verify'],
                 authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
@@ -448,6 +616,7 @@ class AbdmClient {
     async requestEnrolEmailOtp({ txnId, email }) {
         const loginId = await this.rsaEncrypt(String(email || '').trim().toLowerCase());
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/request/otp`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 txnId: String(txnId || '').trim(),
                 scope: ['abha-enrol', 'email-verify'],
@@ -461,6 +630,7 @@ class AbdmClient {
 
     async verifyEnrolEmailOtp({ txnId, otp }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/auth/byAbdm`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 scope: ['abha-enrol', 'email-verify'],
                 authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
@@ -477,6 +647,7 @@ class AbdmClient {
     async getEnrolAddressSuggestions({ txnId }) {
         const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/enrollment/enrol/suggestion`, {
             extraHeaders: { TRANSACTION_ID: String(txnId || '').trim() },
+            operationGroup: 'abha_read',
         });
         return {
             txnId: (data && data.txnId) || txnId,
@@ -487,6 +658,7 @@ class AbdmClient {
 
     async createAbhaAddress({ txnId, abhaAddress, preferred = 1 }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/enrollment/enrol/abha-address`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 txnId: String(txnId || '').trim(),
                 abhaAddress: String(abhaAddress || '').trim(),
@@ -506,12 +678,16 @@ class AbdmClient {
         const encrypted = await this.rsaEncrypt(loginId);
         const body = { scope, loginHint, loginId: encrypted, otpSystem };
         if (txnId) body.txnId = String(txnId).trim();
-        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/login/request/otp`, { body });
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/login/request/otp`, {
+            body,
+            operationGroup: 'abha_otp_write',
+        });
         return { txnId: (data && data.txnId) || txnId, message: data && data.message, requestId };
     }
 
     async verifyLogin({ txnId, otp, scope }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/login/verify`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 scope,
                 authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
@@ -532,6 +708,8 @@ class AbdmClient {
         const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
         const encryptedMobile = await this.rsaEncrypt(cleanMobile);
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/account/abha/search`, {
+            operationGroup: 'abha_read',
+            retryable: false,
             body: { scope: ['search-abha'], mobile: encryptedMobile },
         });
         const list = Array.isArray(data) ? data : (data ? [data] : []);
@@ -547,6 +725,7 @@ class AbdmClient {
     async getProfileAccount({ xToken }) {
         const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account`, {
             extraHeaders: { 'X-token': formatBearer(xToken) },
+            operationGroup: 'abha_read',
         });
         return { profile: data || null, requestId };
     }
@@ -555,6 +734,7 @@ class AbdmClient {
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/qrCode`, {
             extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
             responseType: 'arraybuffer',
+            operationGroup: 'abha_read',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
     }
@@ -574,6 +754,7 @@ class AbdmClient {
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/abha-card`, {
             extraHeaders: { 'X-token': formatBearer(xToken), Accept: acceptHeader },
             responseType: 'arraybuffer',
+            operationGroup: 'abha_read',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
     }
@@ -582,6 +763,7 @@ class AbdmClient {
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/download-abha-card`, {
             extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'application/pdf, image/png, application/json, */*' },
             responseType: 'arraybuffer',
+            operationGroup: 'abha_read',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'application/pdf', requestId };
     }
@@ -589,6 +771,8 @@ class AbdmClient {
     async refreshProfileToken({ rToken }) {
         const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/profile/account/request/token`, {
             extraHeaders: { 'R-token': formatBearer(rToken) },
+            operationGroup: 'abha_read',
+            retryable: false,
         });
         return { tokens: extractUserTokens(data), requestId };
     }
@@ -598,6 +782,7 @@ class AbdmClient {
         const loginId = await this.rsaEncrypt(cleanMobile);
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/account/request/otp`, {
             extraHeaders: { 'X-token': formatBearer(xToken) },
+            operationGroup: 'abha_otp_write',
             body: {
                 scope: ['abha-profile', 'mobile-verify'],
                 loginHint: 'mobile',
@@ -611,6 +796,7 @@ class AbdmClient {
     async verifyUpdateMobileOtp({ xToken, txnId, otp }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/profile/account/verify`, {
             extraHeaders: { 'X-token': formatBearer(xToken) },
+            operationGroup: 'abha_otp_write',
             body: {
                 scope: ['abha-profile', 'mobile-verify'],
                 authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
@@ -628,6 +814,8 @@ class AbdmClient {
     // ── ABHA V3: Group 3 — PHR Web Login via ABHA Address ────────────────────
     async searchPhrAbhaAddress({ abhaAddress }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/search`, {
+            operationGroup: 'abha_read',
+            retryable: false,
             body: { abhaAddress: String(abhaAddress || '').trim() },
         });
         return {
@@ -643,12 +831,16 @@ class AbdmClient {
         const loginId = await this.rsaEncrypt(String(abhaAddress || '').trim());
         const body = { scope, loginHint: 'abha-address', loginId, otpSystem };
         if (txnId) body.txnId = String(txnId).trim();
-        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/request/otp`, { body });
+        const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/request/otp`, {
+            body,
+            operationGroup: 'abha_otp_write',
+        });
         return { txnId: (data && data.txnId) || txnId, message: data && data.message, requestId };
     }
 
     async verifyPhrLogin({ txnId, otp, scope }) {
         const { data, requestId } = await this.call('post', `${config.abhaBase}/v3/phr/web/login/abha/verify`, {
+            operationGroup: 'abha_otp_write',
             body: {
                 scope,
                 authData: { authMethods: ['otp'], otp: { txnId, otpValue: await this.rsaEncrypt(otp) } },
@@ -667,6 +859,7 @@ class AbdmClient {
     async getPhrProfile({ xToken }) {
         const { data, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha-profile`, {
             extraHeaders: { 'X-token': formatBearer(xToken) },
+            operationGroup: 'abha_read',
         });
         return { profile: data || null, requestId };
     }
@@ -679,6 +872,7 @@ class AbdmClient {
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha/phr-card`, {
             extraHeaders: { 'X-token': formatBearer(xToken), Accept: acceptHeader },
             responseType: 'arraybuffer',
+            operationGroup: 'abha_read',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
     }
@@ -687,6 +881,7 @@ class AbdmClient {
         const { data, contentType, requestId } = await this.call('get', `${config.abhaBase}/v3/phr/web/login/profile/abha/qr-code`, {
             extraHeaders: { 'X-token': formatBearer(xToken), Accept: 'image/png, application/json, */*' },
             responseType: 'arraybuffer',
+            operationGroup: 'abha_read',
         });
         return { buffer: Buffer.from(data), contentType: contentType || 'image/png', requestId };
     }
@@ -696,18 +891,24 @@ class AbdmClient {
         const res = await this.call('post', `${config.gatewayBase}${config.paths.onShare}`, {
             extraHeaders: { 'X-HIP-ID': hipId },
             body,
+            operationGroup: 'hip_callbacks',
         });
         return { requestId: res.requestId, status: res.status };
     }
 
     // ── Bridge ───────────────────────────────────────────────────────────────
     async patchBridgeUrl(url) {
-        const res = await this.call('patch', `${config.gatewayBase}/gateway/v3/bridge/url`, { body: { url } });
+        const res = await this.call('patch', `${config.gatewayBase}/gateway/v3/bridge/url`, {
+            body: { url },
+            operationGroup: 'bridge_admin_write',
+        });
         return { status: res.status, data: res.data || null };
     }
 
     async getBridgeServices() {
-        const res = await this.call('get', `${config.gatewayBase}/gateway/v3/bridge-services`);
+        const res = await this.call('get', `${config.gatewayBase}/gateway/v3/bridge-services`, {
+            operationGroup: 'bridge_admin_read',
+        });
         return { status: res.status, data: res.data || null };
     }
 
@@ -789,7 +990,10 @@ class AbdmClient {
 
         let usedMethod = 'PUT';
         try {
-            const res = await this.call('put', config.servicesUrl, { body });
+            const res = await this.call('put', config.servicesUrl, {
+                body,
+                operationGroup: 'bridge_admin_write',
+            });
             if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
                 const embeddedErr = res.data.error || (String(res.data.status || '').toUpperCase() === 'FAILED' ? res.data : null);
                 if (embeddedErr) {
@@ -805,7 +1009,10 @@ class AbdmClient {
         } catch (err) {
             if (err.status === 405) {
                 usedMethod = 'POST';
-                const res = await this.call('post', config.servicesUrl, { body });
+                const res = await this.call('post', config.servicesUrl, {
+                    body,
+                    operationGroup: 'bridge_admin_write',
+                });
                 return { status: res.status, method: usedMethod, services: body, data: res.data || null };
             }
             throw err;
@@ -817,6 +1024,7 @@ class AbdmClient {
         const cleanAbha = abhaNumber ? String(abhaNumber).replace(/\D/g, '') : abhaNumber;
         const res = await this.call('post', `${config.gatewayBase}${config.paths.generateToken}`, {
             extraHeaders: { 'X-HIP-ID': hipId },
+            operationGroup: 'hip_linking',
             body: {
                 abhaNumber: cleanAbha,
                 abhaAddress: abhaAddress ? String(abhaAddress).trim().toLowerCase() : abhaAddress,
@@ -832,6 +1040,7 @@ class AbdmClient {
         const res = await this.call('post', `${config.gatewayBase}${config.paths.linkCareContext}`, {
             extraHeaders: { 'X-HIP-ID': hipId, 'X-LINK-TOKEN': linkToken },
             body,
+            operationGroup: 'hip_linking',
         });
         return { requestId: res.requestId, status: res.status };
     }
@@ -841,6 +1050,7 @@ class AbdmClient {
         const res = await this.call('post', `${config.gatewayBase}${path}`, {
             extraHeaders: { 'X-HIP-ID': hipId },
             body,
+            operationGroup: 'hip_callbacks',
         });
         return { requestId: res.requestId, status: res.status };
     }
@@ -849,17 +1059,57 @@ class AbdmClient {
     fail(err, defaultMessage, ctx = {}) {
         if (err && (err.isConfigError || err.isOutboundBlocked || err.code === 'LOCAL_ABDM_OUTBOUND_BLOCKED')) throw err;
 
-        // Preserve sanitized error & diagnostics if err was already normalized by getGatewayToken()
+        const normalized = normalizeAbdmError(err, {
+            method: ctx.method || (err && err.config && err.config.method ? String(err.config.method).toUpperCase() : null),
+            url: ctx.url ? safeUrlLabel(ctx.url) : (err && err.config && err.config.url ? safeUrlLabel(err.config.url) : null),
+            requestId: ctx.requestId || (err && err.config && err.config.headers && err.config.headers['REQUEST-ID']) || null,
+            xCmId: ctx.xCmId || config.xCmId || null,
+            operationGroup: ctx.operationGroup || (err && err.operationGroup) || null,
+        });
+
+        const attachResilienceMetadata = (out, diagBase) => {
+            out.category = normalized.category;
+            out.code = (err && err.code) || normalized.code || out.abdmCode;
+            out.retryable = Boolean(normalized.retryable);
+            out.isRetryable = Boolean(normalized.retryable);
+            out.isTimeout = Boolean((err && err.isTimeout) || normalized.isTimeout);
+            out.timeoutType = (err && err.timeoutType) || normalized.timeoutType || null;
+            out.isPreConnectFailure = Boolean((err && err.isPreConnectFailure) || normalized.isPreConnectFailure);
+            out.isCircuitOpen = Boolean((err && err.isCircuitOpen) || normalized.isCircuitOpen);
+            out.isConcurrencyLimit = Boolean((err && err.isConcurrencyLimit) || normalized.isConcurrencyLimit);
+            out.isQueueTimeout = Boolean((err && err.isQueueTimeout) || normalized.isQueueTimeout);
+            out.isRateLimited = Boolean((err && err.isRateLimited) || normalized.isRateLimited);
+            out.isAborted = Boolean((err && err.isAborted) || normalized.isAborted);
+            out.retryAfterMs = (err && err.retryAfterMs !== undefined) ? err.retryAfterMs : (normalized.retryAfterMs ?? null);
+            out.retryAttempts = err && err.retryAttempts !== undefined ? err.retryAttempts : undefined;
+            out.retryStopReason = (err && err.retryStopReason) || null;
+            out.operationGroup = ctx.operationGroup || (err && err.operationGroup) || normalized.operationGroup || null;
+            out.abdmDiagnostics = {
+                ...(normalized.abdmDiagnostics || {}),
+                ...(diagBase || {}),
+                category: normalized.category,
+                operationGroup: out.operationGroup,
+                retryable: out.retryable,
+                isTimeout: out.isTimeout,
+                isPreConnectFailure: out.isPreConnectFailure,
+                retryAfterMs: out.retryAfterMs,
+                retryAttempts: out.retryAttempts,
+                retryStopReason: out.retryStopReason,
+            };
+            return out;
+        };
+
+        // Preserve sanitized error & diagnostics if err was already normalized by getGatewayToken() or resilience guard
         if (err && !err.response && err.abdmDiagnostics) {
-            const out = new Error(`${defaultMessage}: ${err.message}`);
-            out.status = err.status || 502;
-            out.abdmCode = err.abdmCode || 'ABDM_API_ERROR';
-            out.abdmDetails = err.abdmDetails || null;
-            out.abdmDiagnostics = err.abdmDiagnostics;
-            throw out;
+            const safeMsg = redactSensitiveText(err.message || '');
+            const out = new Error(`${defaultMessage}: ${safeMsg}`);
+            out.status = err.status || normalized.status || 502;
+            out.abdmCode = err.abdmCode || normalized.abdmCode || err.code || 'ABDM_API_ERROR';
+            out.abdmDetails = sanitizeAbdmErrorDetails(err.abdmDetails || normalized.abdmDetails || null);
+            throw attachResilienceMetadata(out, err.abdmDiagnostics);
         }
 
-        const status = (err && err.response && err.response.status) || (err && err.status) || 502;
+        const status = (err && err.response && err.response.status) || (err && err.status) || normalized.status || 502;
         const d = normalizeErrorBody(err && err.response && err.response.data);
         const resHeaders = (err && err.response && err.response.headers) || {};
         let msg = null;
@@ -877,7 +1127,8 @@ class AbdmClient {
             msg = extractNonJsonErrorMessage(d);
         }
 
-        if (!msg) msg = (err && err.message) || 'unknown error';
+        if (!msg) msg = (normalized && normalized.message) || (err && err.message) || 'unknown error';
+        msg = redactSensitiveText(msg);
 
         const diagnostics = {
             method: ctx.method || (err && err.config && err.config.method ? String(err.config.method).toUpperCase() : null),
@@ -906,14 +1157,17 @@ class AbdmClient {
 
         const out = new Error(`${defaultMessage}: ${msg}`);
         out.status = status;
-        out.abdmCode = (d && typeof d === 'object' && (d.code || (d.error && d.error.code))) || 'ABDM_API_ERROR';
-        out.abdmDetails = (d && typeof d === 'object') ? d : (msg ? { rawMessage: msg } : null);
-        out.abdmDiagnostics = diagnostics;
-        throw out;
+        out.abdmCode = (d && typeof d === 'object' && (d.code || (d.error && d.error.code))) || normalized.abdmCode || 'ABDM_API_ERROR';
+        out.abdmDetails = (d && typeof d === 'object') ? sanitizeAbdmErrorDetails(d) : (msg ? { rawMessage: msg } : null);
+        throw attachResilienceMetadata(out, diagnostics);
     }
 }
 
-module.exports = new AbdmClient();
+const defaultAbdmClient = new AbdmClient();
+defaultMonitor.registerSnapshotSource('abdm_client', () => defaultAbdmClient.getResilienceSnapshot());
+
+module.exports = defaultAbdmClient;
+module.exports.AbdmClient = AbdmClient;
 module.exports.AbdmConfigError = AbdmConfigError;
 module.exports.AbdmOutboundBlockedError = AbdmOutboundBlockedError;
 module.exports.resolveOaepHashFromAlgorithm = resolveOaepHashFromAlgorithm;

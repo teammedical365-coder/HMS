@@ -220,7 +220,7 @@ const formatDateOnly = (value) => {
 
 const todayIsoDate = () => new Date().toISOString().slice(0, 10);
 
-const renderLinkStatusPill = (status) => {
+const renderLinkStatusPill = (status, cc = null) => {
     switch (status) {
         case 'LINKED':
             return (
@@ -230,6 +230,14 @@ const renderLinkStatusPill = (status) => {
                 </span>
             );
         case 'LINK_REQUESTED':
+            if (cc?.retryAvailable || cc?.stalePending) {
+                return (
+                    <span className="abdm-hip-pill abdm-hip-pill--amber">
+                        <FiAlertCircle size={12} />
+                        Pending Timeout — Retry Available
+                    </span>
+                );
+            }
             return (
                 <span className="abdm-hip-pill abdm-hip-pill--amber">
                     <FiClock size={12} />
@@ -420,8 +428,9 @@ const HipCareContextPanel = ({
     const linkableCareContexts = useMemo(
         () => careContexts.filter(
             (cc) => cc.linkStatus === 'CREATED' ||
-                cc.linkStatus === 'FAILED' ||
-                (cc.linkStatus === 'LINKED' && Boolean(cc.metadata?.mockLinked))
+                (cc.linkStatus === 'FAILED' && !cc.maxRetriesReached) ||
+                (cc.linkStatus === 'LINKED' && (Boolean(cc.metadata?.mockLinked) || Boolean(cc.isUnverifiedLegacyLink))) ||
+                (cc.linkStatus === 'LINK_REQUESTED' && Boolean(cc.retryAvailable))
         ),
         [careContexts]
     );
@@ -620,6 +629,7 @@ const HipCareContextPanel = ({
             await fetchAll({ silent: true });
         } catch (err) {
             toast.error(formatHipApiError(err, 'Failed to link care contexts'));
+            await fetchAll({ silent: true });
         } finally {
             setLinkingRefs(false);
         }
@@ -633,6 +643,7 @@ const HipCareContextPanel = ({
             await fetchAll({ silent: true });
         } catch (err) {
             toast.error(formatHipApiError(err, 'Failed to notify context update'));
+            await fetchAll({ silent: true });
         } finally {
             setNotifyingRef(null);
         }
@@ -970,8 +981,11 @@ const HipCareContextPanel = ({
                         </thead>
                         <tbody>
                             {careContexts.map((cc) => {
-                                const isMockLinked = cc.linkStatus === 'LINKED' && Boolean(cc.metadata?.mockLinked);
-                                const linkable = cc.linkStatus === 'CREATED' || cc.linkStatus === 'FAILED' || isMockLinked;
+                                const isMockLinked = cc.linkStatus === 'LINKED' && (Boolean(cc.metadata?.mockLinked) || Boolean(cc.isUnverifiedLegacyLink));
+                                const isStaleRetryable = cc.linkStatus === 'LINK_REQUESTED' && Boolean(cc.retryAvailable);
+                                const linkable = cc.linkStatus === 'CREATED' || (cc.linkStatus === 'FAILED' && !cc.maxRetriesReached) || isMockLinked || isStaleRetryable;
+                                const lastNotify = cc.metadata?.lastContextNotify || null;
+                                const isNotifyPending = Boolean(lastNotify?.status === 'PENDING' && !cc.notifyStalePending);
                                 const checked = selectedRefs.includes(cc.referenceNumber);
                                 return (
                                     <tr key={cc._id || cc.referenceNumber}>
@@ -1006,7 +1020,7 @@ const HipCareContextPanel = ({
                                                             Simulated (Mock)
                                                         </span>
                                                     ) : (
-                                                        renderLinkStatusPill(cc.linkStatus)
+                                                        renderLinkStatusPill(cc.linkStatus, cc)
                                                     )}
                                                 </div>
                                                 {isMockLinked && (
@@ -1014,28 +1028,49 @@ const HipCareContextPanel = ({
                                                         Local mock only — select &amp; link for live ABDM Gateway
                                                     </span>
                                                 )}
+                                                {isStaleRetryable && (
+                                                    <span className="abdm-hip-muted" style={{ color: '#92400e' }}>
+                                                        Callback window elapsed — select &amp; retry linking
+                                                    </span>
+                                                )}
                                                 {cc.linkStatus === 'LINKED' && !isMockLinked && cc.linkedAt && (
                                                     <span className="abdm-hip-muted">
                                                         {cc.linkMethod === 'USER_INITIATED' ? 'User Linked' : 'HIP Linked'} · {formatDateOnly(cc.linkedAt)}
                                                     </span>
                                                 )}
-                                                {cc.metadata?.lastContextNotify?.status && (
+                                                {lastNotify?.status && (
                                                     <span
                                                         className={`abdm-hip-pill ${
-                                                            cc.metadata.lastContextNotify.status === 'ACKNOWLEDGED'
+                                                            lastNotify.status === 'ACKNOWLEDGED'
                                                                 ? 'abdm-hip-pill--green'
-                                                                : cc.metadata.lastContextNotify.status === 'FAILED'
+                                                                : lastNotify.status === 'FAILED'
                                                                     ? 'abdm-hip-pill--red'
                                                                     : 'abdm-hip-pill--amber'
                                                         }`}
                                                         style={{ fontSize: 10.5 }}
                                                     >
-                                                        Notify: {cc.metadata.lastContextNotify.status}
+                                                        Notify: {lastNotify.status === 'PENDING' && cc.notifyStalePending ? 'PENDING (Retry Available)' : lastNotify.status}
+                                                    </span>
+                                                )}
+                                                {lastNotify?.status === 'FAILED' && lastNotify?.error?.message && (
+                                                    <span style={{ fontSize: 11.5, color: '#b91c1c' }}>
+                                                        Notify {lastNotify.error.code ? `[${lastNotify.error.code}] ` : ''}{lastNotify.error.message}
                                                     </span>
                                                 )}
                                                 {cc.linkStatus === 'FAILED' && cc.error?.message && (
                                                     <span style={{ fontSize: 11.5, color: '#b91c1c' }}>
                                                         {cc.error.code ? `${cc.error.code}: ` : ''}{cc.error.message}
+                                                    </span>
+                                                )}
+                                                {cc.linkStatus === 'FAILED' && (
+                                                    <span className="abdm-hip-muted" style={{ fontSize: 11 }}>
+                                                        {cc.maxRetriesReached
+                                                            ? `Max retries reached (${cc.retryCount || 0}/${cc.maxRetries || 5})`
+                                                            : cc.retryAvailable
+                                                                ? 'Retry available'
+                                                                : cc.nextRetryAt
+                                                                    ? `Retry cooldown until ${formatDateTime(cc.nextRetryAt)}`
+                                                                    : null}
                                                     </span>
                                                 )}
                                             </div>
@@ -1054,11 +1089,16 @@ const HipCareContextPanel = ({
                                                     <button
                                                         type="button"
                                                         className="abdm-hip-btn abdm-hip-btn--secondary abdm-hip-btn--sm"
-                                                        disabled={notifyingRef === cc.referenceNumber}
+                                                        disabled={notifyingRef === cc.referenceNumber || isNotifyPending}
+                                                        title={isNotifyPending ? 'Context update notification is awaiting ABDM callback acknowledgement' : undefined}
                                                         onClick={() => handleNotifyUpdate(cc.referenceNumber)}
                                                     >
                                                         <FiBell size={12} />
-                                                        {notifyingRef === cc.referenceNumber ? 'Queuing...' : 'Notify Update'}
+                                                        {notifyingRef === cc.referenceNumber
+                                                            ? 'Queuing...'
+                                                            : isNotifyPending
+                                                                ? 'Notify Pending...'
+                                                                : 'Notify Update'}
                                                     </button>
                                                 )}
                                             </div>
