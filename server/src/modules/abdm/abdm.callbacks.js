@@ -62,7 +62,7 @@ if (String(process.env.ABDM_RATE_LIMIT_STORE_MODULE || process.env.ABDM_REDIS_UR
     getAbdmCallbackLimiter();
 }
 
-const DRIFT_MS = 15 * 60 * 1000;
+const DRIFT_MS = 6 * 60 * 60 * 1000;
 const ALLOWED_CALLBACK_ALGORITHMS = ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'PS256'];
 const JWKS_REFRESH_COOLDOWN_MS = 15 * 1000;
 const JWKS_GLOBAL_MIN_INTERVAL_MS = 2 * 1000;

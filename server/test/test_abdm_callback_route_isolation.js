@@ -342,8 +342,8 @@ async function run() {
                 'Expected console.warn log for 400 REQUEST-ID rejection'
             );
 
-            // Valid timestamp within 15m window (10m old) -> 202
-            const tenMinAgoIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+            // Valid timestamp within 6h window (5h30m IST offset) -> 202
+            const fiveHalfHoursAheadIso = new Date(Date.now() + 330 * 60 * 1000).toISOString();
             const withinDriftRes = await requestJson(
                 baseUrl,
                 'POST',
@@ -351,15 +351,15 @@ async function run() {
                 {
                     Authorization: `Bearer ${validGwJwt}`,
                     'REQUEST-ID': crypto.randomUUID(),
-                    TIMESTAMP: tenMinAgoIso,
+                    TIMESTAMP: fiveHalfHoursAheadIso,
                     'X-HIP-ID': 'IN0810041464',
                 },
                 { response: { requestId: crypto.randomUUID() } }
             );
             assert.strictEqual(withinDriftRes.status, 202);
 
-            // Stale timestamp outside 15m window (20m old) -> 400 + logged
-            const twentyMinAgoIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+            // Stale timestamp outside 6h window (7h old) -> 400 + logged
+            const sevenHoursAgoIso = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString();
             const staleTsRes = await requestJson(
                 baseUrl,
                 'POST',
@@ -367,7 +367,7 @@ async function run() {
                 {
                     Authorization: `Bearer ${validGwJwt}`,
                     'REQUEST-ID': crypto.randomUUID(),
-                    TIMESTAMP: twentyMinAgoIso,
+                    TIMESTAMP: sevenHoursAgoIso,
                     'X-HIP-ID': 'IN0810041464',
                 },
                 { response: { requestId: crypto.randomUUID() } }
