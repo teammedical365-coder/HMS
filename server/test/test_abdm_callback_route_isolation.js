@@ -241,6 +241,165 @@ async function run() {
         );
         assert.strictEqual(badJwtRes.status, 401);
 
+        // 4d. HIE-CM v3 async callback missing TIMESTAMP & REQUEST-ID fallback + 400 logging checks
+        const origConsoleWarn = console.warn;
+        const warnLogs = [];
+        const createdInboxDocs = [];
+        console.warn = (...args) => warnLogs.push(args.map((a) => String(a)).join(' '));
+        AbdmInbox.create = async (doc) => {
+            createdInboxDocs.push(doc);
+            return { _id: new mongoose.Types.ObjectId(), ...doc };
+        };
+        try {
+            // Valid JWT + omitted TIMESTAMP + omitted X-CM-ID on /api/v3/patients/sms/on-notify -> 202
+            const smsCorrId = crypto.randomUUID();
+            const smsNoTsRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/patients/sms/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { response: { requestId: smsCorrId } }
+            );
+            assert.strictEqual(smsNoTsRes.status, 202, `Expected 202 for sms/on-notify without TIMESTAMP, got ${smsNoTsRes.status}: ${JSON.stringify(smsNoTsRes.body)}`);
+
+            // Valid JWT + omitted TIMESTAMP + X-CM-ID present + X-REQUEST-ID fallback on /api/v3/links/context/on-notify -> 202
+            const linkXReqId = crypto.randomUUID();
+            const linkNotifyNoTsRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/links/context/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'X-CM-ID': 'sbx',
+                    'X-REQUEST-ID': linkXReqId,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { status: 'OK' }
+            );
+            assert.strictEqual(linkNotifyNoTsRes.status, 202, `Expected 202 for links/context/on-notify with X-REQUEST-ID, got ${linkNotifyNoTsRes.status}: ${JSON.stringify(linkNotifyNoTsRes.body)}`);
+
+            // Fallbacks: body.resp.requestId, body.hiRequest.transactionId, body.transactionId
+            const respReqId = crypto.randomUUID();
+            const respFallbackRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/links/context/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { resp: { requestId: respReqId } }
+            );
+            assert.strictEqual(respFallbackRes.status, 202);
+
+            const hiReqTxRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/health-information/cm/on-request',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'X-HIU-ID': 'IN0810041464',
+                },
+                { hiRequest: { transactionId: 'tx-hi-req-fallback' } }
+            );
+            assert.strictEqual(hiReqTxRes.status, 202);
+
+            const topTxRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/links/context/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { transactionId: 'tx-top-fallback' }
+            );
+            assert.strictEqual(topTxRes.status, 202);
+
+            assert.deepStrictEqual(
+                createdInboxDocs.slice(-5).map((d) => d.requestId),
+                [smsCorrId, linkXReqId, respReqId, 'tx-hi-req-fallback', 'tx-top-fallback']
+            );
+
+            // Missing all correlation IDs -> 400 and logged via deny()
+            const missingReqIdRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/links/context/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'X-CM-ID': 'sbx',
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { status: 'OK' }
+            );
+            assert.strictEqual(missingReqIdRes.status, 400);
+            assert.ok(
+                warnLogs.some((l) => l.includes('status=400') && l.includes('REQUEST-ID header is required')),
+                'Expected console.warn log for 400 REQUEST-ID rejection'
+            );
+
+            // Valid timestamp within 15m window (10m old) -> 202
+            const tenMinAgoIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+            const withinDriftRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/patients/sms/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'REQUEST-ID': crypto.randomUUID(),
+                    TIMESTAMP: tenMinAgoIso,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { response: { requestId: crypto.randomUUID() } }
+            );
+            assert.strictEqual(withinDriftRes.status, 202);
+
+            // Stale timestamp outside 15m window (20m old) -> 400 + logged
+            const twentyMinAgoIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+            const staleTsRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/api/v3/patients/sms/on-notify',
+                {
+                    Authorization: `Bearer ${validGwJwt}`,
+                    'REQUEST-ID': crypto.randomUUID(),
+                    TIMESTAMP: twentyMinAgoIso,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                { response: { requestId: crypto.randomUUID() } }
+            );
+            assert.strictEqual(staleTsRes.status, 400);
+            assert.ok(
+                warnLogs.some((l) => l.includes('status=400') && l.includes('Callback timestamp outside allowed window')),
+                'Expected console.warn log for 400 stale timestamp rejection'
+            );
+
+            // Non-exempt unsigned callback (jwtVerified=false, allowOmittedCmHeader=false) without TIMESTAMP -> still 400
+            abdmConfig.callbackPublicKey = '';
+            abdmConfig.allowUnsignedCallbacks = true;
+            const nonExemptNoTsRes = await requestJson(
+                baseUrl,
+                'POST',
+                '/v3/consent/hip/notify',
+                {
+                    'X-CM-ID': 'sbx',
+                    'REQUEST-ID': crypto.randomUUID(),
+                },
+                { notification: {} }
+            );
+            assert.strictEqual(nonExemptNoTsRes.status, 400);
+            assert.strictEqual(nonExemptNoTsRes.body.error.message, 'Missing mandatory callback timestamp');
+        } finally {
+            console.warn = origConsoleWarn;
+            abdmConfig.callbackPublicKey = publicKey;
+            abdmConfig.allowUnsignedCallbacks = false;
+            AbdmInbox.create = origInboxCreate;
+        }
+
         // 5. Downstream inbox dispatch verification for cm/on-request, link/on-carecontext, link/context/on-notify
         assert.strictEqual(m3Config.callbackSuffixPatterns.onHealthInfoHiuRequest.test('/api/v3/health-information/cm/on-request'), true);
 

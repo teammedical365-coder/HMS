@@ -98,7 +98,7 @@ function recordCallbackStat(type, { status = null, path = null, requestId = null
 
 const deny = (res, status, message, meta = {}) => {
     recordCallbackStat('REJECTED', { status, path: meta.path, requestId: meta.requestId, reason: message });
-    if (status === 401 || status === 503) {
+    if (status === 400 || status === 401 || status === 503) {
         console.warn(`[ABDM] callback rejected status=${status} path=${meta.path || '-'} reason=${message}`);
     }
     const errBody = {
@@ -262,7 +262,10 @@ async function verifySignature(token) {
 }
 
 async function verifyAbdmCallback(req, res, next) {
-    const reqMeta = { path: req.path, requestId: req.get('REQUEST-ID') || null };
+    const reqMeta = {
+        path: req.path,
+        requestId: req.get('REQUEST-ID') || req.get('X-REQUEST-ID') || (req.body && req.body.requestId) || null,
+    };
     try {
         if (!config.isConfigured()) return deny(res, 503, 'ABDM is not configured on this server', reqMeta);
 
@@ -310,11 +313,13 @@ async function verifyAbdmCallback(req, res, next) {
 
         const auth = String(req.get('Authorization') || '');
         const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        let jwtVerified = false;
 
         if (hasVerificationKey) {
             if (!token) return deny(res, 401, 'Missing bearer token', reqMeta);
             try {
                 const verified = await verifySignature(token);
+                jwtVerified = true;
                 req.abdmJwtPayload = {
                     sub: verified.payload.sub || null,
                     iss: verified.payload.iss || null,
@@ -346,10 +351,15 @@ async function verifyAbdmCallback(req, res, next) {
         }
 
         const rawTimestamp = req.get('TIMESTAMP') || (body && body.timestamp);
-        if (!rawTimestamp) return deny(res, 400, 'Missing mandatory callback timestamp', reqMeta);
-        const ts = Date.parse(rawTimestamp);
-        if (Number.isNaN(ts)) return deny(res, 400, 'Invalid callback timestamp format', reqMeta);
-        if (Math.abs(Date.now() - ts) > DRIFT_MS) return deny(res, 400, 'Callback timestamp outside allowed window', reqMeta);
+        if (!rawTimestamp || String(rawTimestamp).trim() === '') {
+            if (!jwtVerified && !allowOmittedCmHeader) {
+                return deny(res, 400, 'Missing mandatory callback timestamp', reqMeta);
+            }
+        } else {
+            const ts = Date.parse(rawTimestamp);
+            if (Number.isNaN(ts)) return deny(res, 400, 'Invalid callback timestamp format', reqMeta);
+            if (Math.abs(Date.now() - ts) > DRIFT_MS) return deny(res, 400, 'Callback timestamp outside allowed window', reqMeta);
+        }
 
         return next();
     } catch (err) {
@@ -359,7 +369,17 @@ async function verifyAbdmCallback(req, res, next) {
 }
 
 async function abdmCallbackHandler(req, res) {
-    const requestId = String(req.get('REQUEST-ID') || (req.body && req.body.requestId) || '').trim();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const requestId = String(
+        req.get('REQUEST-ID') ||
+        req.get('X-REQUEST-ID') ||
+        body.requestId ||
+        (body.response && body.response.requestId) ||
+        (body.resp && body.resp.requestId) ||
+        (body.hiRequest && body.hiRequest.transactionId) ||
+        body.transactionId ||
+        ''
+    ).trim();
     if (!requestId) return deny(res, 400, 'REQUEST-ID header is required', { path: req.path });
 
     const hipId = String(req.get('X-HIP-ID') || (req.body && (req.body.hipId || (req.body.hip && req.body.hip.id) || (req.body.metaData && req.body.metaData.hipId))) || '').trim() || null;
