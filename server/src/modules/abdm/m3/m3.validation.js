@@ -119,9 +119,25 @@ const M3_CLINICAL_PRACTITIONER_COMPACTS = new Set([
     'maternitynurse',
 ]);
 
+// Assistants and Receptionists are denied by default and may access HIU ONLY when explicitly granted an ABDM HIU custom permission
+const M3_ASSISTANT_ASSISTED_COMPACTS = new Set([
+    'doctorassistant',
+    'assistant',
+    'clinicalassistant',
+]);
+
+const M3_RECEPTION_ASSISTED_COMPACTS = new Set([
+    'reception',
+    'receptionist',
+    'frontdesk',
+]);
+
 const M3_ADMIN_GOVERNANCE_COMPACTS = new Set([
     'hospitaladmin',
+    'hospitaladministrator',
     'clinicadmin',
+    'clinicadministrator',
+    'facilityadmin',
 ]);
 
 // Retained alias covering practitioners + governance admins for policy reporting
@@ -994,9 +1010,18 @@ function validateReceiptNotification(payload) {
     };
 }
 
+function extractTenantHospitalId(rawHospitalId) {
+    if (!rawHospitalId) return '';
+    if (typeof rawHospitalId === 'object') {
+        const inner = rawHospitalId._id || rawHospitalId.id || '';
+        return trimStr(inner);
+    }
+    return trimStr(rawHospitalId);
+}
+
 function resolveNormalizedRole(user) {
     if (!user) return '';
-    return String((user._roleData && user._roleData.name) || user.role || '')
+    return String((user._roleData && user._roleData.name) || user.roleName || user.role || '')
         .toLowerCase()
         .trim()
         .replace(/\s+/g, ' ');
@@ -1005,8 +1030,8 @@ function resolveNormalizedRole(user) {
 function isPlatformAdmin(user) {
     if (!user) return false;
     if (user.isPacificDemo || user.isDemoAccount) return false;
-    if (user.hospitalId) return false;
-    if (user._roleData && user._roleData.hospitalId) return false;
+    if (extractTenantHospitalId(user.hospitalId)) return false;
+    if (user._roleData && extractTenantHospitalId(user._roleData.hospitalId)) return false;
     const role = resolveNormalizedRole(user);
     return role === 'superadmin' || role === 'centraladmin';
 }
@@ -1028,7 +1053,7 @@ function evaluateM3Access(
     if (!user) {
         return { allowed: false, code: 401, reason: 'Authentication required' };
     }
-    if (user.isPacificDemo || user.isDemoAccount) {
+    if (user.isDemoAccount && !user.isPacificDemo) {
         return { allowed: false, code: 403, reason: 'Demo accounts are denied M3 HIU access' };
     }
 
@@ -1038,13 +1063,20 @@ function evaluateM3Access(
     const roleCompact = role.replace(/[\s_&-]+/g, '');
     const perms = (user._roleData && Array.isArray(user._roleData.permissions))
         ? user._roleData.permissions
-        : [];
+        : (Array.isArray(user.permissions) ? user.permissions : []);
+    const userHospitalId = extractTenantHospitalId(user.hospitalId);
+    const normalizedTargetHospitalId = extractTenantHospitalId(targetHospitalId);
+    const roleDataHospitalId = extractTenantHospitalId(user._roleData && user._roleData.hospitalId);
 
     if (isPlatformAdmin(user)) {
-        if (isDecryptAction && !targetHospitalId) {
-            return { allowed: false, code: 403, reason: 'Platform admins cannot decrypt patient FHIR data without explicit tenant target' };
+        if (normalizedAction === 'READINESS' || normalizedAction === 'ADMIN_PURGE') {
+            return { allowed: true, actorKind: 'PLATFORM_ADMIN', role, roleCompact };
         }
-        return { allowed: true, actorKind: 'PLATFORM_ADMIN', role, roleCompact };
+        return {
+            allowed: false,
+            code: 403,
+            reason: 'Super Admin manages platform readiness and configuration only; patient HIU workflows require Hospital Admin or Doctor within a facility tenant',
+        };
     }
 
     if (role === 'superadmin' || role === 'centraladmin') {
@@ -1052,7 +1084,7 @@ function evaluateM3Access(
     }
 
     if (roleCompact === 'patient') {
-        if ((normalizedAction === 'VIEW_SUMMARY' || isDecryptAction) && user.hospitalId) {
+        if ((normalizedAction === 'VIEW_SUMMARY' || isDecryptAction) && userHospitalId) {
             if (!hasPatientLevelAccess) {
                 return { allowed: false, code: 403, reason: 'Patient can only access their own linked ABDM records' };
             }
@@ -1061,25 +1093,86 @@ function evaluateM3Access(
         return { allowed: false, code: 403, reason: 'Patients cannot perform provider HIU actions' };
     }
 
-    if (M3_DENIED_ROLE_COMPACTS.has(roleCompact)) {
+    const isAssistantAssistedRole = M3_ASSISTANT_ASSISTED_COMPACTS.has(roleCompact);
+    const isReceptionAssistedRole = M3_RECEPTION_ASSISTED_COMPACTS.has(roleCompact);
+    if (M3_DENIED_ROLE_COMPACTS.has(roleCompact) && !isAssistantAssistedRole && !isReceptionAssistedRole) {
         return { allowed: false, code: 403, reason: 'Access denied: excluded non-clinical department role' };
     }
 
-    if (!user.hospitalId) {
+    if (!userHospitalId) {
         return { allowed: false, code: 403, reason: 'Hospital or clinic context is required' };
     }
-    if (targetHospitalId && String(targetHospitalId) !== String(user.hospitalId)) {
+    if (normalizedTargetHospitalId && normalizedTargetHospitalId !== userHospitalId) {
         return { allowed: false, code: 403, reason: 'Cross-tenant hospital access denied' };
     }
-    if (user._roleData && user._roleData.hospitalId && String(user._roleData.hospitalId) !== String(user.hospitalId)) {
+    if (roleDataHospitalId && roleDataHospitalId !== userHospitalId) {
         return { allowed: false, code: 403, reason: 'Role tenant mismatch' };
     }
 
+    const assistantExplicitPerms = {
+        INITIATE: ['abdm_hiu_initiate', 'abdm_hiu_manage', 'abdm_manage'],
+        VIEW_SUMMARY: ['abdm_hiu_view', 'abdm_hiu_initiate', 'abdm_hiu_decrypt', 'abdm_hiu_manage', 'abdm_manage'],
+        DECRYPT_FHIR: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+        VIEW_RECORDS: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+        ADMIN_PURGE: [],
+        READINESS: [],
+    };
+    const receptionExplicitPerms = {
+        INITIATE: ['abdm_hiu_initiate', 'abdm_hiu_manage', 'abdm_manage'],
+        VIEW_SUMMARY: ['abdm_hiu_view', 'abdm_hiu_initiate', 'abdm_hiu_decrypt', 'abdm_hiu_manage', 'abdm_manage'],
+        DECRYPT_FHIR: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+        VIEW_RECORDS: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+        ADMIN_PURGE: [],
+        READINESS: ['abdm_hiu_manage', 'abdm_manage'],
+    };
+    if (isAssistantAssistedRole) {
+        const allowedAssistantPerms = assistantExplicitPerms[normalizedAction] || [];
+        const hasAssistantPerm = Boolean(user._roleData && allowedAssistantPerms.some((p) => perms.includes(p)));
+        if (!hasAssistantPerm) {
+            return {
+                allowed: false,
+                code: 403,
+                reason: 'Access denied: doctor assistant requires explicit ABDM HIU custom permission',
+            };
+        }
+        if (!hasPatientLevelAccess) {
+            return {
+                allowed: false,
+                code: 403,
+                reason: 'Access denied: missing patient-level assignment for HIU operation',
+            };
+        }
+        return { allowed: true, actorKind: 'CLINICAL_PRACTITIONER', role, roleCompact };
+    }
+    if (isReceptionAssistedRole) {
+        const allowedReceptionPerms = receptionExplicitPerms[normalizedAction] || [];
+        const hasReceptionPerm = Boolean(user._roleData && allowedReceptionPerms.some((p) => perms.includes(p)));
+        if (!hasReceptionPerm) {
+            return {
+                allowed: false,
+                code: 403,
+                reason: 'Access denied: reception role requires explicit ABDM HIU custom permission',
+            };
+        }
+        return {
+            allowed: true,
+            actorKind: normalizedAction === 'READINESS' ? 'HOSPITAL_ADMIN' : 'CLINICAL_PRACTITIONER',
+            role,
+            roleCompact,
+        };
+    }
+
     const isClinicalPractitioner = M3_CLINICAL_PRACTITIONER_COMPACTS.has(roleCompact);
-    const isHospitalAdmin = M3_ADMIN_GOVERNANCE_COMPACTS.has(roleCompact) ||
-        (roleCompact === 'admin' && (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats')));
+    const isHospitalAdmin = M3_ADMIN_GOVERNANCE_COMPACTS.has(roleCompact) || (
+        roleCompact === 'admin' &&
+        (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats') || perms.includes('*'))
+    );
     const requiredCustomPerms = M3_CUSTOM_PERMISSIONS[normalizedAction] || M3_CUSTOM_PERMISSIONS.DECRYPT_FHIR;
-    const hasCustomPerm = Boolean(user._roleData && requiredCustomPerms.some((p) => perms.includes(p)));
+    const hasRolePermsSource = Boolean(
+        (user._roleData && Array.isArray(user._roleData.permissions)) ||
+        Array.isArray(user.permissions)
+    );
+    const hasCustomPerm = Boolean(hasRolePermsSource && requiredCustomPerms.some((p) => perms.includes(p)));
 
     // Only authorized clinical practitioners (with patient-level access) or explicit clinical-permission roles may decrypt external FHIR
     if (isDecryptAction) {
@@ -1526,4 +1619,5 @@ module.exports = {
     evaluateM3Access,
     isPlatformAdmin,
     resolveNormalizedRole,
+    extractTenantHospitalId,
 };

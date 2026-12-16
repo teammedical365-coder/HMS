@@ -157,15 +157,16 @@ const statusBadgeClass = (status) => {
  */
 const AbdmHiuDashboard = ({
     patient = null,
+    patientId = '',
     compact = false,
-    hospitalIdOverride = '',
-    selectedFacilityMeta = null,
     portalContext = 'auto',
+    clinicalPatientOnly = false,
     authUser = null,
 }) => {
+    const hospitalIdOverride = '';
     const resolvedAuthContext = portalContext === 'patient'
         ? 'patient'
-        : (portalContext === 'staff' ? 'staff' : 'auto');
+        : (['staff', 'hospitaladmin', 'doctor'].includes(portalContext) ? 'staff' : 'auto');
     const currentUser = useMemo(() => {
         if (authUser && typeof authUser === 'object') {
             return resolvedAuthContext === 'patient'
@@ -192,11 +193,12 @@ const AbdmHiuDashboard = ({
 
     const effectivePatientId = useMemo(() => {
         if (patient?._id) return String(patient._id);
+        if (patientId && OBJECT_ID_REGEX.test(String(patientId).trim())) return String(patientId).trim();
         if (isPatientRole) {
             return String(currentUser?.linkedPatientProfileId || currentUser?._id || currentUser?.id || '');
         }
         return '';
-    }, [patient, isPatientRole, currentUser]);
+    }, [patient, patientId, isPatientRole, currentUser]);
 
     const missingSelfPatientLink = isPatientRole && !effectivePatientId;
 
@@ -205,13 +207,14 @@ const AbdmHiuDashboard = ({
         if (effectivePatientId) params.patientId = effectivePatientId;
         if (hospitalIdOverride) params.hospitalId = hospitalIdOverride;
         return params;
-    }, [effectivePatientId, hospitalIdOverride]);
+    }, [effectivePatientId]);
 
     const [activeTab, setActiveTab] = useState('overview');
     const [loading, setLoading] = useState(false);
     const [actionBusy, setActionBusy] = useState(false);
     const [errorMsg, setErrorMsg] = useState('');
     const [fideliusBlockedByServer, setFideliusBlockedByServer] = useState(false);
+    const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
 
     const [pickedPatient, setPickedPatient] = useState(null);
     const activePatientContext = patient?._id ? patient : pickedPatient;
@@ -334,7 +337,7 @@ const AbdmHiuDashboard = ({
                 ? resolvedAbha
                 : (resolvedAbha || prev.patientAbhaAddress),
         }));
-    }, [patient, effectivePatientId, hospitalIdOverride]);
+    }, [patient, effectivePatientId]);
 
     const artefactByConsentId = useMemo(() => {
         const m = new Map();
@@ -403,7 +406,7 @@ const AbdmHiuDashboard = ({
         } finally {
             setOverviewLoading(false);
         }
-    }, [canView, missingSelfPatientLink, hospitalIdOverride, roleProfile.isPlatformAdmin, queryBaseParams, apiRequestOptions, isM3DisabledError]);
+    }, [canView, missingSelfPatientLink, roleProfile.isPlatformAdmin, queryBaseParams, apiRequestOptions, isM3DisabledError]);
 
     const handleChangeDateRangeFilter = (nextRange) => {
         setDateRangeFilter(nextRange);
@@ -415,30 +418,7 @@ const AbdmHiuDashboard = ({
 
     const loadAllData = useCallback(async () => {
         if (!canView || missingSelfPatientLink) return;
-        const trimmedOverride = String(hospitalIdOverride || '').trim();
-        if (trimmedOverride && !OBJECT_ID_REGEX.test(trimmedOverride)) {
-            setErrorMsg('Invalid Hospital ID format: select a valid facility from the directory.');
-            return;
-        }
         const reqId = ++activeLoadIdRef.current;
-
-        if (roleProfile.isPlatformAdmin && !OBJECT_ID_REGEX.test(trimmedOverride)) {
-            setLoading(true);
-            setErrorMsg('');
-            try {
-                const statusRes = typeof abdmM3API.getStatus === 'function'
-                    ? await abdmM3API.getStatus({}, apiRequestOptions).catch(() => null)
-                    : null;
-                if (reqId !== activeLoadIdRef.current) return;
-                if (statusRes?.success && statusRes?.data) {
-                    setM3Status(statusRes.data);
-                    setM3DisabledInfo(statusRes.data.runtimeActive === false ? statusRes.data : null);
-                }
-            } finally {
-                if (reqId === activeLoadIdRef.current) setLoading(false);
-            }
-            return;
-        }
 
         setLoading(true);
         setErrorMsg('');
@@ -600,9 +580,10 @@ const AbdmHiuDashboard = ({
         } finally {
             if (reqId === activeLoadIdRef.current) {
                 setLoading(false);
+                setLastUpdatedAt(new Date());
             }
         }
-    }, [canView, missingSelfPatientLink, roleProfile.isPlatformAdmin, hospitalIdOverride, canInspectAudit, queryBaseParams, apiRequestOptions, loadOverviewStats, isM3DisabledError]);
+    }, [canView, missingSelfPatientLink, canInspectAudit, queryBaseParams, apiRequestOptions, loadOverviewStats, isM3DisabledError]);
 
     // Immediately purge open decrypted clinical content if refreshed records/artefacts reveal revocation, expiry, or record removal
     useEffect(() => {
@@ -657,7 +638,7 @@ const AbdmHiuDashboard = ({
         setHiPage(1);
         setRecordPage(1);
         setAuditPage(1);
-    }, [effectivePatientId, hospitalIdOverride]);
+    }, [effectivePatientId]);
 
     useEffect(() => {
         loadAllData();
@@ -1356,7 +1337,7 @@ const AbdmHiuDashboard = ({
         roleProfile.isPlatformAdmin && !OBJECT_ID_REGEX.test(String(hospitalIdOverride || '').trim())
     );
     const isM3Disabled = Boolean(m3DisabledInfo && m3DisabledInfo.runtimeActive === false);
-    const resolvedFacility = selectedFacilityMeta || m3Status?.facility || readiness?.facility || null;
+    const resolvedFacility = m3Status?.facility || readiness?.facility || null;
 
     return (
         <section className={`abdm-m3-wrap ${compact ? 'compact' : ''}`} data-testid="abdm-hiu-dashboard">
@@ -1419,8 +1400,19 @@ const AbdmHiuDashboard = ({
                     <span>
                         <strong>Active Facility Context:</strong> {resolvedFacility.name} ({String(resolvedFacility.facilityType || 'hospital').toUpperCase()}) •{' '}
                         HIP ID: <span className="abdm-m3-mono">{resolvedFacility.hipId || 'Not Registered'}</span> •{' '}
-                        HIU ID: <span className="abdm-m3-mono">{resolvedFacility.hiuId || (m3Status?.hiuIdConfigured ? `Platform (${m3Status.hiuIdSource})` : 'Not Configured')}</span> •{' '}
-                        Registration: <strong>{resolvedFacility.registrationStatus || (resolvedFacility.abdmEnabled ? 'REGISTERED' : 'NOT_REGISTERED')}</strong>
+                        HIU ID: <span className="abdm-m3-mono">{resolvedFacility.hiuId || (m3Status?.hiuIdConfigured ? `Configured (${m3Status.hiuIdSource})` : 'Not Configured')}</span> •{' '}
+                        Registration: <strong>{resolvedFacility.registrationStatus || (resolvedFacility.abdmEnabled ? 'REGISTERED' : 'NOT_REGISTERED')}</strong> •{' '}
+                        Last Updated: <strong>{lastUpdatedAt ? formatDateTime(lastUpdatedAt) : 'Syncing...'}</strong>
+                    </span>
+                </div>
+            )}
+
+            {resolvedFacility && !isPatientRole && !isM3Disabled && !resolvedFacility.hiuId && !m3Status?.hiuIdConfigured && (
+                <div className="abdm-m3-banner abdm-m3-banner-warn" data-testid="abdm-hiu-missing-id-warning">
+                    <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
+                    <span>
+                        <strong>Facility HIU Configuration Warning:</strong> HIU ID is not configured for{' '}
+                        <strong>{resolvedFacility.name}</strong>. Please ask your Super Admin to map and verify this facility&apos;s HIU ID in Operational Readiness before initiating live ABDM consent requests.
                     </span>
                 </div>
             )}
@@ -1509,9 +1501,19 @@ const AbdmHiuDashboard = ({
             )}
 
             {errorMsg && (
-                <div className="abdm-m3-banner abdm-m3-banner-error">
-                    <FiAlertTriangle style={{ marginTop: 2, flexShrink: 0 }} />
-                    <span>{errorMsg}</span>
+                <div className="abdm-m3-banner abdm-m3-banner-error" data-testid="abdm-hiu-error-banner" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <FiAlertTriangle style={{ flexShrink: 0 }} />
+                        <span>{errorMsg}</span>
+                    </div>
+                    <button
+                        type="button"
+                        className="abdm-m3-btn abdm-m3-btn-secondary abdm-m3-btn-sm"
+                        onClick={loadAllData}
+                        disabled={loading}
+                    >
+                        <FiRefreshCw /> Retry
+                    </button>
                 </div>
             )}
 
@@ -1528,13 +1530,13 @@ const AbdmHiuDashboard = ({
                     ...(showOperationalTabs ? [
                         { id: 'overview', label: 'Overview', group: 'Workspace', icon: <FiGrid /> },
                         { id: 'consents', label: 'Consent Management', count: consents.length, group: 'Workspace', icon: <FiFileText /> },
-                        ...(!isPatientRole ? [{ id: 'patients', label: 'Patient Search', group: 'Workspace', icon: <FiUsers /> }] : []),
+                        ...(!isPatientRole && !clinicalPatientOnly ? [{ id: 'patients', label: 'Patient Search', group: 'Workspace', icon: <FiUsers /> }] : []),
                         { id: 'health-info', label: 'Health Info Requests', count: hiRequests.length, group: 'Clinical Exchange', icon: <FiActivity /> },
                         { id: 'records', label: 'Received Records', count: records.length, group: 'Clinical Exchange', icon: <FiFolder /> },
                         { id: 'viewer', label: 'Health Info Viewer', group: 'Clinical Exchange', icon: <FiEye /> },
-                        { id: 'monitoring', label: 'Data Exchange Monitor', group: 'Operations', icon: <FiServer /> },
+                        { id: 'monitoring', label: clinicalPatientOnly ? 'Transfer Monitor' : 'Data Exchange Monitor', group: 'Operations', icon: <FiServer /> },
                     ] : []),
-                    ...(canInspectAudit ? [
+                    ...(canInspectAudit && !clinicalPatientOnly ? [
                         ...(showOperationalTabs ? [{ id: 'audit', label: 'Audit & Readiness', count: auditEvents.length, group: 'Operations', icon: <FiList /> }] : []),
                         { id: 'config', label: 'Configuration', group: 'Operations', icon: <FiSettings /> },
                     ] : []),

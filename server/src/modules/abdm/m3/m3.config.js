@@ -135,7 +135,7 @@ const m3Config = {
         onConsentStatus: /\/(?:hiu\/)?consent\/(?:v3\/)?request\/(?:hiu\/)?on-status$/i,
         onConsentHiuNotify: /\/consent\/(?:v3\/)?(?:request\/)?hiu\/notify$|\/hiu\/consent\/(?:v3\/)?(?:request\/)?notify$/i,
         onConsentFetch: /\/(?:hiu\/)?consent\/(?:v3\/)?(?:hiu\/)?on-fetch$/i,
-        onHealthInfoHiuRequest: /\/(?:hiu\/)?(?:data-flow\/(?:v3\/)?)?health-information\/hiu\/on-request$|\/hiu\/(?:data-flow\/(?:v3\/)?)?health-information\/on-request$/i,
+        onHealthInfoHiuRequest: /\/(?:hiu\/)?(?:data-flow\/(?:v3\/)?)?health-information\/(?:cm|hiu)\/on-request$|\/hiu\/(?:data-flow\/(?:v3\/)?)?health-information\/on-request$/i,
     },
 };
 

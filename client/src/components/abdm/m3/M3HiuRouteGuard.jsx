@@ -13,7 +13,9 @@ const M3HiuRouteGuard = ({ children }) => {
     const navigate = useNavigate();
     const { user, token } = useAuth();
     const activeToken = token || (typeof localStorage !== 'undefined' ? (localStorage.getItem('token') || localStorage.getItem('superadmin_token')) : null);
-    const activeUser = (user && Object.keys(user).length > 0) ? user : getCurrentAuthUser();
+    const activeUser = (user && Object.keys(user).length > 0)
+        ? user
+        : (getCurrentAuthUser({ context: 'staff' }) || getCurrentAuthUser());
 
     if (!activeToken || !activeUser) {
         return <Navigate to="/login" replace />;
@@ -22,10 +24,13 @@ const M3HiuRouteGuard = ({ children }) => {
     const authorized = canAccessM3HiuStaffRoute(activeUser);
     if (!authorized) {
         const profile = getM3UserRoleProfile(activeUser);
-        const fallbackPath = activeUser.dashboardPath ||
-            (profile.isPatient ? '/patient/dashboard' : '/my-dashboard');
+        const fallbackPath = profile.isPlatformAdmin
+            ? '/supremeadmin?tab=abdm-readiness'
+            : (activeUser.dashboardPath || (profile.isPatient ? '/patient/dashboard' : '/my-dashboard'));
         let reason = 'Your current department role or permission set does not authorize access to the ABDM M3 HIU clinical workspace.';
-        if (profile.isDemo) {
+        if (profile.isPlatformAdmin) {
+            reason = 'Super Admin manages platform readiness, facility HIP/HIU mapping, and global monitoring only. Patient-level HIU operations are handled by each facility\'s Hospital Admin and Doctors.';
+        } else if (profile.isDemo && !activeUser?.isPacificDemo) {
             reason = 'Demo mode accounts are strictly restricted from ABDM HIE-CM v3 HIU endpoints and clinical health information retrieval.';
         } else if (profile.isPatient) {
             reason = 'Patients may inspect only their own retrieved external records from Patient Dashboard → Medical Records.';

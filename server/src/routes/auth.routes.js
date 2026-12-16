@@ -279,7 +279,8 @@ router.post('/login', loginLimiter, async (req, res) => {
 
     // Verify the role exists in the DB (handle both ObjectId and legacy string)
     let roleData = null;
-    if (user.role === 'hospitaladmin') {
+    const normalizedStrRole = typeof user.role === 'string' ? user.role.toLowerCase().trim().replace(/[\s_-]+/g, '') : '';
+    if (user.role === 'hospitaladmin' || normalizedStrRole === 'hospitaladmin') {
       roleData = {
           name: 'hospitaladmin',
           permissions: ['admin_manage_roles', 'admin_view_stats'],

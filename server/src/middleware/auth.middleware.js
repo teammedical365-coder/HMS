@@ -224,11 +224,12 @@ exports.verifyToken = async (req, res, next) => {
         // Populate the role data
         let roleData = null;
         const specialRoles = ['superadmin', 'centraladmin', 'hospitaladmin'];
+        const rawRoleStr = typeof user.role === 'string' ? user.role.toLowerCase().trim().replace(/[\s_-]+/g, '') : '';
 
-        if (specialRoles.includes(user.role)) {
+        if (specialRoles.includes(user.role) || rawRoleStr === 'hospitaladmin') {
             const isCentral = user.role === 'centraladmin' || user.role === 'superadmin';
             roleData = {
-                name: user.role,
+                name: isCentral ? user.role : 'hospitaladmin',
                 permissions: isCentral ? ['*'] : ['admin_manage_roles', 'admin_view_stats'],
                 dashboardPath: isCentral ? '/supremeadmin' : '/hospitaladmin',
                 navLinks: [],
@@ -312,7 +313,7 @@ exports.verifyToken = async (req, res, next) => {
         }
         if (isPacificDemo) {
             req.user.isPacificDemo = true;
-            req.user.isDemoAccount = true;
+            req.user.isDemoAccount = Boolean(user.isDemoAccount);
             req.user.demoRoleKey = user.demoRoleKey || decoded.demoRoleKey || null;
             req.isPacificDemo = true;
         }

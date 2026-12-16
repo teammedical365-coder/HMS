@@ -7,17 +7,17 @@ const defaultDataFlowService = require('./hipDataFlow.service');
 const PHASE_2_ROUTES = Object.freeze([
     {
         name: 'onGenerateToken',
-        pattern: /\/(?:hip\/v3\/links\/link\/token|token\/on-generate-token)$/i,
+        pattern: /\/(?:hip\/v3\/links?\/link\/token|token\/on-generate-token)$/i,
         phase: 2,
     },
     {
         name: 'onCareContextLinked',
-        pattern: /\/on[-_]carecontext$/i,
+        pattern: /\/(?:links?\/)?on[-_]carecontext$/i,
         phase: 2,
     },
     {
         name: 'onContextNotify',
-        pattern: /\/links\/context\/on-notify$/i,
+        pattern: /\/links?\/context\/on-notify$/i,
         phase: 2,
     },
     {
@@ -27,17 +27,17 @@ const PHASE_2_ROUTES = Object.freeze([
     },
     {
         name: 'discover',
-        pattern: /\/patient\/care-context\/discover$/i,
+        pattern: /\/(?:patient\/care-context\/|user-initiated-linking\/(?:v3\/)?)discover$/i,
         phase: 2,
     },
     {
         name: 'linkInit',
-        pattern: /\/link\/care-context\/init$/i,
+        pattern: /\/(?:link\/care-context\/|user-initiated-linking\/(?:v3\/)?)init$/i,
         phase: 2,
     },
     {
         name: 'linkConfirm',
-        pattern: /\/link\/care-context\/confirm$/i,
+        pattern: /\/(?:link\/care-context\/|user-initiated-linking\/(?:v3\/)?)confirm$/i,
         phase: 2,
     },
 ]);

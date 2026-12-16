@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
 import { clinicAPI, uploadAPI, medicineAPI } from '../../utils/api';
+import { useAuth } from '../../store/hooks';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import './ClinicDashboard.css';
@@ -17,6 +18,7 @@ import {
     canAccessHipForUser,
     canAccessM3HiuSummary,
     canInspectM3Readiness,
+    getStaffAuthUser,
     safeReadStorageJson,
 } from '../../utils/abdmAccess';
 import { AbdmHipDashboard } from '../../components/abdm/hip';
@@ -525,6 +527,7 @@ const MODES = [
     { id: 'pharmacy', icon: '💊', label: 'Pharmacy', color: '#f97316', bg: '#fff7ed' },
     { id: 'billing', icon: '💰', label: 'Billing', color: '#f59e0b', bg: '#fffbeb' },
     { id: 'plans', icon: '📅', label: 'Treatment Plans', color: '#0891b2', bg: '#ecfeff' },
+    { id: 'abdm-hiu', icon: '🔐', label: 'ABDM → HIU / Health Information', color: '#1d4ed8', bg: '#eff6ff' },
     { id: 'abdm', icon: '🛡️', label: 'ABDM / Scan & Share', color: '#0284c7', bg: '#e0f2fe' },
 ];
 
@@ -533,14 +536,33 @@ const MODES = [
 // ─────────────────────────────────────────────
 const ClinicDashboard = () => {
     const navigate = useNavigate();
-    const currentUser = safeReadStorageJson('user', {});
+    const location = useLocation();
+    const { user: reduxAuthUser } = useAuth();
+    const storedStaffUser = getStaffAuthUser();
+    const currentUser = useMemo(
+        () => (reduxAuthUser && Object.keys(reduxAuthUser).length > 0 ? reduxAuthUser : (storedStaffUser || {})),
+        [reduxAuthUser, storedStaffUser]
+    );
     const getInitialMode = () => {
+        const sp = new URLSearchParams(window.location.search);
+        const qMode = sp.get('mode') || sp.get('tab');
+        if (qMode === 'abdm-hiu' && canAccessM3HiuSummary(currentUser)) return 'abdm-hiu';
+        if (qMode === 'abdm') return 'abdm';
         const role = (currentUser?.role || '').toLowerCase();
         if (role === 'doctor' || role === 'clinic doctor') return 'doctor';
         if (role === 'reception' || role === 'receptionist') return 'reception';
         return 'overview';
     };
     const [mode, setMode] = useState(getInitialMode());
+    useEffect(() => {
+        const sp = new URLSearchParams(location.search);
+        const qMode = sp.get('mode') || sp.get('tab');
+        if (qMode === 'abdm-hiu' && canAccessM3HiuSummary(currentUser)) {
+            setMode('abdm-hiu');
+        } else if (qMode === 'abdm') {
+            setMode('abdm');
+        }
+    }, [location.search, currentUser]);
     const [preselectedPatient, setPreselectedPatient] = useState(null);
     const [pendingDownload, setPendingDownload] = useState(null);
 
@@ -568,7 +590,8 @@ const ClinicDashboard = () => {
     const canHip = canAccessHipForUser(currentUser);
     const canHiu = canAccessM3HiuSummary(currentUser);
     const canReadiness = canInspectM3Readiness(currentUser);
-    const canShowAbdmTab = canAbha || canHip || canHiu || canReadiness;
+    const canShowAbdmTab = canAbha || canHip || canReadiness;
+    const canShowAbdmHiuTab = canHiu;
 
     return (
         <div className="clinic-dashboard">
@@ -578,9 +601,10 @@ const ClinicDashboard = () => {
                     <div className="switcher-label">Mode:</div>
                     <div className="switcher-buttons">
                         {MODES.filter(m => {
+                            if (m.id === 'abdm-hiu' && !canShowAbdmHiuTab) return false;
                             if (m.id === 'abdm' && !canShowAbdmTab) return false;
                             const role = (currentUser?.role || '').toLowerCase();
-                            if (role === 'doctor' || role === 'clinic doctor') return ['doctor', 'patients', 'overview', 'abdm'].includes(m.id);
+                            if (role === 'doctor' || role === 'clinic doctor') return ['doctor', 'patients', 'overview', 'abdm-hiu', 'abdm'].includes(m.id);
                             if (role === 'reception' || role === 'receptionist') return ['reception', 'patients', 'overview', 'billing', 'plans', 'abdm'].includes(m.id);
                             return true;
                         }).map(m => (
@@ -637,12 +661,25 @@ const ClinicDashboard = () => {
                 {mode === 'pharmacy' && <PharmacyMode />}
                 {mode === 'billing' && <BillingMode />}
                 {mode === 'plans' && <TreatmentPlanMode />}
+                {mode === 'abdm-hiu' && (
+                    canHiu ? (
+                        <div data-testid="clinic-admin-hiu-section" style={{ display: 'grid', gap: '16px' }}>
+                            <AbdmHiuDashboard
+                                compact={false}
+                                portalContext={(currentUser?.role || '').toLowerCase().includes('doctor') ? 'doctor' : 'hospitaladmin'}
+                            />
+                        </div>
+                    ) : (
+                        <div style={{ padding: 20, background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 12, color: '#991b1b', fontWeight: 600 }}>
+                            You are not authorized to access ABDM M3 HIU workflows.
+                        </div>
+                    )
+                )}
                 {mode === 'abdm' && (
                     canShowAbdmTab ? (
                         <div style={{ display: 'grid', gap: '16px' }}>
                             {canReadiness && <AbdmReadinessPanel mode="clinic" />}
                             {canAbha && <ScanShareDashboard title="Clinic ABDM Scan & Share & Identity Review" />}
-                            {canHiu && <AbdmHiuDashboard compact={true} />}
                             {canHip && <AbdmHipDashboard mode="clinic" />}
                         </div>
                     ) : (

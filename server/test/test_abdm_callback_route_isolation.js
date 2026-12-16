@@ -1,0 +1,333 @@
+'use strict';
+
+process.env.NODE_ENV = 'test';
+delete process.env.MONGODB_URL;
+delete process.env.MONGO_URI;
+
+const http = require('http');
+const crypto = require('crypto');
+const assert = require('assert');
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+
+const { JWT_SECRET } = require('../src/config/jwt');
+const app = require('../src/app');
+const abdmConfig = require('../src/modules/abdm/abdm.config');
+const abdmCallbacks = require('../src/modules/abdm/abdm.callbacks');
+const m3Config = require('../src/modules/abdm/m3/m3.config');
+const m3Callbacks = require('../src/modules/abdm/m3/m3.callback.service');
+const inboxProc = require('../src/modules/abdm/abdm.inbox.processor');
+const hipDispatcher = require('../src/modules/abdmHip/hipCallback.dispatcher');
+const hipLinking = require('../src/modules/abdmHip/hipLinking.service');
+
+const AbdmInbox = require('../src/models/abdmInbox.model');
+const Hospital = require('../src/models/hospital.model');
+const User = require('../src/models/user.model');
+const ConsentCategory = require('../src/models/consentCategory.model');
+
+function makeChain(val) {
+    return {
+        select() { return this; },
+        populate() { return this; },
+        sort() { return this; },
+        skip() { return this; },
+        limit() { return this; },
+        lean() { return Promise.resolve(val); },
+        then(resolve, reject) { return Promise.resolve(val).then(resolve, reject); },
+    };
+}
+
+function requestJson(baseUrl, method, reqPath, headers = {}, body = null) {
+    return new Promise((resolve, reject) => {
+        const u = new URL(reqPath, baseUrl);
+        const payload = body !== null ? JSON.stringify(body) : null;
+        const req = http.request(
+            {
+                hostname: u.hostname,
+                port: u.port,
+                path: u.pathname + u.search,
+                method,
+                headers: {
+                    ...headers,
+                    ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+                },
+            },
+            (res) => {
+                let raw = '';
+                res.on('data', (c) => { raw += c; });
+                res.on('end', () => {
+                    let parsed = null;
+                    try { parsed = raw ? JSON.parse(raw) : null; } catch (_) { parsed = raw; }
+                    resolve({ status: res.statusCode, body: parsed });
+                });
+            }
+        );
+        req.on('error', reject);
+        if (payload) req.write(payload);
+        req.end();
+    });
+}
+
+async function run() {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const jose = await import('jose');
+    const privKeyObj = await jose.importPKCS8(privateKey, 'RS256');
+
+    const savedAbdmCfg = {
+        clientId: abdmConfig.clientId,
+        clientSecret: abdmConfig.clientSecret,
+        xCmId: abdmConfig.xCmId,
+        callbackPublicKey: abdmConfig.callbackPublicKey,
+        jwksUrl: abdmConfig.jwksUrl,
+        allowUnsignedCallbacks: abdmConfig.allowUnsignedCallbacks,
+    };
+
+    abdmConfig.clientId = 'SBX_TEST';
+    abdmConfig.clientSecret = 'SBX_SECRET';
+    abdmConfig.xCmId = 'sbx';
+    abdmConfig.jwksUrl = '';
+    abdmConfig.callbackPublicKey = publicKey;
+    abdmConfig.allowUnsignedCallbacks = false;
+
+    const superAdminId = new mongoose.Types.ObjectId();
+    const hospId = new mongoose.Types.ObjectId();
+
+    const origUserFindById = User.findById;
+    const origCategoryFindOne = ConsentCategory.findOne;
+    const origCategoryCreate = ConsentCategory.create;
+    const origInboxCreate = AbdmInbox.create;
+    const origInboxFindOneAndUpdate = AbdmInbox.findOneAndUpdate;
+    const origInboxUpdateOne = AbdmInbox.updateOne;
+    const origHospitalFindOne = Hospital.findOne;
+    const origProcessInbox = inboxProc.processInbox;
+    const origOnHealthInfoHiuRequest = m3Callbacks.onHealthInfoHiuRequest;
+    const origHandleOnCareContextLinked = hipLinking.handleOnCareContextLinked;
+    const origHandleOnContextNotify = hipLinking.handleOnContextNotify;
+
+    User.findById = (id) => {
+        if (String(id) === String(superAdminId)) {
+            return makeChain({
+                _id: superAdminId,
+                name: 'Super Admin',
+                role: 'superadmin',
+                tokenVersion: 0,
+            });
+        }
+        return makeChain(null);
+    };
+
+    ConsentCategory.findOne = () => makeChain(null);
+    ConsentCategory.create = async (doc) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
+    AbdmInbox.create = async (doc) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
+    inboxProc.processInbox = async () => {};
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    try {
+        // 1. Regex check: normal HMS Consent API paths must NEVER match ABDM_CALLBACK_PATH
+        assert.strictEqual(abdmCallbacks.ABDM_CALLBACK_PATH.test('/api/consent/categories'), false);
+        assert.strictEqual(abdmCallbacks.ABDM_CALLBACK_PATH.test('/api/consent/templates'), false);
+        assert.strictEqual(abdmCallbacks.ABDM_CALLBACK_PATH.test('/api/consent/stats'), false);
+
+        // 2. Regex check: legitimate ABDM consent & async callback paths MUST match
+        for (const p of [
+            '/consent/v3/request/hip/notify',
+            '/consent/v3/request/hiu/notify',
+            '/consent/v3/request/on-init',
+            '/consent/v3/on-fetch',
+            '/consent/request/hip/notify',
+            '/consent/request/hiu/notify',
+            '/consent/on-fetch',
+            '/consent/hiu/on-fetch',
+            '/api/hiecm/consent/v3/request/hiu/notify',
+            '/hip/v3/link/on-carecontext',
+            '/v3/hip/link/context/on-notify',
+            '/api/v3/health-information/cm/on-request',
+        ]) {
+            assert.strictEqual(abdmCallbacks.ABDM_CALLBACK_PATH.test(p), true, `Expected ABDM_CALLBACK_PATH to match ${p}`);
+        }
+
+        // 3. HTTP test against full Express app: /api/consent/categories and /api/consent/templates reach consent.routes.js
+        const unauthCat = await requestJson(baseUrl, 'POST', '/api/consent/categories', {}, { name: 'Surgical' });
+        assert.strictEqual(unauthCat.status, 401);
+        assert.strictEqual(unauthCat.body.message, 'No token provided', 'Expected consent.routes.js verifyToken, NOT ABDM callback 401');
+
+        const unauthTpl = await requestJson(baseUrl, 'POST', '/api/consent/templates', {}, {});
+        assert.strictEqual(unauthTpl.status, 401);
+        assert.strictEqual(unauthTpl.body.message, 'No token provided', 'Expected consent.routes.js verifyToken, NOT ABDM callback 401');
+
+        const saToken = jwt.sign({ userId: String(superAdminId) }, JWT_SECRET, { expiresIn: '1h' });
+        const createdCat = await requestJson(
+            baseUrl,
+            'POST',
+            '/api/consent/categories',
+            { Authorization: `Bearer ${saToken}` },
+            { name: 'IVF Consent', description: 'Standard form', isActive: true, sortOrder: 1 }
+        );
+        assert.strictEqual(createdCat.status, 201, `Expected 201 from consent.routes.js, got ${createdCat.status}: ${JSON.stringify(createdCat.body)}`);
+        assert.strictEqual(createdCat.body.success, true);
+
+        // 4. Signed callback auth checks over full Express app
+        const validGwJwt = await new jose.SignJWT({ sub: 'abdm-gw' })
+            .setProtectedHeader({ alg: 'RS256' })
+            .setExpirationTime('5m')
+            .sign(privKeyObj);
+        const nowIso = new Date().toISOString();
+
+        // 4a. Valid JWT + omitted X-CM-ID on eligible route -> 202
+        const okOmitted = await requestJson(
+            baseUrl,
+            'POST',
+            '/api/v3/health-information/cm/on-request',
+            {
+                Authorization: `Bearer ${validGwJwt}`,
+                'REQUEST-ID': crypto.randomUUID(),
+                TIMESTAMP: nowIso,
+                'X-HIU-ID': 'IN0810041464',
+            },
+            { hiRequest: { transactionId: 'tx-cm-1' }, response: { requestId: crypto.randomUUID() } }
+        );
+        assert.strictEqual(okOmitted.status, 202);
+
+        // 4b. Empty or incorrect X-CM-ID even with valid JWT -> 401
+        const emptyCmRes = await requestJson(
+            baseUrl,
+            'POST',
+            '/hip/v3/link/on-carecontext',
+            {
+                Authorization: `Bearer ${validGwJwt}`,
+                'X-CM-ID': '',
+                'REQUEST-ID': crypto.randomUUID(),
+                TIMESTAMP: nowIso,
+                'X-HIP-ID': 'IN0810041464',
+            },
+            { response: { requestId: crypto.randomUUID() } }
+        );
+        assert.strictEqual(emptyCmRes.status, 401);
+
+        const wrongCmRes = await requestJson(
+            baseUrl,
+            'POST',
+            '/v3/hip/link/context/on-notify',
+            {
+                Authorization: `Bearer ${validGwJwt}`,
+                'X-CM-ID': 'wrong-cm',
+                'REQUEST-ID': crypto.randomUUID(),
+                TIMESTAMP: nowIso,
+                'X-HIP-ID': 'IN0810041464',
+            },
+            { response: { requestId: crypto.randomUUID() } }
+        );
+        assert.strictEqual(wrongCmRes.status, 401);
+
+        // 4c. Missing or invalid JWT rejected -> 401
+        const badJwtRes = await requestJson(
+            baseUrl,
+            'POST',
+            '/hip/v3/link/on-carecontext',
+            {
+                Authorization: 'Bearer forged.jwt.value',
+                'REQUEST-ID': crypto.randomUUID(),
+                TIMESTAMP: nowIso,
+                'X-HIP-ID': 'IN0810041464',
+            },
+            { response: { requestId: crypto.randomUUID() } }
+        );
+        assert.strictEqual(badJwtRes.status, 401);
+
+        // 5. Downstream inbox dispatch verification for cm/on-request, link/on-carecontext, link/context/on-notify
+        assert.strictEqual(m3Config.callbackSuffixPatterns.onHealthInfoHiuRequest.test('/api/v3/health-information/cm/on-request'), true);
+
+        const dispatchedCalls = [];
+        const mockInboxDoc = (docPath, extra = {}) => ({
+            _id: new mongoose.Types.ObjectId(),
+            requestId: crypto.randomUUID(),
+            path: docPath,
+            hipId: extra.hipId || null,
+            hiuId: extra.hiuId || null,
+            payload: extra.payload || {},
+            status: 'PROCESSING',
+            attempts: 1,
+        });
+
+        AbdmInbox.updateOne = async (filter, update) => {
+            dispatchedCalls.push({ type: 'inboxUpdate', id: String(filter._id), set: update.$set });
+            return { modifiedCount: 1 };
+        };
+        Hospital.findOne = () => makeChain({ _id: hospId, abdm: { hipId: 'IN0810041464' } });
+
+        // Restore real processInbox temporarily while stubbing downstream services
+        inboxProc.processInbox = origProcessInbox;
+        m3Callbacks.onHealthInfoHiuRequest = async (arg) => {
+            dispatchedCalls.push({ type: 'onHealthInfoHiuRequest', hiuId: arg.hiuId });
+            return { result: 'ACKNOWLEDGED', hospitalId: hospId };
+        };
+        hipLinking.handleOnCareContextLinked = async (arg) => {
+            dispatchedCalls.push({ type: 'onCareContextLinked', hipId: arg.hipId });
+            return { updated: 1 };
+        };
+        hipLinking.handleOnContextNotify = async (arg) => {
+            dispatchedCalls.push({ type: 'onContextNotify', hipId: arg.hipId });
+            return { notified: 1 };
+        };
+
+        const cmDoc = mockInboxDoc('/api/v3/health-information/cm/on-request', {
+            hiuId: 'IN0810041464',
+            payload: { response: { requestId: crypto.randomUUID() }, hiRequest: { transactionId: 'tx-cm-9' } },
+        });
+        AbdmInbox.findOneAndUpdate = async () => cmDoc;
+        await inboxProc.processInbox(cmDoc._id);
+
+        const linkedDoc = mockInboxDoc('/hip/v3/link/on-carecontext', {
+            hipId: 'IN0810041464',
+            payload: { response: { requestId: crypto.randomUUID() } },
+        });
+        AbdmInbox.findOneAndUpdate = async () => linkedDoc;
+        await inboxProc.processInbox(linkedDoc._id);
+
+        const notifyDoc = mockInboxDoc('/v3/hip/link/context/on-notify', {
+            hipId: 'IN0810041464',
+            payload: { response: { requestId: crypto.randomUUID() } },
+        });
+        AbdmInbox.findOneAndUpdate = async () => notifyDoc;
+        await inboxProc.processInbox(notifyDoc._id);
+
+        assert.ok(dispatchedCalls.some((c) => c.type === 'onHealthInfoHiuRequest'), 'cm/on-request must reach onHealthInfoHiuRequest');
+        assert.ok(dispatchedCalls.some((c) => c.type === 'onCareContextLinked'), 'link/on-carecontext must reach handleOnCareContextLinked');
+        assert.ok(dispatchedCalls.some((c) => c.type === 'onContextNotify'), 'link/context/on-notify must reach handleOnContextNotify');
+        const statuses = dispatchedCalls.filter((c) => c.type === 'inboxUpdate').map((c) => c.set.status);
+        assert.deepStrictEqual(statuses, ['PROCESSED', 'PROCESSED', 'PROCESSED']);
+
+        // Also check short user-initiated-linking dispatcher routes
+        assert.strictEqual(hipDispatcher.matchM2HipCallbackRoute('/user-initiated-linking/v3/discover')?.name, 'discover');
+        assert.strictEqual(hipDispatcher.matchM2HipCallbackRoute('/user-initiated-linking/v3/init')?.name, 'linkInit');
+        assert.strictEqual(hipDispatcher.matchM2HipCallbackRoute('/user-initiated-linking/v3/confirm')?.name, 'linkConfirm');
+
+        console.log('ALL ABDM CALLBACK ROUTE ISOLATION & DISPATCH REGRESSION ASSERTIONS PASSED');
+    } finally {
+        Object.assign(abdmConfig, savedAbdmCfg);
+        User.findById = origUserFindById;
+        ConsentCategory.findOne = origCategoryFindOne;
+        ConsentCategory.create = origCategoryCreate;
+        AbdmInbox.create = origInboxCreate;
+        AbdmInbox.findOneAndUpdate = origInboxFindOneAndUpdate;
+        AbdmInbox.updateOne = origInboxUpdateOne;
+        Hospital.findOne = origHospitalFindOne;
+        inboxProc.processInbox = origProcessInbox;
+        m3Callbacks.onHealthInfoHiuRequest = origOnHealthInfoHiuRequest;
+        hipLinking.handleOnCareContextLinked = origHandleOnCareContextLinked;
+        hipLinking.handleOnContextNotify = origHandleOnContextNotify;
+        await new Promise((resolve) => server.close(resolve));
+    }
+}
+
+run().catch((err) => {
+    console.error('TEST FAILED:', err);
+    process.exit(1);
+});

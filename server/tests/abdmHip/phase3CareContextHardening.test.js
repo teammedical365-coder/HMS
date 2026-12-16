@@ -762,6 +762,29 @@ describe('ABDM M2 Phase 3 — Care Context Linking, Notification & Callback Hard
             });
             assert.equal(okExempt.status, 202);
 
+            // A2. Singular link/context/on-notify & HIE-CM v3 HIP/HIU async routes omitting X-CM-ID with valid JWT & correlation -> 202
+            const exemptNoCmRoutes = [
+                { path: '/hip/v3/link/on-carecontext', hdr: { 'X-HIP-ID': 'IN0810041464' }, body: { acknowledgement: { status: 'OK' }, response: { requestId: uuidv4() } } },
+                { path: '/v3/hip/link/context/on-notify', hdr: { 'X-HIP-ID': 'IN0810041464' }, body: { acknowledgement: { status: 'OK' }, response: { requestId: uuidv4() } } },
+                { path: '/api/v3/consent/request/hip/notify', hdr: { 'X-HIP-ID': 'IN0810041464' }, body: { notification: { consentId: 'c-1' } } },
+                { path: '/api/v3/hip/health-information/request', hdr: { 'X-HIP-ID': 'IN0810041464' }, body: { transactionId: 'tx-1', hiRequest: { transactionId: 'tx-1' } } },
+                { path: '/api/v3/consent/request/hiu/notify', hdr: { 'X-HIU-ID': 'IN0810041464' }, body: { notification: { consentRequestId: 'cr-1' } } },
+                { path: '/api/v3/health-information/cm/on-request', hdr: { 'X-HIU-ID': 'IN0810041464' }, body: { hiRequest: { transactionId: 'tx-2' } } },
+                { path: '/api/v3/patient-share/on-share', hdr: { 'X-HIP-ID': 'IN0810041464' }, body: { response: { requestId: uuidv4() } } },
+            ];
+            for (const probe of exemptNoCmRoutes) {
+                const r = await axios.post(`${base}${probe.path}`, probe.body, {
+                    headers: {
+                        'REQUEST-ID': uuidv4(),
+                        TIMESTAMP: nowIso,
+                        ...probe.hdr,
+                        Authorization: `Bearer ${validJwt}`,
+                    },
+                    validateStatus: () => true,
+                });
+                assert.equal(r.status, 202, `Expected 202 on ${probe.path} without X-CM-ID, got ${r.status}: ${JSON.stringify(r.data)}`);
+            }
+
             // B. Allowed route omitting X-CM-ID AND omitting correlation proof -> 401
             const noCorr = await axios.post(`${base}/api/v3/links/context/on-notify`, {
                 acknowledgement: { status: 'OK' },
@@ -775,7 +798,7 @@ describe('ABDM M2 Phase 3 — Care Context Linking, Notification & Callback Hard
             });
             assert.equal(noCorr.status, 401);
 
-            // C. Invalid X-CM-ID even on exempt route -> 401
+            // C. Invalid or empty X-CM-ID even on exempt route -> 401
             const wrongCm = await axios.post(`${base}/api/v3/links/context/on-notify`, {
                 acknowledgement: { status: 'OK' },
                 response: { requestId: uuidv4() },
@@ -790,6 +813,65 @@ describe('ABDM M2 Phase 3 — Care Context Linking, Notification & Callback Hard
                 validateStatus: () => true,
             });
             assert.equal(wrongCm.status, 401);
+
+            const emptyCm = await axios.post(`${base}/api/v3/links/context/on-notify`, {
+                acknowledgement: { status: 'OK' },
+                response: { requestId: uuidv4() },
+            }, {
+                headers: {
+                    'X-CM-ID': '',
+                    'REQUEST-ID': uuidv4(),
+                    TIMESTAMP: nowIso,
+                    'X-HIP-ID': 'IN0810041464',
+                    Authorization: `Bearer ${validJwt}`,
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(emptyCm.status, 401);
+
+            // C2. Unsupported PHR routes (links/on-init, links/on-confirm) must NOT bypass X-CM-ID
+            for (const unsupportedPath of ['/api/v3/links/on-init', '/api/v3/links/on-confirm']) {
+                const denied = await axios.post(`${base}${unsupportedPath}`, {
+                    response: { requestId: uuidv4() },
+                }, {
+                    headers: {
+                        'REQUEST-ID': uuidv4(),
+                        TIMESTAMP: nowIso,
+                        'X-HIP-ID': 'IN0810041464',
+                        Authorization: `Bearer ${validJwt}`,
+                    },
+                    validateStatus: () => true,
+                });
+                assert.equal(denied.status, 401, `Expected 401 on unsupported route ${unsupportedPath} omitting X-CM-ID`);
+            }
+
+            // C3. Missing or invalid Gateway JWT rejected even on exempt route -> 401
+            const missingJwt = await axios.post(`${base}/hip/v3/link/on-carecontext`, {
+                acknowledgement: { status: 'OK' },
+                response: { requestId: uuidv4() },
+            }, {
+                headers: {
+                    'REQUEST-ID': uuidv4(),
+                    TIMESTAMP: nowIso,
+                    'X-HIP-ID': 'IN0810041464',
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(missingJwt.status, 401);
+
+            const badJwt = await axios.post(`${base}/hip/v3/link/on-carecontext`, {
+                acknowledgement: { status: 'OK' },
+                response: { requestId: uuidv4() },
+            }, {
+                headers: {
+                    'REQUEST-ID': uuidv4(),
+                    TIMESTAMP: nowIso,
+                    'X-HIP-ID': 'IN0810041464',
+                    Authorization: 'Bearer invalid.jwt.token',
+                },
+                validateStatus: () => true,
+            });
+            assert.equal(badJwt.status, 401);
 
             // D. Missing X-CM-ID on unverified non-exempt route (/v3/hip/v3/link/discover) -> 401 even with valid JWT
             const nonExemptNoCm = await axios.post(`${base}/v3/consent/hip/notify`, {

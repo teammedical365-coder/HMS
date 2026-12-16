@@ -380,6 +380,7 @@ async function issuePacificDemoSession({ user, hospital, roleData, roleCategory,
         _roleData: {
             _id: roleData._id || null,
             name: roleData.name,
+            hospitalId: roleData.hospitalId ? String(roleData.hospitalId) : null,
             permissions: roleData.permissions || [],
             dashboardPath
         },
@@ -395,6 +396,7 @@ async function issuePacificDemoSession({ user, hospital, roleData, roleCategory,
         isDemoUser: true,
         isDemoTenant: true,
         isPacificDemo: true,
+        isDemoAccount: Boolean(user.isDemoAccount),
         demoRoleKey: roleCategory,
         demoExpiresAt: expiresAt.toISOString()
     };

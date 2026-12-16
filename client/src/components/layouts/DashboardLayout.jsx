@@ -20,18 +20,19 @@ import './DashboardLayout.css';
 const DashboardSidebar = memo(({ isOpen, setOpen }) => {
     const { user } = useAuth();
     const { branding, hospitalName } = useBranding();
-    const role = (user?.role || '').toLowerCase();
+    const uLocal = safeReadStorageJson('user', {});
+    const effectiveUser = (user && Object.keys(user).length > 0) ? user : uLocal;
+    const role = (effectiveUser?.roleName || effectiveUser?.role || '').toLowerCase();
     const location = useLocation();
     const navigate = useNavigate();
     const isCentralAdmin = (role === 'centraladmin' || role === 'superadmin');
-    const uLocal = safeReadStorageJson('user', {});
-    const isFreeDoctorOpd = (user?.subscriptionPlan === 'free_doctor_opd' || uLocal?.subscriptionPlan === 'free_doctor_opd');
-    const canAccessHiuMenu = canAccessM3HiuStaffRoute(user || uLocal);
+    const isFreeDoctorOpd = (effectiveUser?.subscriptionPlan === 'free_doctor_opd');
+    const canAccessHiuMenu = canAccessM3HiuStaffRoute(effectiveUser);
     
     // Memoized Categorized Menus with prefetch hooks
     const menuItems = useMemo(() => {
         const isOTRoute = location.pathname.startsWith('/ot') || location.pathname === '/ot-dashboard';
-        const roleClean = role.replace(/\s+/g, '');
+        const roleClean = role.replace(/[\s_-]+/g, '');
 
         if (roleClean === 'otmanager' || roleClean === 'otstaff' || (isOTRoute && (role === 'hospitaladmin' || role === 'centraladmin' || role === 'superadmin' || role === 'doctor'))) {
             return [
@@ -77,12 +78,9 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                 { label: 'Role & Permissions', path: '/admin/roles', icon: <FiShield />, prefetchKey: 'ca_roles', prefetchFn: () => import('../../pages/admin/AdminRoles') },
                 { label: 'Manage All Staff', path: '/admin/users', icon: <FiUsers />, prefetchKey: 'ca_users', prefetchFn: () => import('../../pages/admin/Admin') },
             ];
-            if (canAccessHiuMenu) {
-                adminNav.push({ label: 'ABDM HIU', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
-            }
             return adminNav;
         }
-        if (role === 'hospitaladmin') {
+        if (roleClean === 'hospitaladmin' || roleClean === 'clinicadmin' || roleClean === 'hospitaladministrator' || roleClean === 'clinicadministrator') {
             const u = safeReadStorageJson('user', {});
             if (u.clinicType === 'clinic' || u.subscriptionPlan === 'starter') {
                 const clinicNav = [
@@ -95,7 +93,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                     { label: 'Local DB & Sync', path: '/hospitaladmin/local-sync', icon: <FiServer />, prefetchKey: 'ha_localsync', prefetchFn: () => import('../../pages/hospitaladmin/LocalSync') },
                 ];
                 if (canAccessHiuMenu) {
-                    clinicNav.push({ label: 'ABDM HIU', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
+                    clinicNav.push({ label: 'ABDM → HIU / Health Information', path: '/hospitaladmin?mode=abdm-hiu', icon: <FiShield />, prefetchKey: 'ha_clinic_hiu', prefetchFn: () => import('../../pages/hospitaladmin/ClinicDashboard') });
                 }
                 return clinicNav;
             }
@@ -113,7 +111,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                 { label: 'Local DB & Sync', path: '/hospitaladmin/local-sync', icon: <FiServer />, prefetchKey: 'ha_localsync', prefetchFn: () => import('../../pages/hospitaladmin/LocalSync') },
             ];
             if (canAccessHiuMenu) {
-                hospitalNav.push({ label: 'ABDM HIU', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
+                hospitalNav.push({ label: 'ABDM → HIU / Health Information', path: '/hospitaladmin?tab=abdm-hiu', icon: <FiShield />, prefetchKey: 'ha_hiu', prefetchFn: () => import('../../pages/hospitaladmin/HospitalAdminDashboard') });
             }
             return hospitalNav;
         }
@@ -142,7 +140,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                 { label: 'AI Assistant', path: '/doctor/ai-assistant', icon: <FiCpu />, prefetchKey: 'doc_ai', prefetchFn: () => import('../../pages/doctors/AIAssistant') },
             ];
             if (canAccessHiuMenu) {
-                docItems.push({ label: 'ABDM HIU', path: '/doctor/abdm-hiu', icon: <FiShield />, prefetchKey: 'doc_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
+                docItems.push({ label: 'ABDM → HIU / Health Information', path: '/doctor/abdm-hiu', icon: <FiShield />, prefetchKey: 'doc_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
             }
             docItems.push(
                 { label: 'Surgeries', path: '/doctor/surgeries', icon: <FiScissors />, prefetchKey: 'doc_surgeries', prefetchFn: () => import('../../pages/doctors/DoctorSurgeries') },
@@ -150,13 +148,17 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             );
             return docItems;
         }
-        if (role === 'reception' || role === 'receptionist') {
-            return [
+        if (role === 'reception' || role === 'receptionist' || role === 'frontdesk' || role === 'front desk') {
+            const receptionItems = [
                 { label: 'Reception Dashboard', path: '/reception/dashboard', icon: <FiHome />, prefetchKey: 'rec_dash', prefetchFn: () => import('../../pages/reception/ReceptionDashboard') },
                 { label: 'Patient Registration', path: '/reception/dashboard?view=intake', icon: <FiPlusSquare />, prefetchKey: 'rec_intake', prefetchFn: () => import('../../pages/reception/ReceptionDashboard') },
                 { label: 'Patient Billing', path: '/billing/patient', icon: <FiFileText />, prefetchKey: 'rec_billing', prefetchFn: () => import('../../pages/billing/PatientBillingProfile') },
                 { label: 'Cash Refunds', path: '/reception/refunds', icon: <FiDollarSign />, prefetchKey: 'rec_refunds', prefetchFn: () => import('../../pages/reception/ReceptionRefunds') },
             ];
+            if (canAccessHiuMenu) {
+                receptionItems.push({ label: 'ABDM → HIU / Health Information', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'rec_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
+            }
+            return receptionItems;
         }
         if (role.includes('pharmac')) {
             return [
@@ -188,8 +190,10 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                 { label: 'Nurse IPD Care', path: '/nurse/dashboard', icon: <FiHome />, prefetchKey: 'nurse_dash', prefetchFn: () => import('../../pages/nurse/NurseDashboard') },
                 { label: 'Patient Reports & Consents', path: '/nurse/patient-documents', icon: <FiFileText />, prefetchKey: 'nurse_docs', prefetchFn: () => import('../../pages/nurse/NursePatientDocuments') },
             ];
-            if (canAccessHiuMenu) {
-                nurseItems.push({ label: 'ABDM HIU', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'nurse_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
+            const nursePerms = Array.isArray(user?._roleData?.permissions) ? user._roleData.permissions : [];
+            const hasExplicitNurseHiuAccess = ['abdm_hiu_view', 'abdm_hiu_initiate', 'abdm_hiu_decrypt', 'abdm_hiu_manage', 'abdm_manage'].some((p) => nursePerms.includes(p));
+            if (canAccessHiuMenu && hasExplicitNurseHiuAccess) {
+                nurseItems.push({ label: 'ABDM → HIU / Health Information', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'nurse_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
             }
             nurseItems.push({ label: 'Real-Time Monitoring', path: '/nurse/real-time-monitoring', icon: <FiActivity />, prefetchKey: 'nurse_rtm', prefetchFn: () => import('../../pages/monitoring/RealTimeMonitoring') });
             return nurseItems;
@@ -208,7 +212,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             { label: 'My Dashboard', path: '/my-dashboard', icon: <FiHome />, prefetchKey: 'my_dash', prefetchFn: () => import('../../pages/RoleDashboard') },
         ];
         if (canAccessHiuMenu) {
-            fallbackNav.push({ label: 'ABDM HIU', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
+            fallbackNav.push({ label: 'ABDM → HIU / Health Information', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
         }
         return fallbackNav;
     }, [role, location.pathname, user?.clinicType, canAccessHiuMenu]);
@@ -240,6 +244,13 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             return true;
         }
         
+        if (itemPath && itemPath.includes('?')) {
+            return `${currentPath}${location.search || ''}` === itemPath;
+        }
+        if (itemPath === '/hospitaladmin' && currentPath === '/hospitaladmin' && location.search) {
+            const sp = new URLSearchParams(location.search);
+            if (sp.get('tab') === 'abdm-hiu' || sp.get('mode') === 'abdm-hiu') return false;
+        }
         return currentPath === itemPath;
     };
 
@@ -379,7 +390,6 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
     const isCentralAdmin = (role === 'centraladmin' || role === 'superadmin');
     const uLocal = safeReadStorageJson('user', {});
     const isFreeDoctorOpd = (user?.subscriptionPlan === 'free_doctor_opd' || uLocal?.subscriptionPlan === 'free_doctor_opd');
-    const canAccessHiuMenu = canAccessM3HiuStaffRoute(user || uLocal);
     const [dropdownOpen, setDropdownOpen] = useState(false);
     const dropdownRef = useRef(null);
 

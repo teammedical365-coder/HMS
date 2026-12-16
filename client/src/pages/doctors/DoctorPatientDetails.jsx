@@ -11,6 +11,8 @@ import { useAuth } from '../../store/hooks';
 import { MASTER_DEFAULT_QUESTION_LIBRARY, resolveDepartmentKey, DEPARTMENT_ICONS } from '../../config/masterQuestionLibrary';
 
 import AppointmentReports from '../../components/AppointmentReports';
+import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
+import { canAccessM3HiuSummary } from '../../utils/abdmAccess';
 import { 
     FiArrowLeft, FiBell, FiChevronDown, FiChevronRight, 
     FiUser, FiCalendar, FiClock, FiCheck, FiCopy, 
@@ -246,6 +248,24 @@ const DoctorPatientDetails = () => {
         return dTabs;
     }, [activeDeptKey, mergedLibrary]);
 
+    const canViewHiuTab = useMemo(() => canAccessM3HiuSummary(user), [user]);
+
+    const hiuPatientContext = useMemo(() => {
+        const cp = appointment?.clinicPatientId && typeof appointment.clinicPatientId === 'object' ? appointment.clinicPatientId : null;
+        const up = appointment?.userId && typeof appointment.userId === 'object' ? appointment.userId : null;
+        const pObj = cp || up || (intakeData?._id ? intakeData : null);
+        const resolvedId = pObj?._id
+            || (typeof appointment?.clinicPatientId === 'string' ? appointment.clinicPatientId : '')
+            || (typeof appointment?.userId === 'string' ? appointment.userId : '')
+            || '';
+        if (!resolvedId) return null;
+        return {
+            ...(pObj || {}),
+            _id: resolvedId,
+            patientModel: cp?._id ? 'ClinicPatient' : 'User',
+        };
+    }, [appointment, intakeData]);
+
     const allTabs = useMemo(() => [
         { id: 'session', label: 'Doctor Consultation', icon: '🩺', theme: 'blue' },
         { id: 'surgery', label: 'Operation & Surgery Plan', icon: '🏥', theme: 'orange' },
@@ -253,7 +273,8 @@ const DoctorPatientDetails = () => {
         ...dynamicTabs,
         { id: 'assistant_intake', label: 'Assistant Intake & Q&A', icon: '📝', theme: 'amber' },
         { id: 'reports', label: 'Reports & Files', icon: '📁', theme: 'rose' },
-    ], [dynamicTabs]);
+        ...(canViewHiuTab ? [{ id: 'abdm_hiu', label: 'ABDM HIU Records', icon: '🛡️', theme: 'purple' }] : []),
+    ], [dynamicTabs, canViewHiuTab]);
 
     const handleTabsWheel = (e) => {
         if (tabsRef.current) {
@@ -2777,6 +2798,24 @@ const DoctorPatientDetails = () => {
                     {/* ====== TAB 6: REPORTS & FILES ====== */}
                     {activeTab === 'reports' && (
                         <AppointmentReports appointmentId={appointment?._id} prescriptions={appointment?.prescriptions} />
+                    )}
+
+                    {/* ====== TAB 7: ABDM M3 HIU CLINICAL RECORDS ====== */}
+                    {activeTab === 'abdm_hiu' && canViewHiuTab && (
+                        <div className="dpd-tab-panel" data-testid="doctor-patient-abdm-hiu-tab">
+                            {hiuPatientContext?._id ? (
+                                <AbdmHiuDashboard
+                                    patient={hiuPatientContext}
+                                    compact={true}
+                                    portalContext="doctor"
+                                    clinicalPatientOnly={true}
+                                />
+                            ) : (
+                                <div style={{ padding: 20, borderRadius: 12, background: '#f8fafc', border: '1px solid #e2e8f0', color: '#475569' }}>
+                                    Patient profile context is still loading or unavailable for this consultation.
+                                </div>
+                            )}
+                        </div>
                     )}
 
                     {/* ====== DYNAMIC DEPARTMENT QUESTIONNAIRE TABS ====== */}

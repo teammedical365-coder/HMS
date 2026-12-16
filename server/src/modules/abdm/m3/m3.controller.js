@@ -75,8 +75,9 @@ function authorizeM3(action = 'VIEW_SUMMARY') {
                     return res.status(400).json({ success: false, message: 'Valid hospitalId is required for platform admin M3 HIU access' });
                 }
                 targetHospitalId = String(candidate).trim();
-            } else if (req.user.hospitalId) {
-                targetHospitalId = String(req.user.hospitalId);
+            } else {
+                const ownHospitalId = m3Validation.extractTenantHospitalId(req.user.hospitalId);
+                if (ownHospitalId) targetHospitalId = ownHospitalId;
             }
 
             let hasPatientLevelAccess = true;
@@ -147,7 +148,7 @@ async function getStatus(req, res) {
         if (!req.user) {
             return res.status(401).json({ success: false, message: 'Authentication required' });
         }
-        if (req.user.isPacificDemo || req.user.isDemoAccount) {
+        if (req.user.isDemoAccount && !req.user.isPacificDemo) {
             return res.status(403).json({ success: false, message: 'Demo accounts are denied M3 HIU access' });
         }
 
@@ -174,7 +175,7 @@ async function getStatus(req, res) {
             if (queryOrBodyPatientId && !mongoose.Types.ObjectId.isValid(String(queryOrBodyPatientId))) {
                 return res.status(400).json({ success: false, message: 'Valid patientId is required' });
             }
-            targetHospitalId = req.user.hospitalId ? String(req.user.hospitalId) : null;
+            targetHospitalId = m3Validation.extractTenantHospitalId(req.user.hospitalId) || null;
             let hasPatientLevelAccess = true;
             const roleCompact = m3Validation.resolveNormalizedRole(req.user).replace(/[\s_&-]+/g, '');
             if (roleCompact === 'patient') {

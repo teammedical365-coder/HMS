@@ -107,11 +107,12 @@ async function buildLoginUserData(user, roleData) {
 /** Resolve role data for a user (handles special roles + ObjectId + legacy string) */
 async function resolveRoleData(user) {
     const specialRoles = ['superadmin', 'centraladmin', 'hospitaladmin'];
+    const normalizedStrRole = typeof user.role === 'string' ? user.role.toLowerCase().trim().replace(/[\s_-]+/g, '') : '';
 
-    if (specialRoles.includes(user.role)) {
+    if (specialRoles.includes(user.role) || normalizedStrRole === 'hospitaladmin') {
         const isCentral = user.role === 'centraladmin' || user.role === 'superadmin';
         return {
-            name: user.role,
+            name: isCentral ? user.role : 'hospitaladmin',
             permissions: isCentral ? ['*'] : ['admin_manage_roles', 'admin_view_stats'],
             dashboardPath: isCentral ? '/supremeadmin' : '/hospitaladmin',
             navLinks: [],

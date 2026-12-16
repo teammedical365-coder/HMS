@@ -507,7 +507,13 @@ describe('ABDM M2 HIP Phase 4 — Clinical Auto-Hooks & Callback Regex Parity (O
             { path: '/v3/hip/v3/links/link/token', expectedRoute: 'onGenerateToken' },
             { path: '/v3/token/on-generate-token', expectedRoute: 'onGenerateToken' },
             { path: '/hip/v3/links/link/on-carecontext', expectedRoute: 'onCareContextLinked' },
+            { path: '/hip/v3/link/on-carecontext', expectedRoute: 'onCareContextLinked' },
+            { path: '/hip/v3/links/on-carecontext', expectedRoute: 'onCareContextLinked' },
+            { path: '/v3/hip/link/on-carecontext', expectedRoute: 'onCareContextLinked' },
+            { path: '/v3/hip/links/on-carecontext', expectedRoute: 'onCareContextLinked' },
             { path: '/v3/hip/v3/link/on-carecontext', expectedRoute: 'onCareContextLinked' },
+            { path: '/hip/v3/link/context/on-notify', expectedRoute: 'onContextNotify' },
+            { path: '/v3/hip/link/context/on-notify', expectedRoute: 'onContextNotify' },
             { path: '/v3/hip/links/context/on-notify', expectedRoute: 'onContextNotify' },
             { path: '/hip/v3/links/context/on-notify', expectedRoute: 'onContextNotify' },
             { path: '/v3/hip/patients/sms/on-notify', expectedRoute: 'onSmsNotify' },
@@ -534,8 +540,15 @@ describe('ABDM M2 HIP Phase 4 — Clinical Auto-Hooks & Callback Regex Parity (O
             assert.equal(isM2HipCallbackPath(item.path), true);
         }
 
-        // Verify M1 / UI API isolation
+        // Verify M1 / UI / non-ABDM consent API isolation
         assert.equal(ABDM_CALLBACK_PATH.test('/v3/patient/share'), true);
+        assert.equal(ABDM_CALLBACK_PATH.test('/consent/v3/request/hip/notify'), true);
+        assert.equal(ABDM_CALLBACK_PATH.test('/consent/request/hip/notify'), true);
+        assert.equal(ABDM_CALLBACK_PATH.test('/consent/on-fetch'), true);
+        assert.equal(ABDM_CALLBACK_PATH.test('/api/v3/health-information/cm/on-request'), true);
+        assert.equal(ABDM_CALLBACK_PATH.test('/api/consent/categories'), false);
+        assert.equal(ABDM_CALLBACK_PATH.test('/api/consent/templates'), false);
+        assert.equal(ABDM_CALLBACK_PATH.test('/api/consent/stats'), false);
         assert.equal(isM2HipCallbackPath('/v3/patient/share'), false);
         assert.equal(isM2HipCallbackPath('/v0.5/users/auth/on-fetch-modes'), false);
         assert.equal(ABDM_CALLBACK_PATH.test('/api/abdm/hip/consents'), false);

@@ -95,6 +95,16 @@ const AdminRoles = () => {
                 { key: 'audit:view', label: 'View Regulatory Audit Trail' },
                 { key: 'settings:manage', label: 'Manage Laboratory Settings' }
             ]
+        },
+        {
+            category: "ABDM HIU",
+            items: [
+                { key: 'abdm_hiu_view', label: 'View ABDM HIU Dashboard & Consents' },
+                { key: 'abdm_hiu_initiate', label: 'Initiate HIU Consents & Health Info Requests' },
+                { key: 'abdm_hiu_decrypt', label: 'Decrypt & View External Clinical Records' },
+                { key: 'abdm_hiu_manage', label: 'Manage ABDM HIU Operations & Readiness' },
+                { key: 'abdm_manage', label: 'Full ABDM Integration Management' }
+            ]
         }
     ];
 

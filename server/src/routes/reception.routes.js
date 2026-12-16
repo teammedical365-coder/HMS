@@ -469,47 +469,140 @@ router.get('/patients', verifyToken, verifyReception, async (req, res) => {
 // 3. UPDATE INTAKE
 router.put('/intake/:userId', verifyToken, verifyReception, async (req, res) => {
     try {
+        const mongoose = require('mongoose');
         const { userId } = req.params;
-        const updates = req.body;
+        if (!userId || !mongoose.Types.ObjectId.isValid(userId) || String(userId).length !== 24) {
+            return res.status(400).json({ success: false, message: 'Invalid patient identifier.' });
+        }
+
+        const existingUser = await User.findById(userId)
+            .select('hospitalId role phone email aadhaarNumber fertilityProfile')
+            .lean();
+        if (!existingUser) {
+            return res.status(404).json({ success: false, message: 'Patient not found' });
+        }
+
+        const callerRole = typeof req.user.role === 'string' ? req.user.role.toLowerCase() : '';
+        const callerDynRole = typeof req.user._roleData?.name === 'string' ? req.user._roleData.name.toLowerCase() : '';
+        const isPlatformAdmin = ['superadmin', 'centraladmin'].includes(callerRole) || ['superadmin', 'centraladmin'].includes(callerDynRole);
+
+        if (!isPlatformAdmin && req.user.hospitalId && existingUser.hospitalId && String(existingUser.hospitalId) !== String(req.user.hospitalId)) {
+            return res.status(403).json({ success: false, message: 'Access denied: Patient belongs to another hospital.' });
+        }
+
+        if (callerRole === 'patient') {
+            const PatientAuth = require('../models/patientAuth.model');
+            const authRecord = await PatientAuth.findById(req.user.patientId || req.user.userId || req.user._id)
+                .select('linkedPatientProfileId hospitalId mobile')
+                .lean();
+            const linkedMatch = authRecord?.linkedPatientProfileId && String(authRecord.linkedPatientProfileId) === String(userId);
+            const unlinkedMobileMatch = authRecord && !authRecord.linkedPatientProfileId && authRecord.mobile && existingUser.phone === authRecord.mobile;
+            const sameHospital = !authRecord?.hospitalId || !existingUser.hospitalId || String(authRecord.hospitalId) === String(existingUser.hospitalId);
+            if (!authRecord || (!linkedMatch && !unlinkedMobileMatch) || !sameHospital) {
+                return res.status(403).json({ success: false, message: 'Access denied: You can only update your own patient profile.' });
+            }
+        }
+
+        const updates = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
         const updateQuery = {};
 
         // Map Root fields
-        if (updates.firstName || updates.lastName) updateQuery.name = `${String(updates.firstName || '')} ${String(updates.lastName || '')}`.trim();
-        if (updates.email && String(updates.email).trim()) updateQuery.email = String(updates.email).trim().toLowerCase();
-        if (updates.phone || updates.mobile) {
-            let ph = String(updates.phone || updates.mobile).replace(/\D/g, '');
-            if (ph.startsWith('91') && ph.length === 12) ph = ph.substring(2);
-            if (ph.startsWith('0') && ph.length === 11) ph = ph.substring(1);
-            ph = ph.slice(-10);
-            if (!/^\d{10}$/.test(ph)) {
-                return res.status(400).json({ success: false, message: 'Mobile number must be exactly 10 digits.' });
+        if (updates.firstName !== undefined || updates.lastName !== undefined) {
+            const composedName = `${String(updates.firstName || '')} ${String(updates.lastName || '')}`.trim();
+            if (composedName) {
+                if (composedName.length < 2) {
+                    return res.status(400).json({ success: false, message: 'Name must be at least 2 characters.' });
+                }
+                updateQuery.name = composedName;
             }
-            updateQuery.phone = ph;
+        }
+        if (updates.email !== undefined && updates.email !== null && String(updates.email).trim() !== '') {
+            const normalizedEmail = String(updates.email).trim().toLowerCase();
+            if (!/^\S+@\S+\.\S+$/.test(normalizedEmail)) {
+                return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+            }
+            updateQuery.email = normalizedEmail;
+        }
+        if (updates.phone !== undefined || updates.mobile !== undefined) {
+            const rawPhoneInput = updates.phone !== undefined ? updates.phone : updates.mobile;
+            if (rawPhoneInput !== null && String(rawPhoneInput).trim() !== '') {
+                let ph = String(rawPhoneInput).replace(/\D/g, '');
+                if (ph.startsWith('91') && ph.length === 12) ph = ph.substring(2);
+                if (ph.startsWith('0') && ph.length === 11) ph = ph.substring(1);
+                ph = ph.slice(-10);
+                if (!/^\d{10}$/.test(ph)) {
+                    return res.status(400).json({ success: false, message: 'Mobile number must be exactly 10 digits.' });
+                }
+                updateQuery.phone = ph;
+            }
         }
         if (updates.age !== undefined && updates.age !== null && String(updates.age).trim() !== '') {
             const parsedAge = parseInt(String(updates.age).trim(), 10);
             if (!isNaN(parsedAge) && parsedAge > 0 && parsedAge <= 150) updateQuery.age = parsedAge;
         }
-        if (updates.address) updateQuery.address = String(updates.address);
-        if (updates.houseNo) updateQuery.houseNo = String(updates.houseNo);
-        if (updates.street) updateQuery.street = String(updates.street);
-        if (updates.city) updateQuery.city = String(updates.city);
-        if (updates.state) updateQuery.state = String(updates.state);
-        if (updates.zipCode) updateQuery.zipCode = String(updates.zipCode);
-        if (updates.avatar) updateQuery.avatar = String(updates.avatar);
-        if (updates.relationToPatient) updateQuery.relationToPatient = String(updates.relationToPatient);
-        if (updates.gender !== undefined) updateQuery.gender = String(updates.gender);
-        if (updates.dob !== undefined) updateQuery.dob = String(updates.dob);
-        if (updates.bloodGroup !== undefined) updateQuery.bloodGroup = String(updates.bloodGroup);
+        if (updates.address !== undefined && updates.address !== null) updateQuery.address = String(updates.address);
+        if (updates.houseNo !== undefined && updates.houseNo !== null) updateQuery.houseNo = String(updates.houseNo);
+        if (updates.street !== undefined && updates.street !== null) updateQuery.street = String(updates.street);
+        if (updates.city !== undefined && updates.city !== null) updateQuery.city = String(updates.city);
+        if (updates.state !== undefined && updates.state !== null) updateQuery.state = String(updates.state);
+        if (updates.zipCode !== undefined && updates.zipCode !== null) updateQuery.zipCode = String(updates.zipCode);
+        if (updates.avatar !== undefined && updates.avatar !== null && String(updates.avatar).trim() !== '') updateQuery.avatar = String(updates.avatar);
+        if (updates.relationToPatient !== undefined && updates.relationToPatient !== null) updateQuery.relationToPatient = String(updates.relationToPatient);
+        if (updates.gender !== undefined && updates.gender !== null) updateQuery.gender = String(updates.gender);
+        if (updates.dob !== undefined && updates.dob !== null) updateQuery.dob = String(updates.dob);
+        if (updates.bloodGroup !== undefined && updates.bloodGroup !== null) updateQuery.bloodGroup = String(updates.bloodGroup);
 
         // Update Root Aadhaar Fields
-        if (updates.aadhaar && String(updates.aadhaar).trim() !== '') {
-            const rawAadhaar = String(updates.aadhaar).trim().replace(/\D/g, '');
-            if (rawAadhaar.length === 12) {
-                updateQuery.aadhaarNumber = rawAadhaar;
+        const rawAadhaarInput = updates.aadhaar !== undefined ? updates.aadhaar : updates.aadhaarNumber;
+        if (rawAadhaarInput !== undefined && rawAadhaarInput !== null && String(rawAadhaarInput).trim() !== '') {
+            const rawAadhaar = String(rawAadhaarInput).trim().replace(/\D/g, '');
+            if (rawAadhaar.length !== 12) {
+                return res.status(400).json({ success: false, message: 'Aadhaar number must be exactly 12 digits.' });
             }
+            updateQuery.aadhaarNumber = rawAadhaar;
         }
         if (updates.isAadhaarVerified !== undefined) updateQuery.isAadhaarVerified = Boolean(updates.isAadhaarVerified);
+
+        // Pre-check tenant-scoped unique constraints before updating so duplicates return clear 409 errors instead of 500
+        const tenantHospitalId = existingUser.hospitalId || req.user.hospitalId || null;
+        const baseTenantScope = tenantHospitalId ? { hospitalId: tenantHospitalId } : {};
+
+        if (updateQuery.phone && updateQuery.phone !== existingUser.phone) {
+            const dupPhone = await User.findOne({ ...baseTenantScope, phone: updateQuery.phone, _id: { $ne: existingUser._id } })
+                .select('_id')
+                .lean();
+            if (dupPhone) {
+                return res.status(409).json({
+                    success: false,
+                    field: 'phone',
+                    message: 'A patient with this mobile number already exists in this hospital.'
+                });
+            }
+        }
+        if (updateQuery.email && updateQuery.email !== existingUser.email) {
+            const dupEmail = await User.findOne({ ...baseTenantScope, email: updateQuery.email, _id: { $ne: existingUser._id } })
+                .select('_id')
+                .lean();
+            if (dupEmail) {
+                return res.status(409).json({
+                    success: false,
+                    field: 'email',
+                    message: 'A patient with this email address already exists in this hospital.'
+                });
+            }
+        }
+        if (updateQuery.aadhaarNumber && updateQuery.aadhaarNumber !== existingUser.aadhaarNumber) {
+            const dupAadhaar = await User.findOne({ ...baseTenantScope, aadhaarNumber: updateQuery.aadhaarNumber, _id: { $ne: existingUser._id } })
+                .select('_id')
+                .lean();
+            if (dupAadhaar) {
+                return res.status(409).json({
+                    success: false,
+                    field: 'aadhaar',
+                    message: 'A patient with this Aadhaar number already exists in this hospital.'
+                });
+            }
+        }
 
         // Map Fertility Profile fields
         const profileFields = [
@@ -535,22 +628,65 @@ router.put('/intake/:userId', verifyToken, verifyReception, async (req, res) => 
             'ovaryRightSize', 'ovaryLeftSize', 'endometriumThickness',
             'diagnosisInfertilityType', 'maleFactor', 'femaleFactor', 'diagnosisYears', 'diagnosisOthers',
             'doctorNotes', 'prescriptionComments', 'procedureAdvice', 'followUpDate',
-            'relationToPatient'
+            'relationToPatient', 'bio'
         ];
 
+        const fertilityUpdates = {};
         profileFields.forEach(field => {
             if (updates[field] !== undefined) {
-                // Cast to String to prevent object-based NoSQL injections. Boolean/Numbers convert cleanly to String, which Mongoose casts back.
-                updateQuery[`fertilityProfile.${field}`] = typeof updates[field] === 'object' && updates[field] !== null 
-                    ? String(updates[field]) 
+                // Cast objects cleanly to string to prevent object-based NoSQL injections while handling null safely.
+                fertilityUpdates[field] = updates[field] !== null && typeof updates[field] === 'object'
+                    ? (Array.isArray(updates[field]) ? updates[field].map(v => String(v ?? '')).join(', ') : String(updates[field]))
                     : updates[field];
             }
         });
 
+        const existingFP = existingUser.fertilityProfile;
+        const canUseDotPaths = existingFP === undefined || (existingFP !== null && typeof existingFP === 'object' && !Array.isArray(existingFP));
+        if (Object.keys(fertilityUpdates).length > 0) {
+            if (canUseDotPaths) {
+                Object.entries(fertilityUpdates).forEach(([field, value]) => {
+                    updateQuery[`fertilityProfile.${field}`] = value;
+                });
+            } else {
+                updateQuery.fertilityProfile = fertilityUpdates;
+            }
+        }
+
+        if (Object.keys(updateQuery).length === 0) {
+            const currentDoc = await User.findById(userId);
+            return res.json({ success: true, message: 'Updated', user: currentDoc });
+        }
+
         const updatedUser = await User.findByIdAndUpdate(userId, { $set: updateQuery }, { new: true, runValidators: false });
         if (!updatedUser) return res.status(404).json({ success: false, message: 'Patient not found' });
         res.json({ success: true, message: 'Updated', user: updatedUser });
-    } catch (error) { res.status(500).json({ success: false, message: 'An internal error occurred' }); }
+    } catch (error) {
+        if (error && error.code === 11000) {
+            const keyStr = Object.keys(error.keyPattern || {}).join(',');
+            let fieldLabel = 'details';
+            if (keyStr.includes('aadhaarNumber')) fieldLabel = 'Aadhaar number';
+            else if (keyStr.includes('email')) fieldLabel = 'email address';
+            else if (keyStr.includes('phone')) fieldLabel = 'mobile number';
+            else if (keyStr.includes('patientId')) fieldLabel = 'patient ID';
+            return res.status(409).json({
+                success: false,
+                message: `A patient with this ${fieldLabel} already exists in this hospital.`
+            });
+        }
+        if (error && (error.name === 'CastError' || error.name === 'ValidationError')) {
+            return res.status(400).json({
+                success: false,
+                message: error.message || 'Invalid patient profile data.'
+            });
+        }
+        console.error('[PUT /api/reception/intake] Error updating patient profile:', {
+            name: error?.name,
+            code: error?.code,
+            message: error?.message
+        });
+        res.status(500).json({ success: false, message: 'An internal error occurred' });
+    }
 });
 
 // 4. APPOINTMENTS

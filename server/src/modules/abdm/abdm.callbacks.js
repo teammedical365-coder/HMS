@@ -22,11 +22,11 @@ const {
 // /user-initiated-linking/.., /consent/v3/.., /data-flow/.., /patient-share/.., and
 // /api/hiecm/(patient-share|hip|user-initiated-linking|consent|data-flow|v3|v0.5)/.. (plus /hiecm/..).
 // Suffix routing happens in abdm.inbox.processor.js.
-const ABDM_CALLBACK_PATH = /^\/(?:(?:api\/)?(?:(?:callbacks|hiecm)\/)?(?:v3\/|v0\.5\/|hip\/|hiu\/|user-initiated-linking\/|consent\/v3\/|data-flow\/|patient-share\/))/;
+const ABDM_CALLBACK_PATH = /^\/(?:(?:api\/)?(?:(?:callbacks|hiecm)\/)?(?:v3\/|v0\.5\/|hip\/|hiu\/|user-initiated-linking\/|consent\/(?:v3\/|request\/|hiu\/|(?:hip\/)?on-fetch|on-notify)|data-flow\/|patient-share\/|links?\/|health-information\/))/;
 const PATIENT_SHARE_CALLBACK_SUFFIX = /(?:\/patient\/share|\/patient-share\/v3\/share|\/patients\/profile\/share)$/i;
-// Official ABDM HIE-CM v3 async response callbacks (including /api/v3/patients/sms/on-notify)
-// may be sent by ABDM Gateway with REQUEST-ID, TIMESTAMP, X-HIP-ID and Bearer JWT while omitting X-CM-ID.
-const OPTIONAL_X_CM_ID_CALLBACK_PATH = /\/(?:patients\/sms\/on-notify|links\/context\/on-notify|token\/on-generate-token|hip\/v3\/links\/link\/token|on[-_]carecontext)$/i;
+// Official ABDM HIE-CM v3 async response & notification callbacks (HIP & HIU)
+// may be sent by ABDM Gateway with REQUEST-ID, TIMESTAMP, X-HIP-ID/X-HIU-ID and Bearer JWT while omitting X-CM-ID.
+const OPTIONAL_X_CM_ID_CALLBACK_PATH = /\/(?:patients\/sms\/on-notify|links?\/context\/on-notify|token\/on-generate-token|hip\/v3\/links?\/link\/token|(?:links?\/)?on[-_]carecontext|user-initiated-linking\/(?:v3\/)?(?:(?:patient|link)\/care-context\/)?(?:discover|init|confirm)|consent\/(?:v3\/)?request\/hip\/notify|(?:data-flow\/(?:v3\/)?)?hip\/health-information\/request|(?:data-flow\/(?:v3\/)?)?health-information\/notify|consent\/(?:v3\/)?request\/(?:hiu\/)?on-init|consent\/(?:v3\/)?request\/(?:hiu\/)?on-status|consent\/(?:v3\/)?(?:request\/)?hiu\/notify|hiu\/consent\/(?:v3\/)?(?:request\/)?notify|consent\/(?:v3\/)?(?:hiu\/)?on-fetch|(?:hiu\/)?(?:data-flow\/(?:v3\/)?)?health-information\/(?:cm|hiu)\/on-request|hiu\/(?:data-flow\/(?:v3\/)?)?health-information\/on-request|patient-share\/(?:v3\/)?on-share)$/i;
 
 // Ensure cluster rate-limiter configuration fails closed even if this module is mounted standalone
 validateAbdmRateLimiterConfig();
@@ -287,12 +287,20 @@ async function verifyAbdmCallback(req, res, next) {
         } else {
             const hasCorrelationProof = Boolean(
                 String(req.get('X-HIP-ID') || '').trim() ||
-                (req.body && ((req.body.response && req.body.response.requestId) || (req.body.resp && req.body.resp.requestId)))
+                String(req.get('X-HIU-ID') || '').trim() ||
+                (req.body && (
+                    (req.body.response && req.body.response.requestId) ||
+                    (req.body.resp && req.body.resp.requestId) ||
+                    (req.body.notification && (req.body.notification.consentRequestId || req.body.notification.consentId)) ||
+                    (req.body.hiRequest && req.body.hiRequest.transactionId) ||
+                    req.body.transactionId
+                ))
             );
             if (!hasCorrelationProof) {
                 return deny(res, 401, 'Missing correlation proof on callback omitting X-CM-ID', reqMeta);
             }
         }
+        req.abdmResolvedXCmId = cmHeaderPresent ? cm : String(config.xCmId || '').trim().toLowerCase();
 
         // 2. Cryptographic signature verification (JWKS or configured public key)
         const isProductionOrStaging =

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
-import { useAppDispatch } from '../../store/hooks';
+import { useAppDispatch, useAuth } from '../../store/hooks';
 import { updateUser as updateUserAction } from '../../store/slices/authSlice';
 import { adminAPI, uploadAPI, hospitalAPI, aiWalletAPI, labAPI } from '../../utils/api';
 import BedManagement from './BedManagement';
@@ -17,6 +17,7 @@ import {
     canAccessHipForUser,
     canAccessM3HiuSummary,
     canInspectM3Readiness,
+    getStaffAuthUser,
     safeReadStorageJson,
 } from '../../utils/abdmAccess';
 import '../administration/SuperAdmin.css';
@@ -259,7 +260,12 @@ const HospitalAdminDashboard = () => {
 
     const [stats, setStats] = useState({ totalUsers: 0, totalDoctors: 0, totalPatients: 0, totalRoles: 0 });
 
-    const currentUser = safeReadStorageJson('user', {});
+    const { user: reduxAuthUser } = useAuth();
+    const storedStaffUser = getStaffAuthUser();
+    const currentUser = useMemo(
+        () => (reduxAuthUser && Object.keys(reduxAuthUser).length > 0 ? reduxAuthUser : (storedStaffUser || {})),
+        [reduxAuthUser, storedStaffUser]
+    );
 
     // --- Stats & Date Filtering State ---
     const [datePreset, setDatePreset] = useState('all');
@@ -994,6 +1000,7 @@ const HospitalAdminDashboard = () => {
         { id: 'labpricing', label: 'Lab Pricing' },
         { id: 'aiwallet', label: 'AI Intelligence' },
         { id: 'accounts', label: 'Accounts' },
+        ...(canAccessM3HiuSummary(currentUser) ? [{ id: 'abdm-hiu', label: 'ABDM → HIU / Health Information' }] : []),
         { id: 'abdm', label: 'ABDM Readiness & Scan' },
     ];
 
@@ -3423,11 +3430,22 @@ const HospitalAdminDashboard = () => {
                     </div>
                 )}
 
+                {activeTab === 'abdm-hiu' && (
+                    <div className="tab-pane" data-testid="hospital-admin-hiu-section" style={{ display: 'grid', gap: '16px' }}>
+                        {canAccessM3HiuSummary(currentUser) ? (
+                            <AbdmHiuDashboard compact={false} portalContext="hospitaladmin" />
+                        ) : (
+                            <div style={{ padding: 20, borderRadius: 12, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontWeight: 600 }}>
+                                You are not authorized to access ABDM M3 HIU Health Information workflows.
+                            </div>
+                        )}
+                    </div>
+                )}
+
                 {activeTab === 'abdm' && (
                     <div className="tab-pane" style={{ display: 'grid', gap: '16px' }}>
                         {canInspectM3Readiness(currentUser) && <AbdmReadinessPanel mode="hospital" />}
                         {canAccessAbhaForUser(currentUser) && <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />}
-                        {canAccessM3HiuSummary(currentUser) && <AbdmHiuDashboard compact={true} />}
                         {canAccessHipForUser(currentUser) && <AbdmHipDashboard mode="hospital" />}
                         {!canInspectM3Readiness(currentUser) &&
                          !canAccessAbhaForUser(currentUser) &&

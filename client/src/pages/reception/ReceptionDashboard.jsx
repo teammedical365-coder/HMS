@@ -14,7 +14,7 @@ import autoTable from 'jspdf-autotable';
 import { 
     FiSearch, FiUserPlus, FiFileText, FiDollarSign, FiUsers, FiCalendar, FiHome, FiPlusSquare, 
     FiActivity, FiSliders, FiPhone, FiEye, FiUpload, FiMoreVertical, FiCpu, FiCheckCircle, FiClock, 
-    FiPrinter, FiFilter, FiX, FiAlertCircle 
+    FiPrinter, FiFilter, FiX, FiAlertCircle, FiShield 
 } from 'react-icons/fi';
 import { FaRupeeSign, FaHeartbeat } from 'react-icons/fa';
 import PaymentSection from '../../components/PaymentSection';
@@ -26,7 +26,7 @@ import './ReceptionDashboard.css';
 import './PatientRegistration.css';
 import CustomSelect from '../../components/common/CustomSelect';
 import { getAbdmLockedFields, resolveAuthorizedAadhaarFill } from '../../utils/abdmValidation';
-import { canAccessAbhaForUser, safeReadStorageJson } from '../../utils/abdmAccess';
+import { canAccessAbhaForUser, getCurrentAuthUser, safeReadStorageJson } from '../../utils/abdmAccess';
 
 const timeSlots = [
     '09:00', '09:30', '10:00', '10:30', '11:00', '11:30',
@@ -126,7 +126,12 @@ const computeStayDurationAndCost = (startDateTime, endDateTime, dailyRate) => {
 const ReceptionDashboard = ({ isPatientPortal = false }) => {
     const navigate = useNavigate();
     const location = useLocation();
-    const { user: currentUser } = useAuth();
+    const { user: authStateUser } = useAuth();
+    const currentUser = useMemo(() => (
+        (authStateUser && Object.keys(authStateUser).length > 0)
+            ? authStateUser
+            : (getCurrentAuthUser({ context: isPatientPortal ? 'patient' : 'staff' }) || null)
+    ), [authStateUser, isPatientPortal]);
     const { branding, hospitalName } = useBranding();
     const [appointments, setAppointments] = useState([]);
     const [doctorsList, setDoctorsList] = useState([]);
@@ -1245,25 +1250,26 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         const defaultFee = String(hospitalContext?.appointmentFee ?? '500');
         setIntakeForm(prev => ({
             ...prev,
-            firstName: getVal(patient.name).split(' ')[0],
-            lastName: getVal(patient.name).split(' ').slice(1).join(' '),
-            mobile: getVal(patient.phone),
-            email: getVal(patient.email),
-            aadhaar: p.aadhaar || '',
-            isAadhaarVerified: p.aadhaar ? true : false,
-            relationToPatient: p.relationToPatient || patient.relationToPatient || '',
-            address: patient.address || '',
-            houseNo: patient.houseNo || '',
-            street: patient.street || '',
-            city: patient.city || '',
-            state: patient.state || '',
-            zipCode: patient.zipCode || '',
-            avatar: patient.avatar || '',
-            age: patient.age || patient.fertilityProfile?.age || '',
-            gender: patient.gender || patient.fertilityProfile?.gender || '',
-            bloodGroup: patient.bloodGroup || patient.fertilityProfile?.bloodGroup || '',
-            dob: patient.dob || patient.fertilityProfile?.dob || '',
             ...p,
+            firstName: getVal(patient.name).split(' ')[0] || getVal(p.firstName),
+            lastName: getVal(patient.name).split(' ').slice(1).join(' ') || getVal(p.lastName),
+            mobile: getVal(patient.phone || p.mobile),
+            email: getVal(patient.email || p.email),
+            aadhaar: p.aadhaar || patient.aadhaarNumber || '',
+            isAadhaarVerified: Boolean(patient.isAadhaarVerified || p.aadhaar || patient.aadhaarNumber),
+            relationToPatient: p.relationToPatient || patient.relationToPatient || '',
+            address: patient.address || p.address || '',
+            houseNo: patient.houseNo || p.houseNo || '',
+            street: patient.street || p.street || '',
+            city: patient.city || p.city || '',
+            state: patient.state || p.state || '',
+            zipCode: patient.zipCode || p.zipCode || '',
+            avatar: patient.avatar || p.avatar || '',
+            age: patient.age || p.age || '',
+            gender: patient.gender || p.gender || '',
+            bloodGroup: patient.bloodGroup || p.bloodGroup || '',
+            dob: patient.dob || p.dob || '',
+            bio: p.bio || patient.bio || '',
             consultationFee: defaultFee,
             splitPayments: [{ method: 'Cash', amount: defaultFee }],
             department: '', doctor: '', visitDate: new Date().toISOString().split('T')[0], visitTime: ''
@@ -4511,6 +4517,30 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                         <div className="rec-card-bottom-half">
                                             <button className="rec-action-btn rec-btn-blue">
                                                 <span>Open Scan & Share</span>
+                                                <span className="rec-btn-arrow">→</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+                                {!isPatientPortal && (
+                                    <div
+                                        className="rec-quick-card rec-split-card rec-split-purple"
+                                        data-testid="reception-abdm-hiu-card"
+                                        onClick={() => navigate('/abdm/hiu')}
+                                    >
+                                        <div className="rec-card-top-half">
+                                            <div className="rec-card-icon-box rec-box-purple">
+                                                <FiShield />
+                                            </div>
+                                            <div className="rec-card-content">
+                                                <h4>ABDM HIU Dashboard</h4>
+                                                <p>Manage ABDM consent requests, health information access, patient consent status and HIU operations.</p>
+                                            </div>
+                                        </div>
+
+                                        <div className="rec-card-bottom-half">
+                                            <button type="button" className="rec-action-btn rec-btn-purple">
+                                                <span>Open HIU</span>
                                                 <span className="rec-btn-arrow">→</span>
                                             </button>
                                         </div>

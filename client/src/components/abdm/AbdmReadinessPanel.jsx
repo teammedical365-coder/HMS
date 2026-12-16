@@ -9,7 +9,6 @@ import {
     FiServer,
     FiClock,
     FiLock,
-    FiExternalLink,
     FiInfo,
     FiDatabase,
 } from 'react-icons/fi';
@@ -619,24 +618,23 @@ const AbdmReadinessPanel = ({ mode = 'hospital', hospitals = [] }) => {
                             </div>
                             {selectedFacilityId && (
                                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                                    <a
-                                        href={`/abdm/hiu?hospitalId=${encodeURIComponent(selectedFacilityId)}`}
+                                    <span
+                                        data-testid="superadmin-hiu-separation-note"
                                         style={{
                                             display: 'inline-flex',
                                             alignItems: 'center',
                                             gap: 5,
                                             fontSize: 12,
                                             fontWeight: 600,
-                                            color: '#1d4ed8',
+                                            color: '#1e3a8a',
                                             background: '#eff6ff',
                                             border: '1px solid #bfdbfe',
                                             borderRadius: 6,
                                             padding: '4px 10px',
-                                            textDecoration: 'none',
                                         }}
                                     >
-                                        Open HIU Workspace <FiExternalLink size={12} />
-                                    </a>
+                                        HIU patient operations managed by facility Hospital Admin
+                                    </span>
                                     <button
                                         type="button"
                                         onClick={() => handleSelectFacility('')}

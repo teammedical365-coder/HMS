@@ -71,15 +71,26 @@ function normalizeRoleString(rawRole) {
         .replace(/\s+/g, ' ');
 }
 
+export function extractUserHospitalId(user) {
+    if (!user || typeof user !== 'object') return '';
+    const raw = user.hospitalId;
+    if (!raw) return '';
+    if (typeof raw === 'object') {
+        return String(raw._id || raw.id || '').trim();
+    }
+    return String(raw).trim();
+}
+
 export function resolveNormalizedAbhaRole(user) {
     if (!user || typeof user !== 'object') return '';
-    return normalizeRoleString((user._roleData && user._roleData.name) || user.role || '');
+    return normalizeRoleString((user._roleData && user._roleData.name) || user.roleName || user.role || '');
 }
 
 export function isExplicitlyDeniedAbhaRole(user) {
     if (!user || typeof user !== 'object') return true;
     const candidates = [
         resolveNormalizedAbhaRole(user),
+        normalizeRoleString(user.roleName),
         normalizeRoleString(user.role),
         normalizeRoleString(user._roleData && user._roleData.name),
     ].filter(Boolean);
@@ -87,7 +98,7 @@ export function isExplicitlyDeniedAbhaRole(user) {
     if (candidates.length === 0) return true;
 
     return candidates.some((roleStr) => {
-        const compact = roleStr.replace(/[\s_]+/g, '');
+        const compact = roleStr.replace(/[\s_&-]+/g, '');
         if (DENIED_ABHA_ROLE_COMPACTS.has(compact)) return true;
         return DENIED_ABHA_ROLE_SUBSTRINGS.some((sub) => roleStr.includes(sub));
     });
@@ -96,9 +107,9 @@ export function isExplicitlyDeniedAbhaRole(user) {
 export function isPlatformAdminForAbha(user) {
     if (!user || typeof user !== 'object') return false;
     if (user.isPacificDemo || user.isDemoAccount) return false;
-    if (user.hospitalId) return false;
+    if (extractUserHospitalId(user)) return false;
     if (user._roleData && user._roleData.hospitalId) return false;
-    const roleCompact = resolveNormalizedAbhaRole(user).replace(/[\s_]+/g, '');
+    const roleCompact = resolveNormalizedAbhaRole(user).replace(/[\s_&-]+/g, '');
     return roleCompact === 'superadmin' || roleCompact === 'centraladmin';
 }
 
@@ -107,7 +118,7 @@ export function canAccessAbhaForUser(user) {
     if (isExplicitlyDeniedAbhaRole(user)) return false;
 
     const normalizedRole = resolveNormalizedAbhaRole(user);
-    const roleCompact = normalizedRole.replace(/[\s_]+/g, '');
+    const roleCompact = normalizedRole.replace(/[\s_&-]+/g, '');
 
     if (isPlatformAdminForAbha(user)) return true;
 
@@ -117,7 +128,7 @@ export function canAccessAbhaForUser(user) {
     }
 
     // All non-platform roles (clinical staff, admins, and patients) require a hospital/clinic context
-    if (!user.hospitalId) {
+    if (!extractUserHospitalId(user)) {
         return false;
     }
 
@@ -150,13 +161,13 @@ export function canAccessHipForUser(user) {
     if (isExplicitlyDeniedAbhaRole(user)) return false;
 
     const normalizedRole = resolveNormalizedAbhaRole(user);
-    const roleCompact = normalizedRole.replace(/[\s_]+/g, '');
+    const roleCompact = normalizedRole.replace(/[\s_&-]+/g, '');
     if (roleCompact === 'patient') return false;
 
     // Platform superadmin/centraladmin escalation remains blocked for demo accounts via isPlatformAdminForAbha
     if (isPlatformAdminForAbha(user)) return true;
     if (roleCompact === 'superadmin' || roleCompact === 'centraladmin') return false;
-    if (!user.hospitalId) return false;
+    if (!extractUserHospitalId(user)) return false;
 
     const hasRoleData = Boolean(user._roleData && typeof user._roleData === 'object');
     const perms = hasRoleData
@@ -186,9 +197,43 @@ const M3_CLINICAL_PRACTITIONER_COMPACTS = new Set([
     'maternitynurse',
 ]);
 
+// Assistants and Receptionists are denied by default and may access HIU ONLY when explicitly granted an ABDM HIU custom permission
+const M3_ASSISTANT_ASSISTED_COMPACTS = new Set([
+    'doctorassistant',
+    'assistant',
+    'clinicalassistant',
+]);
+
+const M3_RECEPTION_ASSISTED_COMPACTS = new Set([
+    'reception',
+    'receptionist',
+    'frontdesk',
+]);
+
+const M3_ASSISTANT_EXPLICIT_PERMISSIONS = Object.freeze({
+    INITIATE: ['abdm_hiu_initiate', 'abdm_hiu_manage', 'abdm_manage'],
+    VIEW_SUMMARY: ['abdm_hiu_view', 'abdm_hiu_initiate', 'abdm_hiu_decrypt', 'abdm_hiu_manage', 'abdm_manage'],
+    DECRYPT_FHIR: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+    VIEW_RECORDS: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+    ADMIN_PURGE: [],
+    READINESS: [],
+});
+
+const M3_RECEPTION_EXPLICIT_PERMISSIONS = Object.freeze({
+    INITIATE: ['abdm_hiu_initiate', 'abdm_hiu_manage', 'abdm_manage'],
+    VIEW_SUMMARY: ['abdm_hiu_view', 'abdm_hiu_initiate', 'abdm_hiu_decrypt', 'abdm_hiu_manage', 'abdm_manage'],
+    DECRYPT_FHIR: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+    VIEW_RECORDS: ['abdm_hiu_decrypt', 'abdm_hiu_view', 'abdm_hiu_manage', 'abdm_manage'],
+    ADMIN_PURGE: [],
+    READINESS: ['abdm_hiu_manage', 'abdm_manage'],
+});
+
 const M3_ADMIN_GOVERNANCE_COMPACTS = new Set([
     'hospitaladmin',
+    'hospitaladministrator',
     'clinicadmin',
+    'clinicadministrator',
+    'facilityadmin',
 ]);
 
 const M3_DENIED_ROLE_COMPACTS = new Set([
@@ -306,9 +351,10 @@ export function getCurrentAuthUser(options = {}) {
 
 function getTrustedM3RolePermissions(user) {
     if (!user || typeof user !== 'object') return [];
-    return (user._roleData && Array.isArray(user._roleData.permissions))
-        ? user._roleData.permissions
-        : [];
+    if (user._roleData && Array.isArray(user._roleData.permissions)) {
+        return user._roleData.permissions;
+    }
+    return Array.isArray(user.permissions) ? user.permissions : [];
 }
 
 export function getM3UserRoleProfile(user) {
@@ -327,21 +373,36 @@ export function getM3UserRoleProfile(user) {
         };
     }
     const isDemo = Boolean(user.isPacificDemo || user.isDemoAccount);
+    const isBlockedDemoAccount = Boolean(user.isDemoAccount && !user.isPacificDemo);
     const roleNormalized = resolveNormalizedAbhaRole(user);
     const roleCompact = roleNormalized.replace(/[\s_&-]+/g, '');
     const permissions = getTrustedM3RolePermissions(user);
 
     const platformAdmin = isPlatformAdminForAbha(user);
     const isPatient = roleCompact === 'patient';
-    const isDeniedRole = isDemo || M3_DENIED_ROLE_COMPACTS.has(roleCompact);
+    const isAssistantAssisted = M3_ASSISTANT_ASSISTED_COMPACTS.has(roleCompact);
+    const isReceptionAssisted = M3_RECEPTION_ASSISTED_COMPACTS.has(roleCompact);
+    const hasExplicitAssistantPerm = isAssistantAssisted &&
+        M3_ASSISTANT_EXPLICIT_PERMISSIONS.VIEW_SUMMARY.some((p) => permissions.includes(p));
+    const hasExplicitReceptionPerm = isReceptionAssisted &&
+        M3_RECEPTION_EXPLICIT_PERMISSIONS.VIEW_SUMMARY.some((p) => permissions.includes(p));
+    const isDeniedRole = isBlockedDemoAccount || (
+        M3_DENIED_ROLE_COMPACTS.has(roleCompact) &&
+        !hasExplicitAssistantPerm &&
+        !hasExplicitReceptionPerm
+    );
     const isClinicalPractitioner = !isDeniedRole && M3_CLINICAL_PRACTITIONER_COMPACTS.has(roleCompact);
     const isHospitalAdmin = !isDeniedRole && (
         M3_ADMIN_GOVERNANCE_COMPACTS.has(roleCompact) ||
-        (roleCompact === 'admin' && (permissions.includes('admin_manage_roles') || permissions.includes('admin_view_stats')))
+        (roleCompact === 'admin' && (
+            permissions.includes('admin_manage_roles') ||
+            permissions.includes('admin_view_stats') ||
+            permissions.includes('*')
+        ))
     );
 
     return {
-        valid: !isDemo && Boolean(roleCompact),
+        valid: !isBlockedDemoAccount && Boolean(roleCompact),
         roleNormalized,
         roleCompact,
         isPlatformAdmin: platformAdmin,
@@ -356,7 +417,7 @@ export function getM3UserRoleProfile(user) {
 
 export function canAccessM3HiuAction(user, action = 'VIEW_SUMMARY', options = {}) {
     if (!user || typeof user !== 'object') return false;
-    if (user.isPacificDemo || user.isDemoAccount) return false;
+    if (user.isDemoAccount && !user.isPacificDemo) return false;
 
     const normalizedAction = String(action || 'VIEW_SUMMARY').trim().toUpperCase();
     const isDecryptAction = normalizedAction === 'DECRYPT_FHIR' || normalizedAction === 'VIEW_RECORDS';
@@ -364,30 +425,54 @@ export function canAccessM3HiuAction(user, action = 'VIEW_SUMMARY', options = {}
     const roleCompact = normalizedRole.replace(/[\s_&-]+/g, '');
 
     if (isPlatformAdminForAbha(user)) {
-        if (isDecryptAction && options.requireTargetHospital && !options.targetHospitalId) {
-            return false;
-        }
-        return true;
+        if (normalizedAction === 'READINESS' || normalizedAction === 'ADMIN_PURGE') return true;
+        return false;
     }
     if (roleCompact === 'superadmin' || roleCompact === 'centraladmin') return false;
-    if (!user.hospitalId) return false;
+    const userHospitalId = extractUserHospitalId(user);
+    if (!userHospitalId) return false;
 
     if (roleCompact === 'patient') {
         return normalizedAction === 'VIEW_SUMMARY' || isDecryptAction;
     }
 
-    if (M3_DENIED_ROLE_COMPACTS.has(roleCompact)) return false;
-    if (user._roleData && user._roleData.hospitalId && String(user._roleData.hospitalId) !== String(user.hospitalId)) {
+    const perms = getTrustedM3RolePermissions(user);
+    const hasRoleData = Boolean(
+        (user._roleData && Array.isArray(user._roleData.permissions)) ||
+        Array.isArray(user.permissions)
+    );
+    const roleDataHospId = user._roleData && user._roleData.hospitalId
+        ? (typeof user._roleData.hospitalId === 'object' ? String(user._roleData.hospitalId._id || user._roleData.hospitalId.id || '').trim() : String(user._roleData.hospitalId).trim())
+        : '';
+    if (roleDataHospId && roleDataHospId !== userHospitalId) {
         return false;
     }
 
-    const perms = getTrustedM3RolePermissions(user);
-    const hasRoleData = Boolean(user._roleData && typeof user._roleData === 'object');
+    const isAssistantAssisted = M3_ASSISTANT_ASSISTED_COMPACTS.has(roleCompact);
+    const isReceptionAssisted = M3_RECEPTION_ASSISTED_COMPACTS.has(roleCompact);
+    if (M3_DENIED_ROLE_COMPACTS.has(roleCompact) && !isAssistantAssisted && !isReceptionAssisted) return false;
+    if (isAssistantAssisted) {
+        const targetHospIdStr = options.targetHospitalId
+            ? (typeof options.targetHospitalId === 'object' ? String(options.targetHospitalId._id || options.targetHospitalId.id || '').trim() : String(options.targetHospitalId).trim())
+            : '';
+        if (targetHospIdStr && targetHospIdStr !== userHospitalId) return false;
+        if (options.hasPatientLevelAccess === false) return false;
+        const allowedAssistantPerms = M3_ASSISTANT_EXPLICIT_PERMISSIONS[normalizedAction] || [];
+        return Boolean(hasRoleData && allowedAssistantPerms.some((p) => perms.includes(p)));
+    }
+    if (isReceptionAssisted) {
+        const targetHospIdStr = options.targetHospitalId
+            ? (typeof options.targetHospitalId === 'object' ? String(options.targetHospitalId._id || options.targetHospitalId.id || '').trim() : String(options.targetHospitalId).trim())
+            : '';
+        if (targetHospIdStr && targetHospIdStr !== userHospitalId) return false;
+        const allowedReceptionPerms = M3_RECEPTION_EXPLICIT_PERMISSIONS[normalizedAction] || [];
+        return Boolean(hasRoleData && allowedReceptionPerms.some((p) => perms.includes(p)));
+    }
 
     const isClinicalPractitioner = M3_CLINICAL_PRACTITIONER_COMPACTS.has(roleCompact);
     const isHospitalAdmin = M3_ADMIN_GOVERNANCE_COMPACTS.has(roleCompact) || (
         roleCompact === 'admin' &&
-        (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats'))
+        (perms.includes('admin_manage_roles') || perms.includes('admin_view_stats') || perms.includes('*'))
     );
     const requiredPerms = M3_CUSTOM_PERMISSIONS[normalizedAction] || M3_CUSTOM_PERMISSIONS.DECRYPT_FHIR;
     const hasCustomPerm = Boolean(hasRoleData && requiredPerms.some((p) => perms.includes(p)));
