@@ -20,9 +20,45 @@ const H = 8n;
 const OID_ID_EC_PUBLIC_KEY = Buffer.from([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
 const OID_PRIME_FIELD = Buffer.from([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x01]);
 const DER_OID_X25519 = Buffer.from([0x06, 0x03, 0x2b, 0x65, 0x6e]);
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const P256_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex');
 const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const HEX_MD5_REGEX = /^[0-9a-f]{32}$/i;
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function normalizeCurveName(curve) {
+    const clean = String(curve || '').trim().toLowerCase();
+    if (!clean) return null;
+    if (clean === 'curve25519') return 'Curve25519';
+    if (clean === 'x25519') return 'X25519';
+    if (clean === 'p-256' || clean === 'p256' || clean === 'secp256r1' || clean === 'prime256v1') return 'P-256';
+    return null;
+}
+
+function decodePublicKeyBuffer(encodedKey) {
+    if (typeof encodedKey !== 'string' || !encodedKey.trim()) {
+        throw new Error('Public key string is required');
+    }
+    const clean = encodedKey
+        .replace(/-----BEGIN[^-]+-----/g, '')
+        .replace(/-----END[^-]+-----/g, '')
+        .replace(/\s+/g, '');
+
+    let rawBuf;
+    if (/^(?:04)[0-9a-f]{128}$/i.test(clean)) {
+        rawBuf = Buffer.from(clean, 'hex');
+    } else {
+        if (clean.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(clean)) {
+            throw new Error('Public key is not valid canonical Base64 or 65-byte uncompressed hex');
+        }
+        rawBuf = Buffer.from(clean, 'base64');
+    }
+
+    if (!rawBuf || rawBuf.length === 0) {
+        throw new Error('Public key decoded to empty buffer');
+    }
+    return rawBuf;
+}
 
 function zeroizeBuffer(buf) {
     if (Buffer.isBuffer(buf)) {
@@ -328,28 +364,12 @@ function readDerTlv(buf, offset) {
  *  - Raw 65-byte uncompressed point (0x04 || X || Y) in base64 or hex
  * Validates curve equation on every parsed point.
  */
-function decodePublicKey(encodedKey) {
-    if (typeof encodedKey !== 'string' || !encodedKey.trim()) {
-        throw new Error('Public key string is required');
-    }
-    const clean = encodedKey
-        .replace(/-----BEGIN[^-]+-----/g, '')
-        .replace(/-----END[^-]+-----/g, '')
-        .replace(/\s+/g, '');
-
-    let rawBuf;
-    if (/^(?:04)[0-9a-f]{128}$/i.test(clean)) {
-        rawBuf = Buffer.from(clean, 'hex');
-    } else {
-        if (clean.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(clean)) {
-            throw new Error('Public key is not valid canonical Base64 or 65-byte uncompressed hex');
-        }
-        rawBuf = Buffer.from(clean, 'base64');
+function decodePublicKey(encodedKey, options = {}) {
+    if (options && (options.curve || options.allowExtendedFormats)) {
+        return parsePeerEcdhPublicKey(encodedKey, options);
     }
 
-    if (!rawBuf || rawBuf.length === 0) {
-        throw new Error('Public key decoded to empty buffer');
-    }
+    const rawBuf = decodePublicKeyBuffer(encodedKey);
 
     if (rawBuf.includes(DER_OID_X25519)) {
         throw new Error('Montgomery X25519 (OID 1.3.101.110) is unsupported for ABDM Fidelius Curve25519');
@@ -416,6 +436,90 @@ function decodePublicKey(encodedKey) {
     return pt;
 }
 
+/**
+ * Curve-aware ECDH public key parser supporting all ABDM / Fidelius / SDK formats:
+ * - BouncyCastle Curve25519 (Wei25519): 309-byte SPKI DER or 65-byte uncompressed 0x04||X||Y
+ * - Montgomery X25519: 32-byte raw public key or 44-byte X.509 SPKI DER (trailing 32 bytes)
+ * - NIST P-256 (prime256v1): 65-byte uncompressed 0x04||X||Y or 91-byte X.509 SPKI DER
+ */
+function parsePeerEcdhPublicKey(encodedKey, { curve = 'Curve25519' } = {}) {
+    const curveNorm = curve ? normalizeCurveName(curve) : 'Curve25519';
+    if (!curveNorm) {
+        throw new Error(`Unsupported ECDH curve: '${curve}'`);
+    }
+
+    const rawBuf = decodePublicKeyBuffer(encodedKey);
+
+    if (curveNorm === 'P-256') {
+        let spkiBuf;
+        let format;
+        if (rawBuf.length === 65 && rawBuf[0] === 0x04) {
+            spkiBuf = Buffer.concat([P256_SPKI_PREFIX, rawBuf]);
+            format = 'p256-uncompressed';
+        } else if (rawBuf[0] === 0x30) {
+            spkiBuf = rawBuf;
+            format = 'p256-spki';
+        } else {
+            throw new Error('Unsupported P-256 public key encoding (expected 65-byte 0x04 point or SPKI DER)');
+        }
+        const keyObject = crypto.createPublicKey({ key: spkiBuf, format: 'der', type: 'spki' });
+        if (keyObject.asymmetricKeyType !== 'ec' || keyObject.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+            throw new Error('Decoded SPKI key is not P-256 (prime256v1)');
+        }
+        const rawPoint = keyObject.export({ type: 'spki', format: 'der' }).subarray(-65);
+        return {
+            kind: 'p256',
+            curve: 'P-256',
+            format,
+            keyObject,
+            rawX: Buffer.from(rawPoint.subarray(1, 33)),
+        };
+    }
+
+    // Montgomery X25519: 32-byte raw or 44-byte X.509 SPKI DER (accepted for X25519 and curve25519 aliases)
+    if (rawBuf.length === 32) {
+        if (rawBuf.every((b) => b === 0)) {
+            throw new Error('Invalid all-zero X25519 public key');
+        }
+        const spkiBuf = Buffer.concat([X25519_SPKI_PREFIX, rawBuf]);
+        const keyObject = crypto.createPublicKey({ key: spkiBuf, format: 'der', type: 'spki' });
+        return {
+            kind: 'x25519',
+            curve: 'X25519',
+            format: 'x25519-raw',
+            keyObject,
+            rawX: Buffer.from(rawBuf),
+        };
+    }
+
+    if (rawBuf.length === 44 && rawBuf.subarray(0, X25519_SPKI_PREFIX.length).equals(X25519_SPKI_PREFIX)) {
+        const trailing32 = Buffer.from(rawBuf.subarray(X25519_SPKI_PREFIX.length));
+        if (trailing32.every((b) => b === 0)) {
+            throw new Error('Invalid all-zero X25519 SPKI public key');
+        }
+        const keyObject = crypto.createPublicKey({ key: rawBuf, format: 'der', type: 'spki' });
+        return {
+            kind: 'x25519',
+            curve: 'X25519',
+            format: 'x25519-spki',
+            keyObject,
+            rawX: trailing32,
+        };
+    }
+
+    // Standard ABDM Fidelius Short Weierstrass Curve25519 (309-byte SPKI or 65-byte 0x04||X||Y)
+    const pt = decodePublicKey(encodedKey);
+    return {
+        kind: 'wei25519',
+        curve: 'Curve25519',
+        format: rawBuf.length === 65 ? 'wei25519-uncompressed' : 'wei25519-spki',
+        point: pt,
+        x: pt.x,
+        y: pt.y,
+        rawX: bigIntToFixedBuffer(pt.x, 32),
+    };
+}
+
 function generateRandomScalar() {
     while (true) {
         const bytes = crypto.randomBytes(32);
@@ -428,16 +532,94 @@ function generateRandomScalar() {
 }
 
 /**
- * Generates ephemeral Curve25519 keypair + 32-byte nonce in exact ABDM Fidelius `keyMaterial` format.
+ * Generates ephemeral ECDH keypair + 32-byte nonce in ABDM Fidelius `keyMaterial` format.
+ * When `peerKeyMaterial` (or `peerPublicKeyBase64` + `peerCurve`) uses X25519 or P-256, generates a
+ * matching ephemeral keypair and `dhPublicKey.keyValue` format; otherwise uses canonical Curve25519 SPKI.
  */
-function generateKeyMaterial({ expiryMs = 15 * 60 * 1000 } = {}) {
-    const priv = generateRandomScalar();
-    const pubPoint = scalarMul(priv, { x: GX, y: GY });
-    const publicKeyBase64 = encodePublicKeySpkiBase64(pubPoint);
+function generateKeyMaterial({
+    expiryMs = 15 * 60 * 1000,
+    peerKeyMaterial = null,
+    peerPublicKeyBase64 = null,
+    peerCurve = null,
+} = {}) {
     const nonceBase64 = crypto.randomBytes(32).toString('base64');
     const expiry = formatAbdmTimestamp(Date.now() + expiryMs);
 
+    const resolvedPeerKey = peerPublicKeyBase64 || (peerKeyMaterial && peerKeyMaterial.dhPublicKey && peerKeyMaterial.dhPublicKey.keyValue) || null;
+    const resolvedPeerCurve = peerCurve || (peerKeyMaterial && peerKeyMaterial.curve) || null;
+
+    let peerDescriptor = null;
+    if (resolvedPeerKey) {
+        peerDescriptor = parsePeerEcdhPublicKey(resolvedPeerKey, { curve: resolvedPeerCurve || 'Curve25519' });
+    } else if (resolvedPeerCurve) {
+        const norm = normalizeCurveName(resolvedPeerCurve);
+        if (norm === 'X25519') peerDescriptor = { kind: 'x25519', format: 'x25519-spki' };
+        else if (norm === 'P-256') peerDescriptor = { kind: 'p256', format: 'p256-spki' };
+    }
+
+    if (peerDescriptor && peerDescriptor.kind === 'x25519') {
+        const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+        const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+        const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+        const publicKeyBase64 = peerDescriptor.format === 'x25519-raw'
+            ? spkiDer.subarray(X25519_SPKI_PREFIX.length).toString('base64')
+            : spkiDer.toString('base64');
+        const outCurve = peerKeyMaterial && typeof peerKeyMaterial.curve === 'string' && peerKeyMaterial.curve.trim()
+            ? peerKeyMaterial.curve.trim()
+            : 'X25519';
+
+        return {
+            kind: 'x25519',
+            privateKeyPem,
+            publicKeyBase64,
+            nonceBase64,
+            expiry,
+            keyMaterial: {
+                cryptoAlg: 'ECDH',
+                curve: outCurve,
+                dhPublicKey: {
+                    expiry,
+                    parameters: 'Curve25519/32byte random key',
+                    keyValue: publicKeyBase64,
+                },
+                nonce: nonceBase64,
+            },
+        };
+    }
+
+    if (peerDescriptor && peerDescriptor.kind === 'p256') {
+        const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+        const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+        const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+        const publicKeyBase64 = peerDescriptor.format === 'p256-uncompressed'
+            ? spkiDer.subarray(-65).toString('base64')
+            : spkiDer.toString('base64');
+
+        return {
+            kind: 'p256',
+            privateKeyPem,
+            publicKeyBase64,
+            nonceBase64,
+            expiry,
+            keyMaterial: {
+                cryptoAlg: 'ECDH',
+                curve: 'P-256',
+                dhPublicKey: {
+                    expiry,
+                    parameters: 'P-256/32byte random key',
+                    keyValue: publicKeyBase64,
+                },
+                nonce: nonceBase64,
+            },
+        };
+    }
+
+    const priv = generateRandomScalar();
+    const pubPoint = scalarMul(priv, { x: GX, y: GY });
+    const publicKeyBase64 = encodePublicKeySpkiBase64(pubPoint);
+
     return {
+        kind: 'wei25519',
         privateKeyHex: priv.toString(16).padStart(64, '0'),
         publicKeyBase64,
         nonceBase64,
@@ -465,20 +647,26 @@ function generateKeyMaterial({ expiryMs = 15 * 60 * 1000 } = {}) {
  */
 function deriveSessionKeyAndIv({
     privateKeyHex,
+    privateKeyPem = null,
     peerPublicKeyBase64,
+    peerCurve = null,
     senderNonceBase64,
     receiverNonceBase64,
 } = {}) {
-    if (!privateKeyHex || !/^[0-9a-f]{1,64}$/i.test(String(privateKeyHex).trim())) {
-        throw new Error('Valid hex privateKeyHex is required');
-    }
-    const priv = BigInt(`0x${String(privateKeyHex).trim()}`);
-    if (priv <= 0n || priv >= N) {
-        throw new Error('Private key out of valid Curve25519 scalar range');
+    let peerDescriptor;
+    if (peerCurve) {
+        peerDescriptor = parsePeerEcdhPublicKey(peerPublicKeyBase64, { curve: peerCurve });
+    } else {
+        // Auto-detect X25519 32-byte/44-byte SPKI if privateKeyPem is supplied without privateKeyHex
+        const rawTry = privateKeyPem && !privateKeyHex ? parsePeerEcdhPublicKey(peerPublicKeyBase64, { curve: 'X25519' }) : null;
+        if (rawTry) {
+            peerDescriptor = rawTry;
+        } else {
+            const pt = decodePublicKey(peerPublicKeyBase64);
+            peerDescriptor = { kind: 'wei25519', point: pt };
+        }
     }
 
-    const peerPoint = decodePublicKey(peerPublicKeyBase64);
-    const sharedPoint = scalarMul(priv, peerPoint);
     let sharedSecret = null;
     let senderNonce = null;
     let receiverNonce = null;
@@ -486,7 +674,29 @@ function deriveSessionKeyAndIv({
     let aesKey = null;
 
     try {
-        sharedSecret = bigIntToFixedBuffer(sharedPoint.x, 32);
+        if (peerDescriptor.kind === 'x25519' || peerDescriptor.kind === 'p256') {
+            if (!privateKeyPem) {
+                throw new Error(`privateKeyPem is required for ${peerDescriptor.curve} ECDH`);
+            }
+            const privKeyObj = crypto.createPrivateKey(privateKeyPem);
+            sharedSecret = crypto.diffieHellman({
+                privateKey: privKeyObj,
+                publicKey: peerDescriptor.keyObject,
+            });
+            if (sharedSecret.every((b) => b === 0)) {
+                throw new Error('Resulting ECDH shared secret is all zeros');
+            }
+        } else {
+            if (!privateKeyHex || !/^[0-9a-f]{1,64}$/i.test(String(privateKeyHex).trim())) {
+                throw new Error('Valid hex privateKeyHex is required');
+            }
+            const priv = BigInt(`0x${String(privateKeyHex).trim()}`);
+            if (priv <= 0n || priv >= N) {
+                throw new Error('Private key out of valid Curve25519 scalar range');
+            }
+            const sharedPoint = scalarMul(priv, peerDescriptor.point);
+            sharedSecret = bigIntToFixedBuffer(sharedPoint.x, 32);
+        }
 
         const sClean = String(senderNonceBase64 || '').trim();
         const rClean = String(receiverNonceBase64 || '').trim();
@@ -537,8 +747,10 @@ function deriveSessionKeyAndIv({
 function encryptFhirPayload({
     plaintext,
     senderPrivateKeyHex,
+    senderPrivateKeyPem = null,
     senderNonceBase64,
     receiverPublicKeyBase64,
+    receiverCurve = null,
     receiverNonceBase64,
 } = {}) {
     const rawStr = typeof plaintext === 'string'
@@ -552,7 +764,9 @@ function encryptFhirPayload({
 
         session = deriveSessionKeyAndIv({
             privateKeyHex: senderPrivateKeyHex,
+            privateKeyPem: senderPrivateKeyPem,
             peerPublicKeyBase64: receiverPublicKeyBase64,
+            peerCurve: receiverCurve,
             senderNonceBase64,
             receiverNonceBase64,
         });
@@ -583,8 +797,10 @@ function encryptFhirPayload({
 function decryptFhirPayload({
     encryptedBase64,
     receiverPrivateKeyHex,
+    receiverPrivateKeyPem = null,
     receiverNonceBase64,
     senderPublicKeyBase64,
+    senderCurve = null,
     senderNonceBase64,
     expectedChecksum = null,
     checksum = null,
@@ -615,7 +831,9 @@ function decryptFhirPayload({
     try {
         session = deriveSessionKeyAndIv({
             privateKeyHex: receiverPrivateKeyHex,
+            privateKeyPem: receiverPrivateKeyPem,
             peerPublicKeyBase64: senderPublicKeyBase64,
+            peerCurve: senderCurve,
             senderNonceBase64,
             receiverNonceBase64,
         });
@@ -663,6 +881,8 @@ function createCryptoProvider({ mode = 'native', cliPath = null } = {}) {
         pointAdd,
         encodePublicKeySpkiBase64,
         decodePublicKey,
+        parsePeerEcdhPublicKey,
+        normalizeCurveName,
         generateKeyMaterial,
         deriveSessionKeyAndIv,
         encryptFhirPayload,
@@ -684,6 +904,8 @@ module.exports = {
     scalarMul,
     encodePublicKeySpkiBase64,
     decodePublicKey,
+    parsePeerEcdhPublicKey,
+    normalizeCurveName,
     generateKeyMaterial,
     deriveSessionKeyAndIv,
     encryptFhirPayload,

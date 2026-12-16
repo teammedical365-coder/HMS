@@ -1167,4 +1167,240 @@ describe('ABDM M2 (HIE-CM v3) Phase 3 Consent, FHIR R4, Fidelius & HI Data Flow'
         assert.equal(m1Res.handled, false);
         assert.equal(m1Res.reason, 'UNMATCHED_PATH');
     });
+
+    it('Test 7: NHA PHR App 65B uncompressed curve25519, 32B/44B X25519 & P-256 keyMaterial validate without ABDM-1112 and encrypt/decrypt cleanly', async () => {
+        const consentModels = {
+            HipCareContext: createInMemoryMongooseModel(HipCareContext),
+            HipConsentArtefact: createInMemoryMongooseModel(HipConsentArtefact),
+            HipDataTransferJob: createInMemoryMongooseModel(HipDataTransferJob),
+        };
+        const hospA = oid();
+        const patId = oid();
+        const { createHipConsentService } = require('../../src/modules/abdmHip/hipConsent.service');
+        const { createHipDataFlowService } = require('../../src/modules/abdmHip/hipDataFlow.service');
+
+        const consentService = createHipConsentService({
+            models: consentModels,
+            gateway: { sendConsentOnNotify: async () => ({ status: 202 }) },
+            cryptoService: hipCrypto,
+        });
+
+        await consentModels.HipConsentArtefact.create({
+            hospitalId: hospA,
+            hipId: 'IN0810041464',
+            consentId: 'nha-phr-consent-1',
+            status: 'GRANTED',
+            patientAbhaAddress: 'manish.kumar@sbx',
+            patientId: patId,
+            patientModel: 'User',
+            hiTypes: ['OPConsultation'],
+            careContexts: [{ patientReference: 'MRN-PHR-1', careContextReference: 'CC-PHR-1' }],
+            permission: {
+                dateRange: { from: new Date('2026-01-01T00:00:00.000Z'), to: new Date('2026-12-31T23:59:59.000Z') },
+                dataEraseAt: new Date('2027-12-31T23:59:59.000Z'),
+            },
+        });
+
+        await consentModels.HipCareContext.create({
+            hospitalId: hospA,
+            hipId: 'IN0810041464',
+            patientId: patId,
+            patientModel: 'User',
+            patientReference: 'MRN-PHR-1',
+            abhaAddress: 'manish.kumar@sbx',
+            referenceNumber: 'CC-PHR-1',
+            display: 'OPD Visit — PHR Test',
+            hiType: 'OPConsultation',
+            sourceDb: 'master',
+            sourceModel: 'Appointment',
+            sourceRecordId: String(oid()),
+            linkStatus: 'LINKED',
+            linkMethod: 'HIP_INITIATED',
+            recordDate: new Date('2026-06-15T10:00:00.000Z'),
+        });
+
+        const nhaPhrKeyValue = 'BCMd/7Jui41g9grPbaWmhSwe0tso6MzHx/4eUucKhcE0YGGIoKH7FBEayB4Y6ZznEdEL7z8cIdMDlGhblw1PByQ=';
+        const receiverNonce = crypto.randomBytes(32).toString('base64');
+        const futureExpiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+        // 1. Case-insensitive curve25519 + exact NHA PHR App 65-byte keyValue passes validateConsentForDataRequest
+        for (const curveVariant of ['curve25519', 'Curve25519', 'CURVE25519']) {
+            const check = await consentService.validateConsentForDataRequest({
+                hospitalId: hospA,
+                consentId: 'nha-phr-consent-1',
+                requestedDateRange: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T23:59:59.000Z' },
+                keyMaterial: {
+                    cryptoAlg: 'ECDH',
+                    curve: curveVariant,
+                    dhPublicKey: { keyValue: nhaPhrKeyValue, expiry: futureExpiry, parameters: 'Curve25519/32byte random key' },
+                    nonce: receiverNonce,
+                },
+            });
+            assert.equal(check.valid, true, `Expected valid=true for curve=${curveVariant}, got ${check.code}: ${check.message}`);
+        }
+
+        // Direct encryptFhirPayload with exact NHA PHR App keyValue succeeds cleanly
+        const nhaKeyMaterial = {
+            cryptoAlg: 'ECDH',
+            curve: 'curve25519',
+            dhPublicKey: { keyValue: nhaPhrKeyValue, expiry: futureExpiry },
+            nonce: receiverNonce,
+        };
+        const senderKeysForNha = hipCrypto.generateKeyMaterial({ peerKeyMaterial: nhaKeyMaterial });
+        const encNha = hipCrypto.encryptFhirPayload({
+            plaintext: JSON.stringify({ resourceType: 'Bundle', id: 'nha-phr-1' }),
+            senderPrivateKeyHex: senderKeysForNha.privateKeyHex,
+            senderPrivateKeyPem: senderKeysForNha.privateKeyPem,
+            senderNonceBase64: senderKeysForNha.nonceBase64,
+            receiverPublicKeyBase64: nhaPhrKeyValue,
+            receiverCurve: 'curve25519',
+            receiverNonceBase64: receiverNonce,
+        });
+        assert.ok(encNha.encryptedBase64);
+        assert.match(encNha.checksum, /^[0-9a-f]{32}$/);
+
+        // End-to-end HipDataFlowService transfer with exact NHA PHR App keyMaterial succeeds without ABDM-1112
+        const gatewayPushes = [];
+        const gatewayOnReq = [];
+        const dataFlowService = createHipDataFlowService({
+            models: consentModels,
+            consentService,
+            cryptoService: hipCrypto,
+            fhirBuilder: hipFhirBuilder,
+            config: { dataPushEnabled: true },
+            patientResolver: {
+                resolveActiveHospitalById: async () => ({ _id: hospA, name: 'Pacific Hospital', abdm: { hipId: 'IN0810041464' } }),
+                resolvePatientById: async () => ({ patientId: String(patId), patientReference: 'MRN-PHR-1', name: 'Manish Kumar', gender: 'M', dob: '1994-05-01', abhaAddress: 'manish.kumar@sbx' }),
+                resolveClinicalSourceRecord: async () => ({ _id: 'apt-phr-1', appointmentDate: '2026-06-15', chiefComplaint: 'Follow-up', notes: 'Stable' }),
+            },
+            gateway: {
+                sendOnHealthInfoRequest: async (arg) => { gatewayOnReq.push(arg); return { status: 202 }; },
+                pushEncryptedHealthInfo: async (url, payload) => { gatewayPushes.push({ url, payload }); return { status: 202 }; },
+                sendHealthInfoNotify: async () => ({ status: 202 }),
+            },
+        });
+
+        const dfRes = await dataFlowService.handleHealthInfoRequest({
+            hospitalId: hospA,
+            hipId: 'IN0810041464',
+            requestId: 'req-nha-phr-65b',
+            payload: {
+                transactionId: 'tx-nha-phr-65b',
+                hiRequest: {
+                    consent: { id: 'nha-phr-consent-1' },
+                    dateRange: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T23:59:59.000Z' },
+                    dataPushUrl: 'https://apissbx.abdm.gov.in/abha/api/v3/patient-hiu/app/v0.5/health-information/transfer',
+                    keyMaterial: nhaKeyMaterial,
+                },
+            },
+        });
+        assert.equal(dfRes.accepted, true);
+        assert.equal(dfRes.status, 'TRANSFERRED');
+        assert.equal(gatewayOnReq[0].body.hiRequest.sessionStatus, 'ACKNOWLEDGED');
+        assert.equal(gatewayPushes.length, 1);
+        assert.equal(gatewayPushes[0].payload.entries.length, 1);
+
+        // 2. 32-byte raw X25519 & 44-byte X.509 SPKI DER X25519 keys validate + round-trip encrypt/decrypt
+        const xPair = crypto.generateKeyPairSync('x25519');
+        const xSpkiDer = xPair.publicKey.export({ type: 'spki', format: 'der' });
+        const xSpkiB64 = xSpkiDer.toString('base64');
+        const xRaw32B64 = xSpkiDer.subarray(12).toString('base64');
+        const xPrivPem = xPair.privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+        for (const [label, peerPubB64, expectedOutBytes] of [
+            ['x25519-raw-32', xRaw32B64, 32],
+            ['x25519-spki-44', xSpkiB64, 44],
+        ]) {
+            const xCheck = await consentService.validateConsentForDataRequest({
+                hospitalId: hospA,
+                consentId: 'nha-phr-consent-1',
+                requestedDateRange: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T23:59:59.000Z' },
+                keyMaterial: {
+                    cryptoAlg: 'ECDH',
+                    curve: 'X25519',
+                    dhPublicKey: { keyValue: peerPubB64, expiry: futureExpiry },
+                    nonce: receiverNonce,
+                },
+            });
+            assert.equal(xCheck.valid, true, `Expected valid=true for ${label}`);
+
+            const senderX = hipCrypto.generateKeyMaterial({
+                peerPublicKeyBase64: peerPubB64,
+                peerCurve: 'X25519',
+            });
+            assert.equal(Buffer.from(senderX.publicKeyBase64, 'base64').length, expectedOutBytes);
+            const encX = hipCrypto.encryptFhirPayload({
+                plaintext: `{"mode":"${label}"}`,
+                senderPrivateKeyPem: senderX.privateKeyPem,
+                senderNonceBase64: senderX.nonceBase64,
+                receiverPublicKeyBase64: peerPubB64,
+                receiverCurve: 'X25519',
+                receiverNonceBase64: receiverNonce,
+            });
+            const decX = hipCrypto.decryptFhirPayload({
+                encryptedBase64: encX.encryptedBase64,
+                receiverPrivateKeyPem: xPrivPem,
+                receiverNonceBase64: receiverNonce,
+                senderPublicKeyBase64: senderX.publicKeyBase64,
+                senderCurve: 'X25519',
+                senderNonceBase64: senderX.nonceBase64,
+                expectedChecksum: encX.checksum,
+            });
+            assert.equal(decX, `{"mode":"${label}"}`);
+        }
+
+        // 3. 65-byte uncompressed P-256 point validates + round-trip encrypt/decrypt
+        const p256Pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+        const p256Raw65B64 = p256Pair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-65).toString('base64');
+        const p256PrivPem = p256Pair.privateKey.export({ type: 'pkcs8', format: 'pem' });
+        const pCheck = await consentService.validateConsentForDataRequest({
+            hospitalId: hospA,
+            consentId: 'nha-phr-consent-1',
+            requestedDateRange: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T23:59:59.000Z' },
+            keyMaterial: {
+                cryptoAlg: 'ECDH',
+                curve: 'P-256',
+                dhPublicKey: { keyValue: p256Raw65B64, expiry: futureExpiry },
+                nonce: receiverNonce,
+            },
+        });
+        assert.equal(pCheck.valid, true);
+        const senderP256 = hipCrypto.generateKeyMaterial({ peerPublicKeyBase64: p256Raw65B64, peerCurve: 'P-256' });
+        assert.equal(Buffer.from(senderP256.publicKeyBase64, 'base64').length, 65);
+        const encP256 = hipCrypto.encryptFhirPayload({
+            plaintext: '{"mode":"p256"}',
+            senderPrivateKeyPem: senderP256.privateKeyPem,
+            senderNonceBase64: senderP256.nonceBase64,
+            receiverPublicKeyBase64: p256Raw65B64,
+            receiverCurve: 'P-256',
+            receiverNonceBase64: receiverNonce,
+        });
+        const decP256 = hipCrypto.decryptFhirPayload({
+            encryptedBase64: encP256.encryptedBase64,
+            receiverPrivateKeyPem: p256PrivPem,
+            receiverNonceBase64: receiverNonce,
+            senderPublicKeyBase64: senderP256.publicKeyBase64,
+            senderCurve: 'P-256',
+            senderNonceBase64: senderP256.nonceBase64,
+            expectedChecksum: encP256.checksum,
+        });
+        assert.equal(decP256, '{"mode":"p256"}');
+
+        // 4. Unsupported curve & all-zero 32B X25519 still reject with ABDM-1112
+        const badCurveRes = await consentService.validateConsentForDataRequest({
+            hospitalId: hospA,
+            consentId: 'nha-phr-consent-1',
+            requestedDateRange: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T23:59:59.000Z' },
+            keyMaterial: { cryptoAlg: 'ECDH', curve: 'secp256k1', dhPublicKey: { keyValue: nhaPhrKeyValue, expiry: futureExpiry }, nonce: receiverNonce },
+        });
+        assert.equal(badCurveRes.code, 'ABDM-1112');
+
+        const zeroX25519Res = await consentService.validateConsentForDataRequest({
+            hospitalId: hospA,
+            consentId: 'nha-phr-consent-1',
+            requestedDateRange: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T23:59:59.000Z' },
+            keyMaterial: { cryptoAlg: 'ECDH', curve: 'X25519', dhPublicKey: { keyValue: Buffer.alloc(32).toString('base64'), expiry: futureExpiry }, nonce: receiverNonce },
+        });
+        assert.equal(zeroX25519Res.code, 'ABDM-1112');
+    });
 });

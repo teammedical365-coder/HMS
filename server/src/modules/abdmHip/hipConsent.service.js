@@ -295,7 +295,14 @@ function createHipConsentService({
             };
         }
 
-        if (keyMaterial.cryptoAlg !== 'ECDH' || keyMaterial.curve !== 'Curve25519') {
+        const cryptoAlgNorm = String(keyMaterial.cryptoAlg || '').trim().toUpperCase();
+        const curveNorm = typeof cryptoService.normalizeCurveName === 'function'
+            ? cryptoService.normalizeCurveName(keyMaterial.curve)
+            : (['curve25519', 'x25519'].includes(String(keyMaterial.curve || '').trim().toLowerCase())
+                ? String(keyMaterial.curve).trim()
+                : null);
+
+        if (cryptoAlgNorm !== 'ECDH' || !curveNorm) {
             return {
                 valid: false,
                 code: 'ABDM-1112',
@@ -336,7 +343,11 @@ function createHipConsentService({
         }
 
         try {
-            cryptoService.decodePublicKey(dhPub.keyValue);
+            if (typeof cryptoService.parsePeerEcdhPublicKey === 'function') {
+                cryptoService.parsePeerEcdhPublicKey(dhPub.keyValue, { curve: keyMaterial.curve });
+            } else {
+                cryptoService.decodePublicKey(dhPub.keyValue);
+            }
         } catch (_) {
             return {
                 valid: false,

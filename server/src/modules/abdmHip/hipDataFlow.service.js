@@ -406,11 +406,15 @@ function createHipDataFlowService({
             return true;
         });
 
-        // One fresh ephemeral Curve25519 keypair + 32-byte nonce per transaction
-        const senderKeys = cryptoService.generateKeyMaterial({ expiryMs: 15 * 60 * 1000 });
+        // One fresh ephemeral ECDH keypair + 32-byte nonce per transaction (matching HIU curve/key format)
+        const senderKeys = cryptoService.generateKeyMaterial({
+            expiryMs: 15 * 60 * 1000,
+            peerKeyMaterial: job.hiuKeyMaterial,
+        });
         job.hipPublicKey = senderKeys.publicKeyBase64;
 
         const receiverPublicKeyBase64 = job.hiuKeyMaterial && job.hiuKeyMaterial.dhPublicKey && job.hiuKeyMaterial.dhPublicKey.keyValue;
+        const receiverCurve = job.hiuKeyMaterial && job.hiuKeyMaterial.curve;
         const receiverNonceBase64 = job.hiuKeyMaterial && job.hiuKeyMaterial.nonce;
 
         const builtEntries = [];
@@ -459,8 +463,10 @@ function createHipDataFlowService({
                 const encrypted = cryptoService.encryptFhirPayload({
                     plaintext: JSON.stringify(bundle),
                     senderPrivateKeyHex: senderKeys.privateKeyHex,
+                    senderPrivateKeyPem: senderKeys.privateKeyPem,
                     senderNonceBase64: senderKeys.nonceBase64,
                     receiverPublicKeyBase64,
+                    receiverCurve,
                     receiverNonceBase64,
                 });
 
