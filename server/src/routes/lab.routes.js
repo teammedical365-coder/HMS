@@ -170,17 +170,22 @@ router.post('/upload-report/:reportId', verifyToken, verifyLab, upload.single('r
         const report = await LabReport.findOne(reportFilter);
         if (!report) return res.status(404).json({ message: 'Report request not found or access denied.' });
 
-        // Upload to ImageKit
+        // Upload to Object Storage / ImageKit
         const fileResult = await imagekit.upload({
             file: req.file.buffer,
             fileName: `lab_report_${report.patientId}_${Date.now()}`,
-            folder: '/crm/lab_reports'
+            folder: '/crm/lab_reports',
+            hospitalId: report.hospitalId || req.hospitalId || req.user?.hospitalId,
+            category: 'lab-reports',
+            contentType: req.file.mimetype
         });
 
         // Update Lab Report Status
         report.reportFile = {
             url: fileResult.url,
             fileId: fileResult.fileId,
+            storageKey: fileResult.storageKey,
+            storageProvider: fileResult.storageProvider,
             name: req.file.originalname,
             uploadedAt: new Date()
         };

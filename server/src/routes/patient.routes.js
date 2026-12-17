@@ -507,6 +507,9 @@ router.post('/:id/consent', verifyToken, resolveTenant, consentUpload.single('co
             file: req.file.buffer,
             fileName: `consent_${userId}_${Date.now()}_${safeOriginalName}`,
             folder: '/consent-forms',
+            hospitalId: req.hospitalId || req.user?.hospitalId || user.hospitalId,
+            category: 'consent-forms',
+            contentType: req.file.mimetype,
             tags: ['consent', req.file.mimetype]
         });
 
@@ -522,6 +525,8 @@ router.post('/:id/consent', verifyToken, resolveTenant, consentUpload.single('co
             notes: req.body.notes || '',
             url: result.url,
             fileId: result.fileId,
+            storageKey: result.storageKey,
+            storageProvider: result.storageProvider,
             mimeType: req.file.mimetype,
             uploadedAt: new Date(),
             uploadedBy: req.user.name || req.user.username || 'Nurse Staff',
@@ -611,10 +616,10 @@ router.delete('/:id/consent/:index', verifyToken, resolveTenant, async (req, res
         user.markModified('fertilityProfile');
         await user.save();
 
-        if (removed.fileId) {
+        if (removed.storageKey || removed.fileId) {
             try {
                 const imagekit = require('../utils/imagekit');
-                await imagekit.deleteFile(removed.fileId);
+                await imagekit.deleteFile(removed.storageKey || removed.fileId);
             } catch (ikErr) {
                 console.warn('[consent-ik-delete]', ikErr.message);
             }
@@ -648,6 +653,9 @@ router.post('/:id/documents', verifyToken, resolveTenant, consentUpload.single('
             file: req.file.buffer,
             fileName: `doc_${userId}_${Date.now()}_${req.file.originalname}`,
             folder: '/patient-documents',
+            hospitalId: hid || req.hospitalId || user.hospitalId,
+            category: 'patient-documents',
+            contentType: req.file.mimetype,
             tags: ['patient-document', req.file.mimetype]
         });
 
@@ -683,6 +691,8 @@ router.post('/:id/documents', verifyToken, resolveTenant, consentUpload.single('
             docType: req.body.docType || 'General',
             url: result.url,
             fileId: result.fileId,
+            storageKey: result.storageKey,
+            storageProvider: result.storageProvider,
             mimeType: req.file.mimetype,
             uploadedAt: new Date(),
             uploadedBy: req.user.name || req.user._id,
@@ -882,10 +892,10 @@ router.delete('/:id/documents/:index', verifyToken, resolveTenant, async (req, r
             await user.save();
         }
 
-        if (removed && removed.fileId) {
+        if (removed && (removed.storageKey || removed.fileId)) {
             try {
                 const imagekit = require('../utils/imagekit');
-                await imagekit.deleteFile(removed.fileId);
+                await imagekit.deleteFile(removed.storageKey || removed.fileId);
             } catch (ikErr) {
                 console.warn('[document-ik-delete]', ikErr.message);
             }

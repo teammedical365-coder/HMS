@@ -682,7 +682,7 @@ function createAbdmHipController({
                 return res.status(404).json({ success: false, code: 'SOURCE_RECORD_NOT_FOUND', message: 'Clinical source record not found' });
             }
 
-            const bundle = fhirBuilder.buildFhirBundle({
+            const bundle = await fhirBuilder.buildFhirBundleWithAttachments({
                 hiType: cc.hiType,
                 hospital: hospital || { _id: req.effectiveHospitalId, abdm: { hipId: cc.hipId } },
                 patient,

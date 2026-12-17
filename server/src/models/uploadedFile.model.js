@@ -13,6 +13,14 @@ const uploadedFileSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  storageKey: {
+    type: String,
+    default: undefined
+  },
+  storageProvider: {
+    type: String,
+    default: undefined
+  },
   mimeType: String,
   size: Number,
 

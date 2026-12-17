@@ -51,6 +51,9 @@ router.post('/images', verifyToken, resolveTenant, upload.array("images", 10), a
           file: file.buffer,
           fileName: `crm_${Date.now()}_${safeName}`,
           folder: "/prescriptions",
+          hospitalId: req.hospitalId || req.user?.hospitalId,
+          category: 'uploads',
+          contentType: file.mimetype,
           tags: ['crm_upload', file.mimetype]
         });
 
@@ -58,6 +61,8 @@ router.post('/images', verifyToken, resolveTenant, upload.array("images", 10), a
           fileName: safeName,
           url: result.url,
           fileId: result.fileId,
+          storageKey: result.storageKey,
+          storageProvider: result.storageProvider,
           mimeType: file.mimetype,
           size: result.size,
           tags: result.tags

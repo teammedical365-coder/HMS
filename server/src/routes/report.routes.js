@@ -14,6 +14,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
+const objectStorage = require('../services/storage/objectStorage.service');
 
 const dns = require('dns');
 const net = require('net');
@@ -76,7 +77,10 @@ function isAllowedRemoteHost(hostname) {
   // 1. ImageKit official storage CDN
   if (lowerHost === 'ik.imagekit.io' || lowerHost.endsWith('.imagekit.io')) return true;
 
-  // 2. AWS S3 / CloudFront
+  // 2. E2E Object Storage (EOS)
+  if (objectStorage.isConfiguredObjectHost(lowerHost)) return true;
+
+  // 3. AWS S3 / CloudFront
   if (lowerHost.endsWith('.amazonaws.com') || lowerHost.endsWith('.cloudfront.net')) return true;
 
   // 3. User configured allowed report domains (from environment)
@@ -199,6 +203,12 @@ async function fetchFileBuffer(fileUrl) {
     }
     const commaIndex = cleanUrl.indexOf(',');
     return Buffer.from(cleanUrl.substring(commaIndex + 1), 'base64');
+  }
+
+  // Case 1b: Private E2E Object Storage (EOS) key, /api/files/view?key=..., or EOS URL
+  const eosKey = objectStorage.extractStorageKey(cleanUrl);
+  if (eosKey) {
+    return await objectStorage.getFileBuffer(eosKey);
   }
 
   // Case 2: Remote HTTPS URL with SSRF Protection
@@ -557,6 +567,9 @@ router.post('/upload', verifyToken, resolveTenant, upload.single('reportFile'), 
       file: file.buffer,
       fileName: `report_${uniqueTag}_${Date.now()}_${safeOriginalName}`,
       folder: "/appointment-reports",
+      hospitalId: userContext.hospitalId,
+      category: category || 'reports',
+      contentType: file.mimetype,
       tags: ['appointment_report', file.mimetype]
     });
 
@@ -588,6 +601,8 @@ router.post('/upload', verifyToken, resolveTenant, upload.single('reportFile'), 
       fileName: reportName || file.originalname,
       url: result.url,
       fileId: result.fileId,
+      storageKey: result.storageKey,
+      storageProvider: result.storageProvider,
       mimeType: file.mimetype,
       size: result.size,
       uploadedByRole: uploaderRole,

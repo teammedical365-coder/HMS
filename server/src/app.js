@@ -249,9 +249,9 @@ app.use(helmet({
             scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", "https://cdnjs.cloudflare.com"],
             styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com", "https://cdnjs.cloudflare.com"],
             fontSrc: ["'self'", "https://fonts.gstatic.com", "https://cdnjs.cloudflare.com", "data:"],
-            imgSrc: ["'self'", "data:", "blob:", "https://ik.imagekit.io", "https:"],
-            connectSrc: ["'self'", "https:", "wss:", "ws:"],
-            frameSrc: ["'self'"],
+            imgSrc: ["'self'", "data:", "blob:", "https://ik.imagekit.io", "https://in-south1-objectstore.e2enetworks.net", "https://objectstore.e2enetworks.net", "https:"],
+            connectSrc: ["'self'", "https://in-south1-objectstore.e2enetworks.net", "https://objectstore.e2enetworks.net", "https:", "wss:", "ws:"],
+            frameSrc: ["'self'", "blob:", "https://in-south1-objectstore.e2enetworks.net", "https://objectstore.e2enetworks.net"],
             objectSrc: ["'none'"],
             baseUri: ["'self'"],
             formAction: ["'self'"],
@@ -470,6 +470,7 @@ app.use('/api/local-agent', require('./routes/localAgent.routes'));
 app.use('/api/local-sync', require('./routes/localSync.routes'));
 app.use('/api/nabh', require('./routes/nabh.routes'));
 app.use('/api/patient-policies', require('./routes/patientPolicy.routes'));
+app.use('/api/files', require('./routes/file.routes'));
 app.use('/api/abdm/abha', require('./modules/abdm/abha.routes'));
 const { bridgeRouter } = require('./modules/abdm/abdm.bridge.routes');
 app.use('/api/abdm/bridge', bridgeRouter);

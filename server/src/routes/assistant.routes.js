@@ -910,13 +910,18 @@ router.post('/preparation/:appointmentId/reports', verifyToken, upload.single('f
         const uploadResponse = await imagekit.upload({
             file: req.file.buffer,
             fileName: `${Date.now()}_${safeName}`,
-            folder: '/medical365/patient_reports'
+            folder: '/medical365/patient_reports',
+            hospitalId: hospitalId || req.hospitalId || req.user?.hospitalId,
+            category: 'assistant-reports',
+            contentType: req.file.mimetype
         });
 
         const newReport = {
             name: name || req.file.originalname,
             url: uploadResponse.url,
             fileId: uploadResponse.fileId,
+            storageKey: uploadResponse.storageKey,
+            storageProvider: uploadResponse.storageProvider,
             docType: docType || 'Previous Report',
             uploadedAt: new Date(),
             uploadedBy: req.user.name || 'Doctor Assistant'

@@ -446,7 +446,7 @@ function createHipDataFlowService({
                     throw new Error(`Clinical source record ${cc.sourceModel}:${cc.sourceRecordId} not found`);
                 }
 
-                const bundle = fhirBuilder.buildFhirBundle({
+                const bundle = await fhirBuilder.buildFhirBundleWithAttachments({
                     hiType: cc.hiType,
                     hospital: hospital || { _id: hospitalId, abdm: { hipId: effectiveHipId } },
                     patient,

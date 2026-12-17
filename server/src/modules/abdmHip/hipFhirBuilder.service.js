@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
+const objectStorage = require('../../services/storage/objectStorage.service');
 const {
     HI_TYPES,
     HI_TYPE_TO_FHIR_DOC_NAME,
@@ -11,9 +12,19 @@ const {
 const UPLOADS_ROOT_DIR = path.resolve(__dirname, '../../../uploads');
 const MAX_LOCAL_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB memory safety cap
 
-function readSafeLocalAttachmentBase64(rawPathOrFilename) {
+function readSafeLocalAttachmentBase64(rawPathOrFilename, attachmentMap = null) {
     const cleanRaw = String(rawPathOrFilename || '').trim();
-    if (!cleanRaw || /^https?:\/\//i.test(cleanRaw)) return null;
+    if (!cleanRaw) return null;
+    if (attachmentMap) {
+        const fromMap = attachmentMap instanceof Map ? attachmentMap.get(cleanRaw) : attachmentMap[cleanRaw];
+        if (fromMap) return String(fromMap);
+        const eosKey = objectStorage.extractStorageKey(cleanRaw);
+        if (eosKey) {
+            const fromKey = attachmentMap instanceof Map ? attachmentMap.get(eosKey) : attachmentMap[eosKey];
+            if (fromKey) return String(fromKey);
+        }
+    }
+    if (/^https?:\/\//i.test(cleanRaw)) return null;
     const rel = cleanRaw.replace(/^\/+/, '').replace(/^uploads[\\/]+/i, '');
     const candidate = path.resolve(UPLOADS_ROOT_DIR, rel);
     if (!candidate.startsWith(UPLOADS_ROOT_DIR + path.sep)) return null;
@@ -364,10 +375,10 @@ function buildCarePlanEntry(entries, { title, description, patientRef, encounter
     });
 }
 
-function buildDocumentReferenceEntry(entries, { title, url, contentType = 'application/pdf', textSummary = '', dataBase64 = null, patientRef, encounterRef }) {
+function buildDocumentReferenceEntry(entries, { title, url, contentType = 'application/pdf', textSummary = '', dataBase64 = null, attachmentMap = null, patientRef, encounterRef }) {
     let resolvedBase64 = dataBase64 ? String(dataBase64) : null;
     if (!resolvedBase64 && url) {
-        resolvedBase64 = readSafeLocalAttachmentBase64(url);
+        resolvedBase64 = readSafeLocalAttachmentBase64(url, attachmentMap);
     }
     const attachment = {
         contentType: resolvedBase64 ? contentType : (url ? contentType : 'text/plain'),
@@ -557,7 +568,7 @@ function buildSectionsForDiagnosticReport(entries, sourceRecord, ctx) {
         };
         const pdfCandidateUrl = snap.pdfUrl || (snap.reportFile && snap.reportFile.url) || null;
         if (pdfCandidateUrl) {
-            const pdfB64 = readSafeLocalAttachmentBase64(pdfCandidateUrl);
+            const pdfB64 = readSafeLocalAttachmentBase64(pdfCandidateUrl, ctx.attachmentMap);
             diagReport.presentedForm = [{
                 contentType: 'application/pdf',
                 ...(pdfB64 ? { data: pdfB64 } : { url: pdfCandidateUrl }),
@@ -582,7 +593,7 @@ function buildSectionsForDiagnosticReport(entries, sourceRecord, ctx) {
         };
         const candidateUrl = snap.url || (snap.reportFile && snap.reportFile.url) || null;
         if (candidateUrl) {
-            const drB64 = readSafeLocalAttachmentBase64(candidateUrl);
+            const drB64 = readSafeLocalAttachmentBase64(candidateUrl, ctx.attachmentMap);
             dr.presentedForm = [{
                 contentType: snap.mimeType || 'application/pdf',
                 ...(drB64 ? { data: drB64 } : { url: candidateUrl }),
@@ -796,6 +807,73 @@ const COMPOSITION_TYPE_META = Object.freeze({
  * Builds an NRCeS ABDM FHIR R4 Document Bundle (`Bundle.type === 'document'`)
  * for any of the 8 official HI Types.
  */
+function collectSourceAttachmentCandidates(sourceRecord) {
+    if (!sourceRecord || typeof sourceRecord !== 'object') return [];
+    const candidates = new Set();
+    const pushCandidate = (val) => {
+        if (typeof val === 'string' && val.trim()) {
+            candidates.add(val.trim());
+        }
+    };
+
+    pushCandidate(sourceRecord.url);
+    pushCandidate(sourceRecord.storageKey);
+    pushCandidate(sourceRecord.pdfUrl);
+    pushCandidate(sourceRecord.prescription);
+    if (sourceRecord.reportFile && typeof sourceRecord.reportFile === 'object') {
+        pushCandidate(sourceRecord.reportFile.url);
+        pushCandidate(sourceRecord.reportFile.storageKey);
+        pushCandidate(sourceRecord.reportFile.fileId);
+    }
+    if (Array.isArray(sourceRecord.prescriptions)) {
+        for (const item of sourceRecord.prescriptions) {
+            if (item && typeof item === 'object') {
+                pushCandidate(item.url);
+                pushCandidate(item.storageKey);
+            }
+        }
+    }
+    if (Array.isArray(sourceRecord.documents)) {
+        for (const doc of sourceRecord.documents) {
+            if (doc && typeof doc === 'object') {
+                pushCandidate(doc.url);
+                pushCandidate(doc.storageKey);
+            }
+        }
+    }
+    return Array.from(candidates);
+}
+
+async function resolveBundleAttachmentMap(sourceRecord, options = {}) {
+    const attachmentMap = {};
+    const candidates = collectSourceAttachmentCandidates(sourceRecord);
+    if (!candidates.length) return attachmentMap;
+
+    const eosEnabled = objectStorage.isObjectStorageEnabled() || options.allowStorageLookup === true;
+    if (!eosEnabled) return attachmentMap;
+
+    for (const candidate of candidates) {
+        const eosKey = objectStorage.extractStorageKey(candidate);
+        if (!eosKey) continue;
+        if (attachmentMap[eosKey]) {
+            attachmentMap[candidate] = attachmentMap[eosKey];
+            continue;
+        }
+        try {
+            const buf = await objectStorage.getFileBuffer(eosKey);
+            if (buf && buf.length > 0 && buf.length <= MAX_LOCAL_ATTACHMENT_BYTES) {
+                const b64 = buf.toString('base64');
+                attachmentMap[eosKey] = b64;
+                attachmentMap[candidate] = b64;
+                attachmentMap[objectStorage.buildAuthenticatedFileUrl(eosKey)] = b64;
+            }
+        } catch (_) {
+            // Non-fatal fallback: keep attachment URL if private object could not be fetched
+        }
+    }
+    return attachmentMap;
+}
+
 function buildFhirBundle({
     hiType,
     hospital = {},
@@ -803,6 +881,7 @@ function buildFhirBundle({
     practitioner = {},
     sourceRecord = {},
     careContext = {},
+    attachmentMap = null,
 } = {}) {
     if (!HI_TYPES.includes(hiType)) {
         throw new FhirValidationError(`Unsupported HI Type for FHIR bundle: '${hiType}'`);
@@ -827,7 +906,7 @@ function buildFhirBundle({
         careContext,
     }));
 
-    const ctx = { patientRef, orgRef, practitionerRef, encounterRef };
+    const ctx = { patientRef, orgRef, practitionerRef, encounterRef, attachmentMap };
 
     let sections = [];
     switch (hiType) {
@@ -1007,9 +1086,19 @@ function validateFhirBundle(bundle, hiType = null) {
     return true;
 }
 
+async function buildFhirBundleWithAttachments(params = {}) {
+    const attachmentMap = params.attachmentMap || await resolveBundleAttachmentMap(params.sourceRecord, {
+        allowStorageLookup: params.allowStorageLookup
+    });
+    return buildFhirBundle({ ...params, attachmentMap });
+}
+
 module.exports = {
     FhirValidationError,
     NRCES_PROFILES,
+    readSafeLocalAttachmentBase64,
+    resolveBundleAttachmentMap,
     buildFhirBundle,
+    buildFhirBundleWithAttachments,
     validateFhirBundle,
 };

@@ -750,10 +750,15 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
                     file: req.file.buffer,
                     fileName: `prescription_${req.params.id}_${Date.now()}`,
                     folder: '/crm/prescriptions',
+                    hospitalId: req.hospitalId || req.user?.hospitalId,
+                    category: 'prescriptions',
+                    contentType: req.file.mimetype
                 });
                 uploadedFileEntry = {
                     url: result.url,
                     fileId: result.fileId,
+                    storageKey: result.storageKey,
+                    storageProvider: result.storageProvider,
                     name: req.file.originalname,
                     mimetype: req.file.mimetype,
                     uploadedAt: new Date(),

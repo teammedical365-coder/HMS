@@ -1,5 +1,6 @@
 const PDFDocument = require('pdfkit');
 const axios = require('axios');
+const objectStorage = require('../services/storage/objectStorage.service');
 
 /**
  * Professional Diagnostic Pathology PDF Report Generator (A4 Selectable Vector PDF)
@@ -116,6 +117,21 @@ async function fetchLogoBufferSafe(logoUrl) {
       return Buffer.from(dataUriMatch[2], 'base64');
     } catch (_) {
       return null;
+    }
+  }
+  const eosKey = objectStorage.extractStorageKey(trimmed);
+  if (eosKey) {
+    try {
+      const buf = await objectStorage.getFileBuffer(eosKey);
+      if (buf && buf.length >= 8) {
+        const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+        const isJpg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+        if (isPng || isJpg) {
+          return buf;
+        }
+      }
+    } catch (_) {
+      // Non-fatal fallback if private EOS logo cannot be fetched
     }
   }
   if (!/^https?:\/\//i.test(trimmed)) {
@@ -492,4 +508,4 @@ async function generateReportPDF(report, template = {}, options = {}) {
   });
 }
 
-module.exports = { generateReportPDF };
+module.exports = { generateReportPDF, fetchLogoBufferSafe };

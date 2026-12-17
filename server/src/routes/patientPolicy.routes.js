@@ -304,6 +304,9 @@ router.post('/upload-card', (req, res, next) => {
             file: file.buffer,
             fileName: uniqueFileName,
             folder: '/patient-policies',
+            hospitalId: req.hospitalId || req.user?.hospitalId,
+            category: 'policy-cards',
+            contentType: file.mimetype,
             tags: ['patient_insurance_card', file.mimetype]
         });
 
@@ -313,6 +316,8 @@ router.post('/upload-card', (req, res, next) => {
             fileName: storedFileName,
             originalName: file.originalname || safeName,
             fileId: result.fileId || '',
+            storageKey: result.storageKey,
+            storageProvider: result.storageProvider,
             mimeType: file.mimetype,
             size: file.size || file.buffer.length,
             uploadedAt: new Date(),

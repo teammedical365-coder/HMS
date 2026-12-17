@@ -432,6 +432,8 @@ const labReportSchema = new mongoose.Schema({
   reportFile: {
     url: String,
     fileId: String,
+    storageKey: String,
+    storageProvider: String,
     name: String,
     uploadedAt: Date
   },
