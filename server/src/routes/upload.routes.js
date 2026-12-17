@@ -3,6 +3,7 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant } = require('../middleware/tenantMiddleware');
 const imagekit = require('../utils/imagekit');
 const UploadedFile = require('../models/uploadedFile.model');
 
@@ -25,7 +26,7 @@ const validateFileType = require('../utils/validateFileType');
 const { sanitizeFilename } = validateFileType;
 
 // Route: POST /api/upload/images
-router.post('/images', verifyToken, upload.array("images", 10), async (req, res) => {
+router.post('/images', verifyToken, resolveTenant, upload.array("images", 10), async (req, res) => {
   try {
     const files = req.files;
     

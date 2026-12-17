@@ -11,6 +11,7 @@ const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const validateFileType = require('../utils/validateFileType');
 const Hospital = require('../models/hospital.model');
 const Appointment = require('../models/appointment.model');
@@ -57,7 +58,7 @@ const verifyClinicAdmin = async (req, res, next) => {
             if (!req.user.hospitalId) {
                 return res.status(403).json({ success: false, message: 'No clinic assigned to your account' });
             }
-            next();
+            return requireTenant(req, res, next);
         });
     } catch (err) {
         res.status(500).json({ success: false, message: 'An internal error occurred' });
@@ -75,7 +76,7 @@ const verifyClinicStaff = async (req, res, next) => {
             if (!req.user.hospitalId) {
                 return res.status(403).json({ success: false, message: 'No clinic assigned to your account' });
             }
-            next();
+            return requireTenant(req, res, next);
         });
     } catch (err) {
         res.status(500).json({ success: false, message: 'An internal error occurred' });
@@ -83,11 +84,12 @@ const verifyClinicStaff = async (req, res, next) => {
 };
 
 const hid = (req) => {
-    if (!req.user || !req.user.hospitalId) {
+    const rawId = req.hospitalId || req.user?.hospitalId;
+    if (!rawId) {
         throw new Error("No clinic assigned to your account or invalid hospital ID.");
     }
     try {
-        return new mongoose.Types.ObjectId(req.user.hospitalId.toString());
+        return new mongoose.Types.ObjectId(rawId.toString());
     } catch (err) {
         throw new Error("Invalid clinic ID format.");
     }
@@ -1292,6 +1294,11 @@ router.post('/treatment-plans', verifyClinicStaff, async (req, res) => {
         }
         if (!totalAmount || Number(totalAmount) <= 0) {
             return res.status(400).json({ success: false, message: 'Total treatment amount is required.' });
+        }
+
+        const ownedPatient = await ClinicPatient.findOne({ _id: clinicPatientId, clinicId: hid(req) }).select('_id').lean();
+        if (!ownedPatient) {
+            return res.status(404).json({ success: false, message: 'Patient not found in your clinic.' });
         }
 
         const processedVisits = visits.map((v, i) => ({

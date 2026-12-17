@@ -6,8 +6,11 @@ const LabReport = require('../models/labReport.model');
 const Appointment = require('../models/appointment.model');
 const Lab = require('../models/lab.model');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const imagekit = require('../utils/imagekit');
 const validateFileType = require('../utils/validateFileType');
+
+router.use(verifyToken, resolveTenant);
 
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
@@ -189,7 +192,10 @@ router.post('/upload-report/:reportId', verifyToken, verifyLab, upload.single('r
         // OPTIONAL: Update Appointment to reflect report availability
         // This puts the file into the Doctor's view as well
         if (report.appointmentId) {
-            const appointment = await Appointment.findById(report.appointmentId);
+            const appointment = await Appointment.findOne({
+                _id: report.appointmentId,
+                ...(req.hospitalId ? { hospitalId: req.hospitalId } : {})
+            });
             if (appointment) {
                 if (!appointment.prescriptions) appointment.prescriptions = [];
                 appointment.prescriptions.push({
@@ -234,6 +240,7 @@ router.get('/my-reports', verifyToken, async (req, res) => {
     try {
         const userId = req.user.id || req.user._id || req.user.userId;
         const reports = await LabReport.find({
+            ...(req.hospitalId ? { hospitalId: req.hospitalId } : {}),
             $or: [{ userId: userId }, { patientId: userId }]
         })
         .populate('doctorId', 'name')
@@ -252,7 +259,13 @@ router.patch('/update-payment/:id', verifyToken, verifyLab, async (req, res) => 
         const { id } = req.params;
         const { paymentStatus, paymentMethod, amount } = req.body;
 
-        const report = await LabReport.findById(id);
+        const reportFilter = { _id: id };
+        if (!isPlatformAdminUser(req.user)) {
+            const effHid = req.hospitalId || req.user.hospitalId;
+            if (!effHid) return res.status(403).json({ success: false, message: 'Hospital context required' });
+            reportFilter.hospitalId = effHid;
+        }
+        const report = await LabReport.findOne(reportFilter);
         if (!report) return res.status(404).json({ success: false, message: 'Lab report not found' });
 
         if (paymentStatus) report.paymentStatus = paymentStatus;
@@ -296,8 +309,11 @@ const canManageLab = (req) => {
 // 6.1 List all locations for authenticated hospital
 router.get('/locations', verifyToken, verifyLab, async (req, res) => {
     try {
-        const hid = req.user.hospitalId || req.headers['x-hospital-id'] || req.user.hospital || (req.tenant ? req.tenant._id : null);
-        if (!hid && !['centraladmin', 'superadmin'].includes(req.user.role)) {
+        const isCentral = isPlatformAdminUser(req.user);
+        const hid = isCentral
+            ? (req.hospitalId || req.user.hospitalId || req.headers['x-hospital-id'] || (req.tenant ? req.tenant._id : null))
+            : (req.hospitalId || req.user.hospitalId || null);
+        if (!hid && !isCentral) {
             return res.status(403).json({ success: false, message: 'Hospital context required' });
         }
         const query = hid ? { hospitalId: hid } : {};
@@ -404,14 +420,17 @@ router.post('/locations', verifyToken, verifyLab, async (req, res) => {
 router.get('/locations/:id', verifyToken, verifyLab, async (req, res) => {
     try {
         const { id } = req.params;
-        const location = await LabLocation.findById(id).lean();
+        const isCentral = isPlatformAdminUser(req.user);
+        const location = await LabLocation.findOne({
+            _id: id,
+            ...(!isCentral && (req.hospitalId || req.user.hospitalId) ? { hospitalId: req.hospitalId || req.user.hospitalId } : {})
+        }).lean();
         if (!location) {
             return res.status(404).json({ success: false, message: 'Laboratory location not found' });
         }
 
         // Cross-hospital security check
-        const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(location.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isCentral && String(location.hospitalId) !== String(req.hospitalId || req.user.hospitalId)) {
             return res.status(403).json({ success: false, message: 'Access denied to locations of another hospital' });
         }
 
@@ -431,14 +450,17 @@ router.put('/locations/:id', verifyToken, verifyLab, async (req, res) => {
         }
 
         const { id } = req.params;
-        const location = await LabLocation.findById(id);
+        const isCentral = isPlatformAdminUser(req.user);
+        const location = await LabLocation.findOne({
+            _id: id,
+            ...(!isCentral && (req.hospitalId || req.user.hospitalId) ? { hospitalId: req.hospitalId || req.user.hospitalId } : {})
+        });
         if (!location) {
             return res.status(404).json({ success: false, message: 'Laboratory location not found' });
         }
 
         // Tenant boundary check
-        const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(location.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isCentral && String(location.hospitalId) !== String(req.hospitalId || req.user.hospitalId)) {
             return res.status(403).json({ success: false, message: 'Cannot edit locations belonging to another hospital' });
         }
 
@@ -495,13 +517,16 @@ router.patch('/locations/:id/status', verifyToken, verifyLab, async (req, res) =
         }
 
         const { id } = req.params;
-        const location = await LabLocation.findById(id);
+        const isCentral = isPlatformAdminUser(req.user);
+        const location = await LabLocation.findOne({
+            _id: id,
+            ...(!isCentral && (req.hospitalId || req.user.hospitalId) ? { hospitalId: req.hospitalId || req.user.hospitalId } : {})
+        });
         if (!location) {
             return res.status(404).json({ success: false, message: 'Laboratory location not found' });
         }
 
-        const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(location.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isCentral && String(location.hospitalId) !== String(req.hospitalId || req.user.hospitalId)) {
             return res.status(403).json({ success: false, message: 'Cannot modify locations belonging to another hospital' });
         }
 
@@ -530,14 +555,17 @@ router.post('/users/:userId/location', verifyToken, verifyLab, async (req, res) 
         const { userId } = req.params;
         const { locationId } = req.body;
 
-        const targetUser = await User.findById(userId);
+        const isCentral = isPlatformAdminUser(req.user);
+        const targetUser = await User.findOne({
+            _id: userId,
+            ...(!isCentral && (req.hospitalId || req.user.hospitalId) ? { hospitalId: req.hospitalId || req.user.hospitalId } : {})
+        });
         if (!targetUser) {
             return res.status(404).json({ success: false, message: 'Staff member not found' });
         }
 
         // Ensure user belongs to same hospital
-        const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(targetUser.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isCentral && String(targetUser.hospitalId) !== String(req.hospitalId || req.user.hospitalId)) {
             return res.status(403).json({ success: false, message: 'Cannot assign locations to staff from another hospital' });
         }
 
@@ -582,7 +610,10 @@ const TestPackage = require('../models/testPackage.model');
 
 router.get('/dashboard/summary', verifyToken, verifyLab, async (req, res) => {
     try {
-        const hid = req.user.hospitalId || req.headers['x-hospital-id'] || req.user.hospital || (req.tenant ? req.tenant._id : null);
+        const isCentralSummary = isPlatformAdminUser(req.user);
+        const hid = isCentralSummary
+            ? (req.hospitalId || req.user.hospitalId || req.headers['x-hospital-id'] || (req.tenant ? req.tenant._id : null))
+            : (req.hospitalId || req.user.hospitalId || null);
         const hospitalObjectId = (hid && mongoose.Types.ObjectId.isValid(hid)) ? new mongoose.Types.ObjectId(hid) : null;
         const hospitalFilter = hospitalObjectId ? { hospitalId: hospitalObjectId } : (hid ? { hospitalId: hid } : {});
         const roleData = req.user._roleData;
@@ -989,10 +1020,10 @@ router.get('/dashboard/search', verifyToken, verifyLab, async (req, res) => {
 
         const roleData = req.user._roleData;
         const roleLower = String(roleData?.name || req.user.role || '').toLowerCase();
-        const isCentral = roleLower === 'centraladmin' || roleLower === 'superadmin';
+        const isCentral = isPlatformAdminUser(req.user);
         const hid = isCentral
-            ? (req.user.hospitalId || req.headers['x-hospital-id'] || (req.tenant ? req.tenant._id : null))
-            : (req.user.hospitalId || (req.tenant ? req.tenant._id : null));
+            ? (req.hospitalId || req.user.hospitalId || req.headers['x-hospital-id'] || (req.tenant ? req.tenant._id : null))
+            : (req.hospitalId || req.user.hospitalId || null);
         const hospitalFilter = hid ? { hospitalId: hid } : {};
         const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const regex = new RegExp(escaped, 'i');

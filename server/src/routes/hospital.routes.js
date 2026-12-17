@@ -451,6 +451,12 @@ router.patch('/:id', verifyCentralAdmin, updateHospital);
 // ==========================================
 router.get('/:id/next-token', verifyToken, async (req, res) => {
     try {
+        const callerRole = (req.user?._roleData?.name || String(req.user?.role || '')).toLowerCase().replace(/[\s_-]+/g, '');
+        const isPlatform = callerRole === 'superadmin' || callerRole === 'centraladmin';
+        if (!isPlatform && req.user?.hospitalId && String(req.user.hospitalId) !== String(req.params.id)) {
+            return res.status(403).json({ success: false, message: 'Access denied to another hospital facility' });
+        }
+
         const { doctorId, date } = req.query;
         if (!doctorId || !date) {
             return res.status(400).json({ success: false, message: 'doctorId and date are required' });
@@ -698,6 +704,7 @@ router.get('/my-hospital', verifyToken, async (req, res) => {
 // Get UPI IDs for the current hospital (Hospital Admin)
 router.get('/my-hospital/upi-ids', verifyToken, async (req, res) => {
     try {
+        if (!req.user?.hospitalId) return res.status(403).json({ success: false, message: 'Hospital context required' });
         const hospital = await Hospital.findById(req.user.hospitalId);
         if (!hospital) return res.status(404).json({ success: false, message: 'Hospital not found' });
         res.json({ success: true, upiIds: hospital.upiIds || [] });
@@ -967,6 +974,7 @@ router.post('/my-hospital/inventory', verifyHospitalAdmin, async (req, res) => {
 router.put('/my-hospital/inventory/:id', verifyHospitalAdmin, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
+        if (!hospitalId) return res.status(403).json({ success: false, message: 'Hospital context required' });
         const item = await Inventory.findOne({ _id: req.params.id, hospitalId });
         if (!item) return res.status(404).json({ success: false, message: 'Item not found' });
 
@@ -986,6 +994,7 @@ router.put('/my-hospital/inventory/:id', verifyHospitalAdmin, async (req, res) =
 router.delete('/my-hospital/inventory/:id', verifyHospitalAdmin, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
+        if (!hospitalId) return res.status(403).json({ success: false, message: 'Hospital context required' });
         const deleted = await Inventory.findOneAndDelete({ _id: req.params.id, hospitalId });
         if (!deleted) return res.status(404).json({ success: false, message: 'Item not found' });
         res.json({ success: true, message: 'Item deleted' });

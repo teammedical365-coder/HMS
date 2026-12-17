@@ -387,8 +387,7 @@ app.use('/api', (req, res, next) => {
     return next();
 });
 
-// ── Static uploads ────────────────────────────────────────────────────────────
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+// ── Static uploads removed (authenticated & tenant-checked endpoints serve files) ──
 
 // ── Layered Resource Rate Limiters ───────────────────────────────────────────
 app.use('/api/public/branding', publicConfigLimiter);

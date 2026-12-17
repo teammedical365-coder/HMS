@@ -11,6 +11,19 @@ const PurchaseInvoice = require('../models/purchaseInvoice.model');
 const PurchaseInvoiceMedicine = require('../models/purchaseInvoiceMedicine.model');
 const Vendor = require('../models/vendor.model');
 const { verifyToken, verifyAdmin } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
+
+const requirePharmacyAccess = (req, res, next) => {
+    requireTenant(req, res, () => {
+        const roleStr = (req.user?._roleData?.name || req.user?.role || '').toString().toLowerCase();
+        if (roleStr === 'patient') {
+            return res.status(403).json({ success: false, message: 'Access denied: Pharmacy/hospital staff access required.' });
+        }
+        next();
+    });
+};
+
+router.use(verifyToken, requirePharmacyAccess);
 const { parseInvoice, validatePdfBuffer, InvoiceParseError } = require('../utils/invoiceParser');
 const { processInvoiceDocument } = require('../services/pharmacyInvoiceExtractor.service');
 
@@ -188,7 +201,7 @@ router.post('/inventory', verifyToken, async (req, res) => {
         await newItem.save();
 
         if (req.body.purchaseInvoiceId) {
-            const invoice = await PurchaseInvoice.findById(req.body.purchaseInvoiceId);
+            const invoice = await PurchaseInvoice.findOne({ _id: req.body.purchaseInvoiceId, ...getTenantScope(req) });
             if (invoice) {
                 invoice.importedMedicines += 1;
                 invoice.remainingMedicines = invoice.totalMedicines - invoice.importedMedicines;
@@ -1674,8 +1687,8 @@ router.post('/departments/usage', verifyToken, async (req, res) => {
         await deptStock.save();
 
         // 3. Fetch medicine details for billing label
-        const medicine = await Inventory.findById(medicineId).select('name');
-        const dept = await Department.findById(departmentId).select('name');
+        const medicine = await Inventory.findOne({ _id: medicineId, hospitalId }).select('name');
+        const dept = await Department.findOne({ _id: departmentId, hospitalId }).select('name');
         
         const totalAmount = Number(quantity) * Number(unitPrice);
         const facilityName = `${medicine ? medicine.name : 'Medicine'} (${dept ? dept.name : 'Dept'} Usage)`;
@@ -1721,8 +1734,11 @@ router.post('/departments/usage', verifyToken, async (req, res) => {
             pharmacyOrder.totalCost = pharmacyOrder.totalAmount;
             await pharmacyOrder.save();
         } else {
-            const patient = await UserMaster.findById(patientId);
-            const lastAppt = await Appointment.findOne({ patientId }).sort({ createdAt: -1 });
+            const patient = await UserMaster.findOne({ _id: patientId, hospitalId });
+            const lastAppt = await Appointment.findOne({
+                hospitalId,
+                $or: [{ userId: patientId }, { patientId }]
+            }).sort({ createdAt: -1 });
 
             const isDoctor = req.user.role === 'doctor';
             const finalDoctorId = isDoctor ? req.user.id : null;

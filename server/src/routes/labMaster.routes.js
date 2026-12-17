@@ -6,19 +6,18 @@ const TestPackage = require('../models/testPackage.model');
 const { LabSpecimenType, LabContainerType } = require('../models/labSpecimen.model');
 const LabDoctor = require('../models/labDoctor.model');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 
-// All master data endpoints require authentication
-router.use(verifyToken);
+// All master data endpoints require authentication and tenant context
+router.use(verifyToken, resolveTenant);
 
 // Helper: Extract trusted tenant hospital ID
 const getTenantHospitalId = (req) => {
-    return req.user?.hospitalId ? String(req.user.hospitalId) : null;
+    const raw = req.hospitalId || req.user?.hospitalId;
+    return raw ? String(raw) : null;
 };
 
-const isSuperOrCentralAdmin = (req) => {
-    const role = (req.user?.roleName || req.user?._roleData?.name || req.user?.role || '').toLowerCase();
-    return role === 'superadmin' || role === 'centraladmin';
-};
+const isSuperOrCentralAdmin = (req) => isPlatformAdminUser(req.user);
 
 // Check if user is authorized to manage master data
 const canManageMaster = (req) => {
@@ -247,6 +246,10 @@ router.get('/tests/:id', async (req, res) => {
         if (!test) {
             return res.status(404).json({ success: false, message: 'Laboratory test not found.' });
         }
+        const hid = getTenantHospitalId(req);
+        if (!isSuperOrCentralAdmin(req) && test.hospitalId && String(test.hospitalId) !== hid) {
+            return res.status(403).json({ success: false, message: 'Access denied to test belonging to another hospital.' });
+        }
         res.json({ success: true, data: test });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to fetch test details.' });
@@ -262,8 +265,8 @@ router.put('/tests/:id', requireManageMaster, async (req, res) => {
         }
 
         const hid = getTenantHospitalId(req);
-        if (!isSuperOrCentralAdmin(req) && test.hospitalId && String(test.hospitalId) !== hid) {
-            return res.status(403).json({ success: false, message: 'Cannot edit tests belonging to another hospital.' });
+        if (!isSuperOrCentralAdmin(req) && (!test.hospitalId || String(test.hospitalId) !== hid)) {
+            return res.status(403).json({ success: false, message: 'Cannot edit global or other-hospital tests.' });
         }
 
         const {
@@ -379,7 +382,7 @@ router.patch('/tests/:id/status', requireManageMaster, async (req, res) => {
         if (!test) return res.status(404).json({ success: false, message: 'Test not found' });
 
         const hid = getTenantHospitalId(req);
-        if (!isSuperOrCentralAdmin(req) && test.hospitalId && String(test.hospitalId) !== hid) {
+        if (!isSuperOrCentralAdmin(req) && (!test.hospitalId || String(test.hospitalId) !== hid)) {
             return res.status(403).json({ success: false, message: 'Unauthorized' });
         }
 
@@ -670,7 +673,7 @@ router.put('/packages/:id', requireManageMaster, async (req, res) => {
         if (!pkg) return res.status(404).json({ success: false, message: 'Package not found' });
 
         const hid = getTenantHospitalId(req);
-        if (!isSuperOrCentralAdmin(req) && pkg.hospitalId && String(pkg.hospitalId) !== hid) {
+        if (!isSuperOrCentralAdmin(req) && (!pkg.hospitalId || String(pkg.hospitalId) !== hid)) {
             return res.status(403).json({ success: false, message: 'Unauthorized' });
         }
 
@@ -734,6 +737,11 @@ router.patch('/packages/:id/status', requireManageMaster, async (req, res) => {
     try {
         const pkg = await TestPackage.findById(req.params.id);
         if (!pkg) return res.status(404).json({ success: false, message: 'Package not found' });
+
+        const hid = getTenantHospitalId(req);
+        if (!isSuperOrCentralAdmin(req) && (!pkg.hospitalId || String(pkg.hospitalId) !== hid)) {
+            return res.status(403).json({ success: false, message: 'Unauthorized' });
+        }
 
         pkg.isActive = !pkg.isActive;
         await pkg.save();
@@ -1087,6 +1095,10 @@ router.put('/prices', requireManageMaster, async (req, res) => {
                 if (type === 'PACKAGE') {
                     const pkg = await TestPackage.findById(id);
                     if (pkg) {
+                        if (!isSuperOrCentralAdmin(req) && (!pkg.hospitalId || String(pkg.hospitalId) !== hid)) {
+                            errors.push(`Item ID ${id}: Unauthorized package modification`);
+                            continue;
+                        }
                         pkg.price = newPrice;
                         pkg.standardPrice = newPrice;
                         if (discountedPrice !== undefined) {
@@ -1102,11 +1114,22 @@ router.put('/prices', requireManageMaster, async (req, res) => {
                 } else {
                     const test = await LabTest.findById(id);
                     if (test) {
-                        test.price = newPrice;
-                        test.standardPrice = newPrice;
-                        if (hid && !isSuperOrCentralAdmin(req)) {
-                            test.hospitalPrices = test.hospitalPrices || new Map();
-                            test.hospitalPrices.set(hid, newPrice);
+                        if (!isSuperOrCentralAdmin(req)) {
+                            if (test.hospitalId && String(test.hospitalId) !== hid) {
+                                errors.push(`Item ID ${id}: Unauthorized test modification`);
+                                continue;
+                            }
+                            if (test.hospitalId && String(test.hospitalId) === hid) {
+                                test.price = newPrice;
+                                test.standardPrice = newPrice;
+                            }
+                            if (hid) {
+                                test.hospitalPrices = test.hospitalPrices || new Map();
+                                test.hospitalPrices.set(hid, newPrice);
+                            }
+                        } else {
+                            test.price = newPrice;
+                            test.standardPrice = newPrice;
                         }
                         await test.save();
                         updatedCount++;

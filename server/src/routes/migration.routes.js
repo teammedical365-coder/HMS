@@ -3,7 +3,7 @@ const router = express.Router();
 const multer = require('multer');
 
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const migrationController = require('../controllers/migration.controller');
 
 /**
@@ -46,7 +46,7 @@ const upload = multer({
 
 // All migration routes require authentication, tenant resolution, and Hospital Admin authorization
 router.use(verifyToken);
-router.use(resolveTenant);
+router.use(requireTenant);
 router.use(verifyHospitalAdmin);
 
 // Canonical schema definition endpoint (for UI dropdowns)

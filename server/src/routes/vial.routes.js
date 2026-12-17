@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const vialController = require('../controllers/vial.controller');
 
 /**
@@ -60,7 +60,7 @@ const verifyCanViewPatientVials = (req, res, next) => {
 };
 
 // Base authentication and tenant isolation applied to all endpoints
-router.use(verifyToken, resolveTenant);
+router.use(verifyToken, requireTenant);
 
 // 1. Specific Static & Collection Routes (Hospital Admin only)
 router.get('/stats', verifyHospitalAdmin, vialController.getVialStats);

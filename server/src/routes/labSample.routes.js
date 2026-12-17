@@ -3,6 +3,7 @@ const router = express.Router();
 const mongoose = require('mongoose');
 
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const User = require('../models/user.model');
 const Hospital = require('../models/hospital.model');
 const LabOrder = require('../models/labOrder.model');
@@ -57,17 +58,19 @@ const verifySampleAccess = (req, res, next) => {
         return res.status(403).json({ success: false, message: 'Access denied: Sample management permissions required' });
     }
 
-    const isCentral = roleName === 'centraladmin' || roleName === 'superadmin';
-    const resolvedHospitalId = isCentral
-        ? (user.hospitalId || req.headers['x-hospital-id'] || null)
-        : (user.hospitalId || null);
+    return resolveTenant(req, res, () => {
+        const isCentral = isPlatformAdminUser(user);
+        const resolvedHospitalId = isCentral
+            ? (req.hospitalId || user.hospitalId || req.headers['x-hospital-id'] || null)
+            : (req.hospitalId || user.hospitalId || null);
 
-    if (!resolvedHospitalId || !mongoose.Types.ObjectId.isValid(resolvedHospitalId)) {
-        return res.status(403).json({ success: false, message: 'Tenant hospital context is required for sample operations' });
-    }
+        if (!resolvedHospitalId || !mongoose.Types.ObjectId.isValid(resolvedHospitalId)) {
+            return res.status(403).json({ success: false, message: 'Tenant hospital context is required for sample operations' });
+        }
 
-    req.hospitalId = resolvedHospitalId;
-    next();
+        req.hospitalId = resolvedHospitalId;
+        next();
+    });
 };
 
 const verifyCollectionWriteAccess = (req, res, next) => {
@@ -763,7 +766,7 @@ router.get(['/samples/:id/label', '/:id/label'], verifyToken, verifySampleAccess
         }
 
         const orderDoc = sample.orderId
-            ? await LabOrder.findById(sample.orderId).select('referringDoctorName samplePlaceholders').lean()
+            ? await LabOrder.findOne({ _id: sample.orderId, hospitalId }).select('referringDoctorName samplePlaceholders').lean()
             : null;
 
         const phList = orderDoc?.samplePlaceholders || [];
@@ -1198,7 +1201,7 @@ router.post(['/recollections/:id/recollect', '/:id/recollect'], verifyToken, ver
             return res.status(400).json({ success: false, message: 'This recollection request has already been completed' });
         }
 
-        const originalSample = await LabSample.findById(recollection.originalSampleId);
+        const originalSample = await LabSample.findOne({ _id: recollection.originalSampleId, hospitalId });
         if (!originalSample) {
             return res.status(404).json({ success: false, message: 'Original sample record not found' });
         }

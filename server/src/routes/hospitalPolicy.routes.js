@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const { HospitalPolicy, POLICY_CATEGORIES } = require('../models/hospitalPolicy.model');
 const { PolicyAcceptance } = require('../models/policyAcceptance.model');
 const Hospital = require('../models/hospital.model');
@@ -216,7 +216,7 @@ router.get('/public', (req, res) => {
 
 // ─── 2. HOSPITAL ADMIN: LIST ALL POLICIES ─────────────────────────────────────
 // GET /api/hospital-policies
-router.get('/', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.get('/', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
         if (!hospitalId) {
@@ -272,7 +272,7 @@ router.get('/', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res
 
 // ─── 3. HOSPITAL ADMIN: CREATE NEW POLICY ─────────────────────────────────────
 // POST /api/hospital-policies
-router.post('/', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.post('/', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
         if (!hospitalId) {
@@ -327,9 +327,12 @@ router.post('/', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, re
 
 // ─── 4. HOSPITAL ADMIN: UPDATE POLICY (VERSION INCREMENT) ─────────────────────
 // PUT /api/hospital-policies/:id
-router.put('/:id', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.put('/:id', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -381,9 +384,12 @@ router.put('/:id', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, 
 
 // ─── 5. HOSPITAL ADMIN: TOGGLE ACTIVE / INACTIVE ──────────────────────────────
 // PATCH /api/hospital-policies/:id/status
-router.patch('/:id/status', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.patch('/:id/status', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const { id } = req.params;
         const { isActive } = req.body;
 
@@ -412,9 +418,12 @@ router.patch('/:id/status', verifyToken, verifyHospitalAdmin, resolveTenant, asy
 
 // ─── 6. HOSPITAL ADMIN: REORDER POLICIES ──────────────────────────────────────
 // PATCH /api/hospital-policies/reorder
-router.patch('/reorder', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.patch('/reorder', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const { items } = req.body; // Array of { id, displayOrder }
 
         if (!Array.isArray(items)) {
@@ -442,9 +451,12 @@ router.patch('/reorder', verifyToken, verifyHospitalAdmin, resolveTenant, async 
 
 // ─── 7. HOSPITAL ADMIN: DELETE POLICY ─────────────────────────────────────────
 // DELETE /api/hospital-policies/:id
-router.delete('/:id', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.delete('/:id', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const { id } = req.params;
 
         const { HospitalPolicy: TenantPolicy } = getPolicyModels(req);
@@ -560,13 +572,15 @@ router.post('/accept', async (req, res) => {
 
 // ─── 9. ACCEPTANCE AUDIT HISTORY ──────────────────────────────────────────────
 // GET /api/hospital-policies/history/:patientId
-router.get('/history/:patientId', verifyToken, async (req, res) => {
+router.get('/history/:patientId', verifyToken, requireTenant, async (req, res) => {
     try {
         const { patientId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
-        const query = { patientId };
-        if (hospitalId) query.hospitalId = hospitalId;
+        const query = { patientId, hospitalId };
 
         const history = await PolicyAcceptance.find(query)
             .populate('appointmentId', 'appointmentDate appointmentTime doctorName')
@@ -583,7 +597,7 @@ router.get('/history/:patientId', verifyToken, async (req, res) => {
 
 // ─── 10. SEED DEFAULT TEMPLATES (MANUAL TRIGGER) ──────────────────────────────
 // POST /api/hospital-policies/seed-defaults
-router.post('/seed-defaults', verifyToken, verifyHospitalAdmin, resolveTenant, async (req, res) => {
+router.post('/seed-defaults', verifyToken, verifyHospitalAdmin, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId || req.hospitalId;
         if (!hospitalId) {

@@ -80,10 +80,12 @@ function resolveModels(req) {
 }
 
 /**
- * Helper: Resolve active hospitalId from authenticated user.
+ * Helper: Resolve active hospitalId from authenticated user (never trust arbitrary body hospitalId for non-platform users).
  */
 function getActiveHospitalId(req) {
-    return req.hospitalId || req.user?.hospitalId || req.body?.hospitalId;
+    const role = (req.user?._roleData?.name || String(req.user?.role || '')).toLowerCase().replace(/[\s_-]+/g, '');
+    const isPlatform = role === 'superadmin' || role === 'centraladmin';
+    return req.hospitalId || req.user?.hospitalId || (isPlatform ? req.body?.hospitalId : null) || null;
 }
 
 /**

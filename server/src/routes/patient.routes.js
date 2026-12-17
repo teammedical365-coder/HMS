@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const auditLog = require('../middleware/audit.middleware');
 const MasterUser = require('../models/user.model');
 
@@ -162,16 +162,19 @@ router.get('/search', verifyToken, resolveTenant, async (req, res) => {
         const safeTerm = (typeof term === 'string' ? term.trim() : '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const regexTerm = safeTerm ? { $regex: safeTerm, $options: 'i' } : null;
 
+        const hid = req.hospitalId || req.user.hospitalId;
+        if (!isPlatformAdminUser(req.user) && !hid) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
+
         let hFilter = {};
-        if (req.user.hospitalId) {
-            const hIdStr = String(req.user.hospitalId);
+        if (hid) {
+            const hIdStr = String(hid);
             const hIdObj = mongoose.Types.ObjectId.isValid(hIdStr) ? new mongoose.Types.ObjectId(hIdStr) : null;
             hFilter = {
                 $or: [
                     { hospitalId: hIdStr },
-                    ...(hIdObj ? [{ hospitalId: hIdObj }] : []),
-                    { hospitalId: { $exists: false } },
-                    { hospitalId: null }
+                    ...(hIdObj ? [{ hospitalId: hIdObj }] : [])
                 ]
             };
         }
@@ -252,18 +255,16 @@ router.get('/:id/full-history', verifyToken, resolveTenant, auditLog('VIEW_PATIE
         }
 
         const idQuery = isObjectId ? { _id: userId } : { $or: [{ patientId: userId }, { mrn: userId }] };
+        const effHid = req.hospitalId || req.user.hospitalId;
+        if (!isPlatformAdminUser(req.user) && !effHid) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         let userQuery = idQuery;
-        if (req.user.hospitalId) {
+        if (effHid) {
             userQuery = {
                 $and: [
                     idQuery,
-                    {
-                        $or: [
-                            { hospitalId: req.user.hospitalId },
-                            { hospitalId: { $exists: false } },
-                            { hospitalId: null }
-                        ]
-                    }
+                    { hospitalId: effHid }
                 ]
             };
         }
@@ -479,26 +480,15 @@ const consentUpload = multer({
 router.post('/:id/consent', verifyToken, resolveTenant, consentUpload.single('consentFile'), async (req, res) => {
     try {
         const userId = req.params.id;
-        const hid = req.user.hospitalId;
+        const hid = req.hospitalId || req.user.hospitalId;
+        if (!isPlatformAdminUser(req.user) && !hid) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         const mongoose = require('mongoose');
         const isObjectId = mongoose.Types.ObjectId.isValid(userId) && String(userId).length === 24;
         const idFilter = isObjectId ? { _id: userId } : { $or: [{ patientId: userId }, { mrn: userId }] };
-        let userQuery = idFilter;
-        if (hid) {
-            userQuery = {
-                $and: [
-                    idFilter,
-                    {
-                        $or: [
-                            { hospitalId: hid },
-                            { hospitalId: { $exists: false } },
-                            { hospitalId: null }
-                        ]
-                    }
-                ]
-            };
-        }
+        const userQuery = hid ? { $and: [idFilter, { hospitalId: hid }] } : idFilter;
 
         const user = await MasterUser.findOne(userQuery);
         if (!user) return res.status(404).json({ success: false, message: 'Patient not found' });
@@ -557,26 +547,15 @@ router.post('/:id/consent', verifyToken, resolveTenant, consentUpload.single('co
 router.get('/:id/consent', verifyToken, resolveTenant, async (req, res) => {
     try {
         const userId = req.params.id;
-        const hid = req.user.hospitalId;
+        const hid = req.hospitalId || req.user.hospitalId;
+        if (!isPlatformAdminUser(req.user) && !hid) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         const mongoose = require('mongoose');
         const isObjectId = mongoose.Types.ObjectId.isValid(userId) && String(userId).length === 24;
         const idFilter = isObjectId ? { _id: userId } : { $or: [{ patientId: userId }, { mrn: userId }] };
-        let userQuery = idFilter;
-        if (hid) {
-            userQuery = {
-                $and: [
-                    idFilter,
-                    {
-                        $or: [
-                            { hospitalId: hid },
-                            { hospitalId: { $exists: false } },
-                            { hospitalId: null }
-                        ]
-                    }
-                ]
-            };
-        }
+        const userQuery = hid ? { $and: [idFilter, { hospitalId: hid }] } : idFilter;
 
         const user = await MasterUser.findOne(userQuery).lean();
         if (!user) return res.status(404).json({ success: false, message: 'Patient not found' });
@@ -729,26 +708,15 @@ router.post('/:id/documents', verifyToken, resolveTenant, consentUpload.single('
 router.get('/:id/documents', verifyToken, resolveTenant, auditLog('VIEW_PATIENT', (req) => ({ model: 'User', id: req.params.id })), async (req, res) => {
     try {
         const userId = req.params.id;
-        const hid = req.user.hospitalId;
+        const hid = req.hospitalId || req.user.hospitalId;
+        if (!isPlatformAdminUser(req.user) && !hid) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         const mongoose = require('mongoose');
         const isObjectId = mongoose.Types.ObjectId.isValid(userId) && String(userId).length === 24;
         const idFilter = isObjectId ? { _id: userId } : { $or: [{ patientId: userId }, { mrn: userId }] };
-        let userQuery = idFilter;
-        if (hid) {
-            userQuery = {
-                $and: [
-                    idFilter,
-                    {
-                        $or: [
-                            { hospitalId: hid },
-                            { hospitalId: { $exists: false } },
-                            { hospitalId: null }
-                        ]
-                    }
-                ]
-            };
-        }
+        const userQuery = hid ? { $and: [idFilter, { hospitalId: hid }] } : idFilter;
 
         const user = await MasterUser.findOne(userQuery).lean();
         if (!user) return res.status(404).json({ success: false, message: 'Patient not found' });
@@ -885,20 +853,22 @@ router.delete('/:id/documents/:index', verifyToken, resolveTenant, async (req, r
             }
         }
 
-        // 4. Check LabReport
+        // 4. Check LabReport (scoped to hospital)
         const LabReport = require('../models/labReport.model');
+        const delHospId = req.hospitalId || req.user?.hospitalId || user?.hospitalId || null;
+        const delHospScope = delHospId ? { hospitalId: delHospId } : {};
         if (fileId && fileId.length === 24) {
-            const lab = await LabReport.findById(fileId);
+            const lab = await LabReport.findOne({ _id: fileId, ...delHospScope });
             if (lab) {
                 if (!removed) removed = { fileId: lab._id, url: lab.data?.fileUrl };
-                await LabReport.findByIdAndDelete(fileId);
+                await LabReport.findOneAndDelete({ _id: fileId, ...delHospScope });
                 modified = true;
             }
         } else if (url) {
-            const lab = await LabReport.findOne({ 'data.fileUrl': url });
+            const lab = await LabReport.findOne({ 'data.fileUrl': url, ...delHospScope });
             if (lab) {
                 if (!removed) removed = { fileId: lab._id, url: lab.data?.fileUrl };
-                await LabReport.findByIdAndDelete(lab._id);
+                await LabReport.findOneAndDelete({ _id: lab._id, ...delHospScope });
                 modified = true;
             }
         }
@@ -990,10 +960,16 @@ const FamilyMember = require('../models/familyMember.model');
 router.get('/:id/family', verifyToken, resolveTenant, async (req, res) => {
     try {
         const patientId = req.params.id;
-        const hospitalId = req.user.hospitalId || req.user.clinicId;
+        const hospitalId = req.hospitalId || req.user.hospitalId || req.user.clinicId;
+        if (!isPlatformAdminUser(req.user) && !hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         const idList = [patientId];
-        const user = await MasterUser.findOne({ $or: [{ _id: patientId }, { patientId }, { mrn: patientId }] }).select('_id patientId').lean().catch(() => null);
+        const user = await MasterUser.findOne({
+            $or: [{ _id: patientId }, { patientId }, { mrn: patientId }],
+            ...(hospitalId ? { hospitalId } : {})
+        }).select('_id patientId').lean().catch(() => null);
         if (user) {
             idList.push(String(user._id));
             if (user.patientId) idList.push(user.patientId);
@@ -1001,7 +977,7 @@ router.get('/:id/family', verifyToken, resolveTenant, async (req, res) => {
 
         const members = await FamilyMember.find({
             patientId: { $in: idList },
-            ...(hospitalId ? { $or: [{ hospitalId }, { hospitalId: null }, { hospitalId: { $exists: false } }] } : {})
+            ...(hospitalId ? { hospitalId } : {})
         }).sort({ generation: 1, name: 1 }).lean();
 
         res.json({ success: true, data: members });
@@ -1015,7 +991,10 @@ router.get('/:id/family', verifyToken, resolveTenant, async (req, res) => {
 router.post('/:id/family', verifyToken, resolveTenant, async (req, res) => {
     try {
         const patientId = req.params.id;
-        let hospitalId = req.user.hospitalId || req.user.clinicId;
+        let hospitalId = req.hospitalId || req.user.hospitalId || req.user.clinicId;
+        if (!isPlatformAdminUser(req.user) && !hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         if (!hospitalId) {
             const user = await MasterUser.findOne({ $or: [{ _id: patientId }, { patientId }, { mrn: patientId }] }).select('hospitalId clinicId').lean().catch(() => null);
@@ -1072,7 +1051,10 @@ router.post('/:id/family', verifyToken, resolveTenant, async (req, res) => {
 router.put('/:id/family/:memberId', verifyToken, resolveTenant, async (req, res) => {
     try {
         const { id: patientId, memberId } = req.params;
-        const hospitalId = req.user.hospitalId || req.user.clinicId;
+        const hospitalId = req.hospitalId || req.user.hospitalId || req.user.clinicId;
+        if (!isPlatformAdminUser(req.user) && !hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         const updateData = { ...req.body };
         // Auto-compute isAffected
@@ -1081,7 +1063,10 @@ router.put('/:id/family/:memberId', verifyToken, resolveTenant, async (req, res)
         }
 
         const idList = [patientId];
-        const user = await MasterUser.findOne({ $or: [{ _id: patientId }, { patientId }, { mrn: patientId }] }).select('_id patientId').lean().catch(() => null);
+        const user = await MasterUser.findOne({
+            $or: [{ _id: patientId }, { patientId }, { mrn: patientId }],
+            ...(hospitalId ? { hospitalId } : {})
+        }).select('_id patientId').lean().catch(() => null);
         if (user) {
             idList.push(String(user._id));
             if (user.patientId) idList.push(user.patientId);
@@ -1091,7 +1076,7 @@ router.put('/:id/family/:memberId', verifyToken, resolveTenant, async (req, res)
             {
                 _id: memberId,
                 patientId: { $in: idList },
-                ...(hospitalId ? { $or: [{ hospitalId }, { hospitalId: null }, { hospitalId: { $exists: false } }] } : {})
+                ...(hospitalId ? { hospitalId } : {})
             },
             { $set: updateData },
             { new: true, runValidators: true }
@@ -1115,10 +1100,16 @@ router.put('/:id/family/:memberId', verifyToken, resolveTenant, async (req, res)
 router.delete('/:id/family/:memberId', verifyToken, resolveTenant, async (req, res) => {
     try {
         const { id: patientId, memberId } = req.params;
-        const hospitalId = req.user.hospitalId || req.user.clinicId;
+        const hospitalId = req.hospitalId || req.user.hospitalId || req.user.clinicId;
+        if (!isPlatformAdminUser(req.user) && !hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         const idList = [patientId];
-        const user = await MasterUser.findOne({ $or: [{ _id: patientId }, { patientId }, { mrn: patientId }] }).select('_id patientId').lean().catch(() => null);
+        const user = await MasterUser.findOne({
+            $or: [{ _id: patientId }, { patientId }, { mrn: patientId }],
+            ...(hospitalId ? { hospitalId } : {})
+        }).select('_id patientId').lean().catch(() => null);
         if (user) {
             idList.push(String(user._id));
             if (user.patientId) idList.push(user.patientId);
@@ -1127,7 +1118,7 @@ router.delete('/:id/family/:memberId', verifyToken, resolveTenant, async (req, r
         const result = await FamilyMember.findOneAndDelete({
             _id: memberId,
             patientId: { $in: idList },
-            ...(hospitalId ? { $or: [{ hospitalId }, { hospitalId: null }, { hospitalId: { $exists: false } }] } : {})
+            ...(hospitalId ? { hospitalId } : {})
         });
 
         if (!result) {

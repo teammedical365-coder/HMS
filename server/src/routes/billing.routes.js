@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const { getTenantModels } = require('../db/tenantModels');
 const auditLog = require('../middleware/audit.middleware');
 
@@ -130,24 +130,18 @@ const getModels = (req) => {
 };
 
 // 1. Search Patient & Fetch All Bills (pending + paid summary) — tenant-scoped
-router.get('/patient/:identifier', verifyToken, verifyBillingAccess, resolveTenant, async (req, res) => {
+router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
     try {
         const identifier = (req.params.identifier || '').trim();
         const { User, Appointment, LabReport, PharmacyOrder, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan } = getModels(req);
+        const effHospitalId = req.hospitalId || req.user.hospitalId;
 
-        // Scope patient lookup flexibly to requesting user's hospital or legacy records without hospitalId
-        const hospitalFilter = req.user.hospitalId ? {
-            $or: [
-                { hospitalId: req.user.hospitalId },
-                { hospitalId: { $exists: false } },
-                { hospitalId: null }
-            ]
-        } : {};
+        const hospitalFilter = { hospitalId: effHospitalId };
 
-        // Find patient by MRN, patientId, phone, or name (case-insensitive regex)
+        // Find patient by MRN, patientId, phone, or name (case-insensitive regex) scoped strictly to hospital
         const isObjectId = identifier.length === 24 && /^[0-9a-fA-F]{24}$/.test(identifier);
         const safeRegex = new RegExp(identifier.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&'), 'i');
-        const searchQuery = isObjectId ? { _id: identifier } : {
+        const searchQuery = isObjectId ? { _id: identifier, ...hospitalFilter } : {
             $and: [
                 hospitalFilter,
                 {
@@ -167,13 +161,7 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, resolveTena
         }
         if (!patient) return res.status(404).json({ success: false, message: 'Patient not found' });
 
-        const hFilter = req.user.hospitalId ? {
-            $or: [
-                { hospitalId: req.user.hospitalId },
-                { hospitalId: { $exists: false } },
-                { hospitalId: null }
-            ]
-        } : {};
+        const hFilter = { hospitalId: effHospitalId };
 
         // Find all matching patient user records (handles duplicate user records with same phone, MRN, or patientId)
         const patientMatchOr = [
@@ -499,7 +487,7 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, resolveTena
 });
 
 // 2. Add Facility Charge — saves to tenant DB
-router.post('/facility-charge', verifyToken, verifyBillingAccess, resolveTenant, async (req, res) => {
+router.post('/facility-charge', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
     try {
         const { patientId, facilityName, pricePerDay, days } = req.body;
         if (!patientId || !facilityName || !pricePerDay || !days) {
@@ -527,7 +515,7 @@ router.post('/facility-charge', verifyToken, verifyBillingAccess, resolveTenant,
 });
 
 // 3. Mark hospital-owned items as paid — updates tenant DB & enforces strict department separation
-router.put('/pay', verifyToken, verifyBillingAccess, resolveTenant, auditLog('CONFIRM_PAYMENT'), async (req, res) => {
+router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CONFIRM_PAYMENT'), async (req, res) => {
     try {
         const {
             appointmentIds = [],
@@ -950,7 +938,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, resolveTenant, auditLog('CO
 });
 
 // 4. Fetch All Patients with their Billing Metrics (pending + paid dues) — tenant-scoped
-router.get('/patients', verifyToken, verifyBillingAccess, resolveTenant, async (req, res) => {
+router.get('/patients', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
     try {
         const { User, Appointment, LabReport, PharmacyOrder, FacilityCharge, Admission } = getModels(req);
         
@@ -1051,16 +1039,10 @@ router.get('/patients', verifyToken, verifyBillingAccess, resolveTenant, async (
 });
 
 // 5. Fetch All Hospital Billing / Payment Transactions (Hospital-wide History with search & filters)
-router.get('/history', verifyToken, verifyBillingAccess, resolveTenant, async (req, res) => {
+router.get('/history', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
     try {
-        const hospitalId = req.user.hospitalId;
-        const hospitalFilter = hospitalId ? {
-            $or: [
-                { hospitalId },
-                { hospitalId: { $exists: false } },
-                { hospitalId: null }
-            ]
-        } : {};
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const hospitalFilter = { hospitalId };
 
         const { search, mode, preset, startDate, endDate, limit = 500 } = req.query;
 

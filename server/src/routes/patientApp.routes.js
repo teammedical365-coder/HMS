@@ -33,7 +33,7 @@ const { otpLimiter } = require('../middleware/rateLimiter');
 
 // ─── Patient JWT middleware ───────────────────────────────────────────────────
 
-const verifyPatientToken = (req, res, next) => {
+const verifyPatientToken = async (req, res, next) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) {
         return res.status(401).json({ success: false, message: 'Login required' });
@@ -43,11 +43,37 @@ const verifyPatientToken = (req, res, next) => {
         if (decoded.sub !== 'patient') {
             return res.status(403).json({ success: false, message: 'Not a patient token' });
         }
+        if (!decoded.clinicId || !decoded.jti) {
+            return res.status(401).json({ success: false, message: 'Invalid session token' });
+        }
+        const active = await PatientSession.findOne({
+            phone: decoded.phone,
+            activeSessions: {
+                $elemMatch: {
+                    jti: decoded.jti,
+                    expiresAt: { $gt: new Date() },
+                },
+            },
+        }).select('_id').lean();
+        if (!active) {
+            return res.status(401).json({ success: false, message: 'Session revoked or expired. Please login again.' });
+        }
         req.patient = decoded;   // { sub, phone, clinicId, patientId, jti }
         next();
     } catch {
         res.status(401).json({ success: false, message: 'Session expired. Please login again.' });
     }
+};
+
+const verifyClinicMatch = (req, res, next) => {
+    const { clinicId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(clinicId)) {
+        return res.status(400).json({ success: false, message: 'Invalid clinic identifier' });
+    }
+    if (!req.patient?.clinicId || String(req.patient.clinicId) !== String(clinicId)) {
+        return res.status(403).json({ success: false, message: 'Access denied: clinic token mismatch' });
+    }
+    next();
 };
 
 // ─── POST /auth/request-otp ───────────────────────────────────────────────────
@@ -135,6 +161,9 @@ router.post('/auth/verify-otp', async (req, res) => {
         // Generate JWT
         const jti = require('crypto').randomUUID();
         const effectiveClinicId = clinicId || session.clinicId?.toString();
+        if (!effectiveClinicId || !mongoose.Types.ObjectId.isValid(effectiveClinicId)) {
+            return res.status(400).json({ success: false, message: 'Valid clinicId required' });
+        }
 
         const token = jwt.sign(
             {
@@ -217,7 +246,7 @@ const tunnelOrFallback = async (req, res, localPath, fallback) => {
 };
 
 // ─── GET /:clinicId/prescriptions ─────────────────────────────────────────────
-router.get('/:clinicId/prescriptions', verifyPatientToken, async (req, res) => {
+router.get('/:clinicId/prescriptions', verifyPatientToken, verifyClinicMatch, async (req, res) => {
     await tunnelOrFallback(
         req, res,
         `/api/patient-local/prescriptions?phone=${req.patient.phone}`,
@@ -238,7 +267,7 @@ router.get('/:clinicId/prescriptions', verifyPatientToken, async (req, res) => {
 });
 
 // ─── GET /:clinicId/bills ──────────────────────────────────────────────────────
-router.get('/:clinicId/bills', verifyPatientToken, async (req, res) => {
+router.get('/:clinicId/bills', verifyPatientToken, verifyClinicMatch, async (req, res) => {
     await tunnelOrFallback(
         req, res,
         `/api/patient-local/bills?phone=${req.patient.phone}`,
@@ -259,7 +288,7 @@ router.get('/:clinicId/bills', verifyPatientToken, async (req, res) => {
 });
 
 // ─── GET /:clinicId/queue — LIVE only (tunnel required) ───────────────────────
-router.get('/:clinicId/queue', verifyPatientToken, async (req, res) => {
+router.get('/:clinicId/queue', verifyPatientToken, verifyClinicMatch, async (req, res) => {
     const tunnelServer = require('../utils/tunnelServer');
     const { clinicId } = req.params;
 
@@ -285,7 +314,7 @@ router.get('/:clinicId/queue', verifyPatientToken, async (req, res) => {
 });
 
 // ─── GET /:clinicId/me — patient profile ──────────────────────────────────────
-router.get('/:clinicId/me', verifyPatientToken, async (req, res) => {
+router.get('/:clinicId/me', verifyPatientToken, verifyClinicMatch, async (req, res) => {
     await tunnelOrFallback(
         req, res,
         `/api/patient-local/me?phone=${req.patient.phone}`,
@@ -301,7 +330,7 @@ router.get('/:clinicId/me', verifyPatientToken, async (req, res) => {
 });
 
 // ─── POST /:clinicId/book — book appointment ──────────────────────────────────
-router.post('/:clinicId/book', verifyPatientToken, async (req, res) => {
+router.post('/:clinicId/book', verifyPatientToken, verifyClinicMatch, async (req, res) => {
     const tunnelServer = require('../utils/tunnelServer');
     const { clinicId } = req.params;
 

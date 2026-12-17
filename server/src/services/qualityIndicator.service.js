@@ -1,18 +1,25 @@
 const mongoose = require('mongoose');
 const QualityIndicator = require('../models/qualityIndicator.model');
-const Bed = require('../models/bed.model');
-const Admission = require('../models/admission.model');
-const InpatientClinicalNote = require('../models/inpatientClinicalNote.model');
-const MARRecord = require('../models/marRecord.model');
+const MasterBed = require('../models/bed.model');
+const MasterAdmission = require('../models/admission.model');
+const MasterInpatientClinicalNote = require('../models/inpatientClinicalNote.model');
+const MasterMARRecord = require('../models/marRecord.model');
 const Capa = require('../models/capa.model');
+const { getTenantModels } = require('../db/tenantModels');
 
 /**
  * Aggregates live clinical data for a hospital to generate authoritative NABH PSQ Quality Indicators
  * @param {string|mongoose.Types.ObjectId} hospitalId 
  * @param {string} period YYYY-MM
+ * @param {mongoose.Connection|null} tenantDb
  */
-async function computeHospitalQualityIndicators(hospitalId, period) {
+async function computeHospitalQualityIndicators(hospitalId, period, tenantDb = null) {
     const effectivePeriod = period || new Date().toISOString().slice(0, 7); // Default to current month YYYY-MM
+    const tenantModels = tenantDb ? getTenantModels(tenantDb) : null;
+    const Bed = tenantModels?.Bed || MasterBed;
+    const Admission = tenantModels?.Admission || MasterAdmission;
+    const InpatientClinicalNote = tenantModels?.InpatientClinicalNote || MasterInpatientClinicalNote;
+    const MARRecord = tenantModels?.MARRecord || MasterMARRecord;
 
     // 1. Bed Occupancy Rate
     const totalBeds = await Bed.countDocuments({ hospitalId });
@@ -34,7 +41,7 @@ async function computeHospitalQualityIndicators(hospitalId, period) {
     let within24hCount = 0;
 
     for (const adm of admissions) {
-        const note = await InpatientClinicalNote.findOne({ admissionId: adm._id }).select('createdAt');
+        const note = await InpatientClinicalNote.findOne({ hospitalId, admissionId: adm._id }).select('createdAt');
         if (note && note.createdAt) {
             const diffHours = (note.createdAt.getTime() - adm.createdAt.getTime()) / (1000 * 60 * 60);
             if (diffHours >= 0) {

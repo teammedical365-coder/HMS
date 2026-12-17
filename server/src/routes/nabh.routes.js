@@ -1,12 +1,33 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
-const { verifyToken, requireRole } = require('../middleware/auth.middleware');
+const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, requireHospitalScope, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const NabhStandard = require('../models/nabhStandard.model');
 const NabhCompliance = require('../models/nabhCompliance.model');
 const Capa = require('../models/capa.model');
 const Hospital = require('../models/hospital.model');
 const { computeHospitalQualityIndicators } = require('../services/qualityIndicator.service');
+
+const verifyNabhStaff = (req, res, next) => {
+    const roleCompact = String(req.user?._roleData?.name || req.user?.role || '').toLowerCase().replace(/[\s_-]+/g, '');
+    if (roleCompact === 'patient') {
+        return res.status(403).json({ success: false, message: 'NABH staff or admin access required' });
+    }
+    return next();
+};
+
+const enforceTargetHospitalAccess = async (req, res, next) => {
+    if (isPlatformAdminUser(req.user)) {
+        return requireHospitalScope(false)(req, res, next);
+    }
+    const jwtHospId = String(req.hospitalId || req.user?.hospitalId || '').trim();
+    const paramHospId = String(req.params.hospitalId || '').trim();
+    if (!jwtHospId || !paramHospId || jwtHospId !== paramHospId) {
+        return res.status(403).json({ success: false, message: 'Forbidden: cross-hospital NABH access denied' });
+    }
+    return next();
+};
 
 const DEFAULT_NABH_CHAPTERS = [
     {
@@ -169,10 +190,12 @@ router.get('/standards', verifyToken, async (req, res) => {
     }
 });
 
-// GET /api/nabh/overview - Super Admin multi-hospital readiness
-router.get('/overview', verifyToken, async (req, res) => {
+// GET /api/nabh/overview - Super Admin multi-hospital readiness (or own hospital for hospital staff)
+router.get('/overview', verifyToken, verifyNabhStaff, resolveTenant, async (req, res) => {
     try {
-        const hospitals = await Hospital.find({}).select('name code clinicType city state accreditation createdAt');
+        const isPlatformAdmin = isPlatformAdminUser(req.user);
+        const hospFilter = isPlatformAdmin ? {} : { _id: req.hospitalId || req.user.hospitalId };
+        const hospitals = await Hospital.find(hospFilter).select('name code clinicType city state accreditation createdAt');
         const overview = [];
 
         for (const h of hospitals) {
@@ -202,7 +225,7 @@ router.get('/overview', verifyToken, async (req, res) => {
 });
 
 // GET /api/nabh/hospitals/:hospitalId/compliance - Hospital compliance report
-router.get('/hospitals/:hospitalId/compliance', verifyToken, async (req, res) => {
+router.get('/hospitals/:hospitalId/compliance', verifyToken, verifyNabhStaff, resolveTenant, enforceTargetHospitalAccess, async (req, res) => {
     try {
         const { hospitalId } = req.params;
         const compliances = await NabhCompliance.find({ hospitalId });
@@ -248,7 +271,7 @@ router.get('/hospitals/:hospitalId/compliance', verifyToken, async (req, res) =>
 });
 
 // PUT /api/nabh/hospitals/:hospitalId/compliance/:standardCode - Evaluate standard elements
-router.put('/hospitals/:hospitalId/compliance/:standardCode', verifyToken, async (req, res) => {
+router.put('/hospitals/:hospitalId/compliance/:standardCode', verifyToken, verifyNabhStaff, resolveTenant, enforceTargetHospitalAccess, async (req, res) => {
     try {
         const { hospitalId, standardCode } = req.params;
         const { chapterCode, elementScores, overallStatus } = req.body;
@@ -281,7 +304,7 @@ router.put('/hospitals/:hospitalId/compliance/:standardCode', verifyToken, async
 });
 
 // GET /api/nabh/hospitals/:hospitalId/capa - List CAPA items
-router.get('/hospitals/:hospitalId/capa', verifyToken, async (req, res) => {
+router.get('/hospitals/:hospitalId/capa', verifyToken, verifyNabhStaff, resolveTenant, enforceTargetHospitalAccess, async (req, res) => {
     try {
         const { hospitalId } = req.params;
         const { status, chapterCode } = req.query;
@@ -298,7 +321,7 @@ router.get('/hospitals/:hospitalId/capa', verifyToken, async (req, res) => {
 });
 
 // POST /api/nabh/hospitals/:hospitalId/capa - Create CAPA
-router.post('/hospitals/:hospitalId/capa', verifyToken, async (req, res) => {
+router.post('/hospitals/:hospitalId/capa', verifyToken, verifyNabhStaff, resolveTenant, enforceTargetHospitalAccess, async (req, res) => {
     try {
         const { hospitalId } = req.params;
         const {
@@ -359,7 +382,7 @@ router.post('/hospitals/:hospitalId/capa', verifyToken, async (req, res) => {
 });
 
 // PATCH /api/nabh/hospitals/:hospitalId/capa/:capaId - Update CAPA status
-router.patch('/hospitals/:hospitalId/capa/:capaId', verifyToken, async (req, res) => {
+router.patch('/hospitals/:hospitalId/capa/:capaId', verifyToken, verifyNabhStaff, resolveTenant, enforceTargetHospitalAccess, async (req, res) => {
     try {
         const { hospitalId, capaId } = req.params;
         const { status, rootCauseAnalysis, correctiveAction, preventiveAction, comment, verificationSignOff } = req.body;
@@ -392,11 +415,11 @@ router.patch('/hospitals/:hospitalId/capa/:capaId', verifyToken, async (req, res
 });
 
 // GET /api/nabh/hospitals/:hospitalId/quality-indicators - Live quality indicators
-router.get('/hospitals/:hospitalId/quality-indicators', verifyToken, async (req, res) => {
+router.get('/hospitals/:hospitalId/quality-indicators', verifyToken, verifyNabhStaff, resolveTenant, enforceTargetHospitalAccess, async (req, res) => {
     try {
         const { hospitalId } = req.params;
         const { period } = req.query;
-        const data = await computeHospitalQualityIndicators(hospitalId, period);
+        const data = await computeHospitalQualityIndicators(hospitalId, period, req.tenantDb);
         res.json({ success: true, data });
     } catch (err) {
         console.error('Error fetching quality indicators:', err);

@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const auditLog = require('../middleware/audit.middleware');
 
 // Models
@@ -49,14 +49,9 @@ const verifyAccountantAccess = (req, res, next) => {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 const getHospitalFilter = (req) => {
-    if (!req.user.hospitalId) return {};
-    return {
-        $or: [
-            { hospitalId: req.user.hospitalId },
-            { hospitalId: { $exists: false } },
-            { hospitalId: null }
-        ]
-    };
+    const hid = req.hospitalId || req.user?.hospitalId;
+    if (!hid) return {};
+    return { hospitalId: hid };
 };
 
 const getStrictHospitalFilter = (req) => {
@@ -67,7 +62,7 @@ const getStrictHospitalFilter = (req) => {
 // ══════════════════════════════════════════════════════════════════════════════
 // 1. ACCOUNTANT DASHBOARD — Aggregated financial stats
 // ══════════════════════════════════════════════════════════════════════════════
-router.get('/dashboard', verifyToken, verifyAccountantAccess, resolveTenant, async (req, res) => {
+router.get('/dashboard', verifyToken, verifyAccountantAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) {
@@ -159,7 +154,7 @@ router.get('/dashboard', verifyToken, verifyAccountantAccess, resolveTenant, asy
 // ══════════════════════════════════════════════════════════════════════════════
 // 2. FINANCIAL RECORDS — paginated + filterable payment list
 // ══════════════════════════════════════════════════════════════════════════════
-router.get('/financial-records', verifyToken, verifyAccountantAccess, resolveTenant, async (req, res) => {
+router.get('/financial-records', verifyToken, verifyAccountantAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -240,11 +235,7 @@ router.get('/financial-records', verifyToken, verifyAccountantAccess, resolveTen
 async function resolveHospitalPatient(req, hospitalId, patientId) {
     const hClause = {
         _id: patientId,
-        $or: [
-            { hospitalId: hospitalId },
-            { hospitalId: { $exists: false } },
-            { hospitalId: null }
-        ]
+        hospitalId: hospitalId
     };
     const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
 
@@ -452,7 +443,7 @@ async function computeHospitalRefundEligibility(req, hospitalId, patientId) {
 // ══════════════════════════════════════════════════════════════════════════════
 // 3. GET PATIENT REFUND DATA — calculates refundable amount (Excludes Appointments!)
 // ══════════════════════════════════════════════════════════════════════════════
-router.get('/refunds/patient/:patientId', verifyToken, verifyAccountantAccess, resolveTenant, async (req, res) => {
+router.get('/refunds/patient/:patientId', verifyToken, verifyAccountantAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -493,7 +484,7 @@ router.get('/refunds/patient/:patientId', verifyToken, verifyAccountantAccess, r
 // ══════════════════════════════════════════════════════════════════════════════
 // 4. CREATE REFUND REQUEST (Strict Backend Block on Appointment Refunds)
 // ══════════════════════════════════════════════════════════════════════════════
-router.post('/refunds/request', verifyToken, verifyAccountantAccess, resolveTenant,
+router.post('/refunds/request', verifyToken, verifyAccountantAccess, requireTenant,
     auditLog('REFUND_REQUESTED', (req) => ({
         model: 'RefundRequest',
         label: `Refund ₹${req.body.refundAmount} for patient ${req.body.patientId}`
@@ -543,17 +534,17 @@ router.post('/refunds/request', verifyToken, verifyAccountantAccess, resolveTena
             if (originalPaymentId && mongoose.Types.ObjectId.isValid(originalPaymentId)) {
                 const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
                 const [masterAppt, tenantAppt, masterPharma, tenantPharma, masterLab, tenantLab] = await Promise.all([
-                    MasterAppointment.findById(originalPaymentId).select('_id').lean(),
+                    MasterAppointment.findOne({ _id: originalPaymentId, hospitalId }).select('_id').lean(),
                     tenantModels?.Appointment && tenantModels.Appointment !== MasterAppointment
-                        ? tenantModels.Appointment.findById(originalPaymentId).select('_id').lean().catch(() => null)
+                        ? tenantModels.Appointment.findOne({ _id: originalPaymentId, hospitalId }).select('_id').lean().catch(() => null)
                         : null,
-                    MasterPharmacyOrder.findById(originalPaymentId).select('_id').lean(),
+                    MasterPharmacyOrder.findOne({ _id: originalPaymentId, hospitalId }).select('_id').lean(),
                     tenantModels?.PharmacyOrder && tenantModels.PharmacyOrder !== MasterPharmacyOrder
-                        ? tenantModels.PharmacyOrder.findById(originalPaymentId).select('_id').lean().catch(() => null)
+                        ? tenantModels.PharmacyOrder.findOne({ _id: originalPaymentId, hospitalId }).select('_id').lean().catch(() => null)
                         : null,
-                    MasterLabReport.findById(originalPaymentId).select('_id').lean(),
+                    MasterLabReport.findOne({ _id: originalPaymentId, hospitalId }).select('_id').lean(),
                     tenantModels?.LabReport && tenantModels.LabReport !== MasterLabReport
-                        ? tenantModels.LabReport.findById(originalPaymentId).select('_id').lean().catch(() => null)
+                        ? tenantModels.LabReport.findOne({ _id: originalPaymentId, hospitalId }).select('_id').lean().catch(() => null)
                         : null
                 ]);
                 if (masterAppt || tenantAppt) {
@@ -706,7 +697,7 @@ router.post('/refunds/request', verifyToken, verifyAccountantAccess, resolveTena
 // ══════════════════════════════════════════════════════════════════════════════
 // 5. LIST REFUND REQUESTS (for accountant)
 // ══════════════════════════════════════════════════════════════════════════════
-router.get('/refunds', verifyToken, verifyAccountantAccess, resolveTenant, async (req, res) => {
+router.get('/refunds', verifyToken, verifyAccountantAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -747,7 +738,7 @@ router.get('/refunds', verifyToken, verifyAccountantAccess, resolveTenant, async
 // ══════════════════════════════════════════════════════════════════════════════
 // 6. GET SINGLE REFUND DETAILS
 // ══════════════════════════════════════════════════════════════════════════════
-router.get('/refunds/:id', verifyToken, verifyAccountantAccess, resolveTenant, async (req, res) => {
+router.get('/refunds/:id', verifyToken, verifyAccountantAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -769,7 +760,7 @@ router.get('/refunds/:id', verifyToken, verifyAccountantAccess, resolveTenant, a
 // ══════════════════════════════════════════════════════════════════════════════
 // 7. PROCESS REFUND (UPI/Bank — accountant marks as refunded after approval)
 // ══════════════════════════════════════════════════════════════════════════════
-router.put('/refunds/:id/process', verifyToken, verifyAccountantAccess, resolveTenant,
+router.put('/refunds/:id/process', verifyToken, verifyAccountantAccess, requireTenant,
     auditLog('REFUND_COMPLETED', (req) => ({ model: 'RefundRequest', id: req.params.id })),
     async (req, res) => {
         try {
@@ -809,9 +800,10 @@ router.put('/refunds/:id/process', verifyToken, verifyAccountantAccess, resolveT
             // If linked to an original payment transaction, mark it as Refunded
             if (refund.originalPaymentId) {
                 try {
-                    await MasterPaymentTransaction.findByIdAndUpdate(refund.originalPaymentId, {
-                        $set: { paymentStatus: 'Refunded' }
-                    });
+                    await MasterPaymentTransaction.findOneAndUpdate(
+                        { _id: refund.originalPaymentId, hospitalId: new mongoose.Types.ObjectId(hospitalId) },
+                        { $set: { paymentStatus: 'Refunded' } }
+                    );
                 } catch (pErr) {
                     console.error('Error updating original payment transaction status:', pErr);
                 }
@@ -848,7 +840,7 @@ router.put('/refunds/:id/process', verifyToken, verifyAccountantAccess, resolveT
 // ══════════════════════════════════════════════════════════════════════════════
 // 8. REFUND HISTORY (complete audit trail)
 // ══════════════════════════════════════════════════════════════════════════════
-router.get('/history', verifyToken, verifyAccountantAccess, resolveTenant, async (req, res) => {
+router.get('/history', verifyToken, verifyAccountantAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });

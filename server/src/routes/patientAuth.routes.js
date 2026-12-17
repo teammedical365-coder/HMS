@@ -786,7 +786,8 @@ router.get('/appointments', verifyPatientToken, async (req, res) => {
         }
 
         const appointments = await Appointment.find({
-            userId: req.patient.linkedPatientProfileId
+            userId: req.patient.linkedPatientProfileId,
+            ...(req.patient.hospitalId ? { hospitalId: req.patient.hospitalId } : {})
         }).sort({ appointmentDate: -1, createdAt: -1 });
 
         res.json({ success: true, appointments });
@@ -1177,7 +1178,8 @@ router.put('/appointments/:id/cancel', verifyPatientToken, async (req, res) => {
 
         const appointment = await Appointment.findOne({
             _id: req.params.id,
-            userId: req.patient.linkedPatientProfileId
+            userId: req.patient.linkedPatientProfileId,
+            ...(req.patient.hospitalId ? { hospitalId: req.patient.hospitalId } : {})
         });
 
         if (!appointment) {

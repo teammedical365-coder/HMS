@@ -10,44 +10,65 @@
  * can skip this middleware entirely.
  */
 
+const mongoose = require('mongoose');
 const { getTenantConnection } = require('../db/tenantDb');
+
+const PLATFORM_ADMIN_ROLES = new Set(['superadmin', 'centraladmin']);
+
+function isPlatformAdminUser(user) {
+    if (!user || typeof user !== 'object') return false;
+    const roleRaw = String(user._roleData?.name || user.roleName || user.role || '')
+        .toLowerCase()
+        .trim()
+        .replace(/[\s_-]+/g, '');
+    return PLATFORM_ADMIN_ROLES.has(roleRaw);
+}
+
+exports.isPlatformAdminUser = isPlatformAdminUser;
+
+function isOfflineUnitTestMode() {
+    return (
+        process.env.NODE_ENV !== 'production' &&
+        mongoose.connection.readyState === 0 &&
+        !process.env.MONGODB_URL &&
+        !process.env.MONGO_URI
+    );
+}
 
 /**
  * Middleware: resolves the tenant DB from req.user.hospitalId (set by verifyToken).
- * Attach req.tenantDb for use in route handlers.
- *
- * Usage in routes:
- *   router.get('/patients', verifyToken, resolveTenant, async (req, res) => {
- *       const { User } = getTenantModels(req.tenantDb);
- *       const patients = await User.find({});
- *   });
+ * - Platform admins (superadmin / centraladmin) operate on Master DB unless explicitly scoped.
+ * - All non-platform accounts MUST carry a valid hospitalId; missing hospitalId is rejected (403).
  */
 exports.resolveTenant = async (req, res, next) => {
     try {
-        // Central admins and supreme admins operate on master DB — skip tenant resolution
-        const role = req.user?.role;
-        const specialRoles = ['superadmin', 'centraladmin'];
-        if (specialRoles.includes(role)) {
-            req.tenantDb = null; // will use master DB
-            req.hospitalId = null;
-            return next();
-        }
-
-        const hospitalId = req.user?.hospitalId;
-        if (!hospitalId) {
-            // Staff without a hospitalId — could be legacy data
-            // Allow the request through but without a tenant DB
+        if (isPlatformAdminUser(req.user)) {
             req.tenantDb = null;
             req.hospitalId = null;
             return next();
         }
 
-        const tenantDb = await getTenantConnection(String(hospitalId));
+        const rawHospId = req.user?.hospitalId;
+        const hospitalId = rawHospId ? String(typeof rawHospId === 'object' ? (rawHospId._id || rawHospId.id || '') : rawHospId).trim() : '';
+        if (!hospitalId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Hospital tenant context is required for this account.',
+            });
+        }
+
+        if (isOfflineUnitTestMode()) {
+            req.tenantDb = null;
+            req.hospitalId = hospitalId;
+            return next();
+        }
+
+        const tenantDb = await getTenantConnection(hospitalId);
         req.tenantDb = tenantDb;
-        req.hospitalId = hospitalId;
+        req.hospitalId = rawHospId;
         next();
     } catch (err) {
-        console.error("CRITICAL TENANT TRACE:", err.stack);
+        console.error('CRITICAL TENANT TRACE:', err.stack);
         return res.status(500).json({
             success: false,
             message: 'Failed to connect to hospital database. Please try again.',
@@ -56,17 +77,82 @@ exports.resolveTenant = async (req, res, next) => {
 };
 
 /**
- * Middleware: strict version — rejects request if no tenant DB is resolved.
- * Use for routes that MUST have a hospital context (patient records, billing, etc.)
+ * Middleware: strict hospital-only tenant enforcement.
+ * Rejects superadmin/centraladmin (unless they use dedicated platform routes) AND any request
+ * without a valid resolved hospitalId + tenantDb (in live DB mode).
  */
 exports.requireTenant = async (req, res, next) => {
     await exports.resolveTenant(req, res, () => {
-        if (!req.tenantDb) {
+        const hospitalId = req.hospitalId || req.user?.hospitalId;
+        if (!hospitalId) {
             return res.status(400).json({
                 success: false,
                 message: 'This operation requires a hospital context. Ensure you are logged in as hospital staff.',
             });
         }
+        if (!req.tenantDb && !isOfflineUnitTestMode()) {
+            return res.status(400).json({
+                success: false,
+                message: 'This operation requires a hospital tenant database connection.',
+            });
+        }
+        req.hospitalId = hospitalId;
         next();
+    });
+};
+
+/**
+ * Middleware: for endpoints shared between hospital staff (locked to own JWT hospitalId)
+ * and platform admins (who may target a specific hospitalId or query platform-wide when allowed).
+ */
+exports.requireHospitalScope = (allowPlatformAdminGlobal = false) => async (req, res, next) => {
+    await exports.resolveTenant(req, res, async () => {
+        try {
+            if (!isPlatformAdminUser(req.user)) {
+                const hospitalId = req.hospitalId || req.user?.hospitalId;
+                if (!hospitalId || (!req.tenantDb && !isOfflineUnitTestMode())) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Hospital tenant context is required.',
+                    });
+                }
+                req.hospitalId = hospitalId;
+                return next();
+            }
+
+            const targetId = String(
+                req.params?.hospitalId ||
+                req.query?.hospitalId ||
+                req.headers?.['x-hospital-id'] ||
+                req.body?.hospitalId ||
+                ''
+            ).trim();
+
+            if (!targetId) {
+                if (allowPlatformAdminGlobal) {
+                    req.hospitalId = null;
+                    req.tenantDb = null;
+                    return next();
+                }
+                return res.status(400).json({
+                    success: false,
+                    message: 'Target hospitalId is required for platform admin operation.',
+                });
+            }
+
+            if (!mongoose.Types.ObjectId.isValid(targetId)) {
+                return res.status(400).json({ success: false, message: 'Invalid hospitalId format.' });
+            }
+
+            req.hospitalId = targetId;
+            req.tenantDb = isOfflineUnitTestMode() ? null : await getTenantConnection(targetId);
+            return next();
+        } catch (err) {
+            console.error('CRITICAL TENANT SCOPE TRACE:', err.stack);
+            return res.status(500).json({
+                success: false,
+                message: 'Failed to resolve hospital scope.',
+            });
+        }
     });
 };

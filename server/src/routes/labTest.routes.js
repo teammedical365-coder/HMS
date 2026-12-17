@@ -2,12 +2,19 @@ const express = require('express');
 const router = express.Router();
 const LabTest = require('../models/labTest.model');
 const { verifyToken, verifyAdminOrSuperAdmin } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
+
+router.use(verifyToken, resolveTenant);
 
 // 1. GET ALL LAB TESTS (Accessible to any authenticated staff: Admin, Doctor, Lab Tech, etc.)
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', async (req, res) => {
     try {
-        const isAdmin = ['superadmin', 'admin', 'centraladmin', 'hospitaladmin'].includes(req.user.role);
-        const hospitalId = req.query.hospitalId || (req.user.hospitalId ? req.user.hospitalId.toString() : null);
+        const isCentral = isPlatformAdminUser(req.user);
+        const roleStr = (req.user._roleData?.name || req.user.role || '').toString().toLowerCase();
+        const isAdmin = isCentral || ['admin', 'hospitaladmin'].includes(roleStr);
+        const hospitalId = isCentral
+            ? (req.query.hospitalId || null)
+            : (req.hospitalId ? req.hospitalId.toString() : (req.user.hospitalId ? req.user.hospitalId.toString() : null));
 
         // Build query: always include global tests; also include hospital-specific tests if hospitalId is known
         let query = {};
@@ -52,8 +59,11 @@ router.post('/', verifyAdminOrSuperAdmin, async (req, res) => {
         }
 
         // Hospital admins create hospital-specific tests; central/super admins create global tests
-        const isCentral = req.user.role === 'superadmin' || req.user.role === 'centraladmin';
-        const hospitalId = isCentral ? null : (req.user.hospitalId || null);
+        const isCentral = isPlatformAdminUser(req.user);
+        const hospitalId = isCentral ? null : (req.hospitalId || req.user.hospitalId || null);
+        if (!isCentral && !hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
 
         // Check uniqueness within the same scope (global or hospital-specific)
         const testExists = await LabTest.findOne({ name, hospitalId });
@@ -80,12 +90,12 @@ router.put('/:id', verifyAdminOrSuperAdmin, async (req, res) => {
         const test = await LabTest.findById(req.params.id);
         if (!test) return res.status(404).json({ success: false, message: 'Lab test not found' });
 
-        // Hospital admin can only edit their own hospital's tests
-        const isCentral = req.user.role === 'superadmin' || req.user.role === 'centraladmin';
+        // Hospital admin can only edit their own hospital's tests (never global or other hospital's)
+        const isCentral = isPlatformAdminUser(req.user);
         if (!isCentral) {
             const testHid = test.hospitalId ? test.hospitalId.toString() : null;
-            const userHid = req.user.hospitalId ? req.user.hospitalId.toString() : null;
-            if (testHid !== userHid) {
+            const userHid = (req.hospitalId || req.user.hospitalId) ? String(req.hospitalId || req.user.hospitalId) : null;
+            if (!testHid || testHid !== userHid) {
                 return res.status(403).json({ success: false, message: 'You can only edit tests created by your hospital' });
             }
         }
@@ -115,17 +125,27 @@ router.put('/:id', verifyAdminOrSuperAdmin, async (req, res) => {
 // 5. SET HOSPITAL-SPECIFIC PRICE FOR A LAB TEST
 router.put('/:id/hospital-price', verifyAdminOrSuperAdmin, async (req, res) => {
     try {
-        const { hospitalId, price } = req.body;
-        if (!hospitalId) return res.status(400).json({ success: false, message: 'hospitalId is required' });
+        const isCentral = isPlatformAdminUser(req.user);
+        const targetHospitalId = isCentral
+            ? req.body.hospitalId
+            : (req.hospitalId || req.user.hospitalId ? String(req.hospitalId || req.user.hospitalId) : null);
+        const { price } = req.body;
+        if (!targetHospitalId) return res.status(400).json({ success: false, message: 'hospitalId is required' });
+        if (!isCentral && req.body.hospitalId && String(req.body.hospitalId) !== targetHospitalId) {
+            return res.status(403).json({ success: false, message: 'Cannot set test price for another hospital' });
+        }
 
         const test = await LabTest.findById(req.params.id);
         if (!test) return res.status(404).json({ success: false, message: 'Lab test not found' });
+        if (!isCentral && test.hospitalId && String(test.hospitalId) !== targetHospitalId) {
+            return res.status(403).json({ success: false, message: 'Cannot modify test belonging to another hospital' });
+        }
 
         if (price === null || price === undefined || price === '') {
             // Remove hospital-specific price (fall back to default)
-            test.hospitalPrices.delete(hospitalId);
+            test.hospitalPrices.delete(targetHospitalId);
         } else {
-            test.hospitalPrices.set(hospitalId, Number(price));
+            test.hospitalPrices.set(targetHospitalId, Number(price));
         }
         await test.save();
 
@@ -143,11 +163,11 @@ router.delete('/:id', verifyAdminOrSuperAdmin, async (req, res) => {
         if (!test) return res.status(404).json({ success: false, message: 'Lab test not found' });
 
         // Hospital admin can only delete their own hospital's tests
-        const isCentral = req.user.role === 'superadmin' || req.user.role === 'centraladmin';
+        const isCentral = isPlatformAdminUser(req.user);
         if (!isCentral) {
             const testHid = test.hospitalId ? test.hospitalId.toString() : null;
-            const userHid = req.user.hospitalId ? req.user.hospitalId.toString() : null;
-            if (testHid !== userHid) {
+            const userHid = (req.hospitalId || req.user.hospitalId) ? String(req.hospitalId || req.user.hospitalId) : null;
+            if (!testHid || testHid !== userHid) {
                 return res.status(403).json({ success: false, message: 'You can only delete tests created by your hospital' });
             }
         }

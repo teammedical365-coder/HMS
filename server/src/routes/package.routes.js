@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const { getTenantModels } = require('../db/tenantModels');
 const auditLog = require('../middleware/audit.middleware');
 
@@ -19,7 +19,7 @@ const MasterUser = require('../models/user.model');
  * GET /api/packages/
  * List all packages for a hospital. Supports ?active=true filter.
  */
-router.get('/', verifyToken, resolveTenant, async (req, res) => {
+router.get('/', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -52,7 +52,7 @@ router.get('/', verifyToken, resolveTenant, async (req, res) => {
  * GET /api/packages/:id
  * Get a single package with its assignment count.
  */
-router.get('/:id', verifyToken, resolveTenant, async (req, res) => {
+router.get('/:id', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -84,7 +84,7 @@ router.get('/:id', verifyToken, resolveTenant, async (req, res) => {
  * POST /api/packages/
  * Create a new package. Hospital Admin only.
  */
-router.post('/', verifyToken, resolveTenant, async (req, res) => {
+router.post('/', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -147,7 +147,7 @@ router.post('/', verifyToken, resolveTenant, async (req, res) => {
  * PUT /api/packages/:id
  * Update a package. Cannot modify if there are active assignments (services snapshot stays frozen).
  */
-router.put('/:id', verifyToken, resolveTenant, async (req, res) => {
+router.put('/:id', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -216,7 +216,7 @@ router.put('/:id', verifyToken, resolveTenant, async (req, res) => {
  * Toggle active/inactive. Packages with active assignments cannot be deleted,
  * but they CAN be deactivated (so no new assignments happen).
  */
-router.patch('/:id/toggle', verifyToken, resolveTenant, async (req, res) => {
+router.patch('/:id/toggle', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -251,7 +251,7 @@ router.patch('/:id/toggle', verifyToken, resolveTenant, async (req, res) => {
  * DELETE /api/packages/:id
  * Hard-delete ONLY if the package has zero assignments.
  */
-router.delete('/:id', verifyToken, resolveTenant, async (req, res) => {
+router.delete('/:id', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -294,7 +294,7 @@ router.delete('/:id', verifyToken, resolveTenant, async (req, res) => {
  * POST /api/packages/assign
  * Assign a package to a patient. Creates a snapshot of current package state.
  */
-router.post('/assign', verifyToken, resolveTenant, async (req, res) => {
+router.post('/assign', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -318,8 +318,9 @@ router.post('/assign', verifyToken, resolveTenant, async (req, res) => {
         const pkg = await HospitalPackage.findOne({ _id: packageId, hospitalId, isActive: true }).lean();
         if (!pkg) return res.status(404).json({ success: false, message: 'Package not found or is inactive' });
 
-        // Validate patient
-        const patient = await User.findById(patientId).select('name mrn patientId').lean();
+        // Validate patient strictly within hospital scope (Tenant or Master DB)
+        const patient = (await User.findOne({ _id: patientId, hospitalId }).select('name mrn patientId').lean())
+            || (User !== MasterUser ? await MasterUser.findOne({ _id: patientId, hospitalId }).select('name mrn patientId').lean() : null);
         if (!patient) return res.status(404).json({ success: false, message: 'Patient not found' });
 
         // Check for existing active assignment of the same package
@@ -385,7 +386,7 @@ router.post('/assign', verifyToken, resolveTenant, async (req, res) => {
  * GET /api/packages/assignments/all
  * List all assignments for the hospital. Supports filters.
  */
-router.get('/assignments/all', verifyToken, resolveTenant, async (req, res) => {
+router.get('/assignments/all', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -427,7 +428,7 @@ router.get('/assignments/all', verifyToken, resolveTenant, async (req, res) => {
  * GET /api/packages/assignments/patient/:patientId
  * Get all package assignments for a specific patient.
  */
-router.get('/assignments/patient/:patientId', verifyToken, resolveTenant, async (req, res) => {
+router.get('/assignments/patient/:patientId', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -456,7 +457,7 @@ router.get('/assignments/patient/:patientId', verifyToken, resolveTenant, async 
  * GET /api/packages/assignments/:assignmentId
  * Get a single assignment with full details.
  */
-router.get('/assignments/:assignmentId', verifyToken, resolveTenant, async (req, res) => {
+router.get('/assignments/:assignmentId', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -487,7 +488,7 @@ router.get('/assignments/:assignmentId', verifyToken, resolveTenant, async (req,
  * Log service usage against a patient's package assignment.
  * Server calculates whether it's included or extra and updates totals.
  */
-router.post('/assignments/:assignmentId/usage', verifyToken, resolveTenant, async (req, res) => {
+router.post('/assignments/:assignmentId/usage', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -599,7 +600,7 @@ router.post('/assignments/:assignmentId/usage', verifyToken, resolveTenant, asyn
  * PATCH /api/packages/assignments/:assignmentId/cancel
  * Cancel an active assignment.
  */
-router.patch('/assignments/:assignmentId/cancel', verifyToken, resolveTenant, async (req, res) => {
+router.patch('/assignments/:assignmentId/cancel', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -637,7 +638,7 @@ router.patch('/assignments/:assignmentId/cancel', verifyToken, resolveTenant, as
  * GET /api/packages/stats/dashboard
  * Dashboard stats for package management.
  */
-router.get('/stats/dashboard', verifyToken, resolveTenant, async (req, res) => {
+router.get('/stats/dashboard', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });

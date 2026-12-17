@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 const imagekit = require('../utils/imagekit');
 const Report = require('../models/report.model');
 const AIUsageLog = require('../models/aiUsageLog.model');
@@ -329,7 +331,10 @@ async function cacheSearchableReportContent({ hospitalId, patientId, fileUrl, ex
       const User = require('../models/user.model');
       const mongoose = require('mongoose');
       const isObjId = mongoose.Types.ObjectId.isValid(patientId) && String(patientId).length === 24;
-      const uQuery = isObjId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] };
+      const uQuery = {
+        ...(isObjId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] }),
+        ...(hospitalId ? { hospitalId } : {})
+      };
       const uDoc = await User.findOne(uQuery);
       if (uDoc?.fertilityProfile) {
         let modified = false;
@@ -450,10 +455,16 @@ const upload = multer({
 });
 
 // Route: POST /api/reports/upload
-router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res) => {
+router.post('/upload', verifyToken, resolveTenant, upload.single('reportFile'), async (req, res) => {
   try {
     const file = req.file;
     let { appointmentId, patientId, category, reportName, notes } = req.body;
+    const hospitalId = req.hospitalId || req.user?.hospitalId || null;
+    const isPlatformAdmin = isPlatformAdminUser(req.user);
+
+    if (!isPlatformAdmin && !hospitalId) {
+      return res.status(403).json({ success: false, message: "Hospital context required." });
+    }
 
     if (!file) {
       return res.status(400).json({ success: false, message: "No report file uploaded." });
@@ -467,18 +478,49 @@ router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res
 
     const Appointment = require('../models/appointment.model');
     const User = require('../models/user.model');
+    const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+    const TenantAppointment = tenantModels?.Appointment || null;
+    const TenantUser = tenantModels?.User || null;
+    const hospScope = hospitalId ? { hospitalId } : {};
+
     let appt = null;
     let targetPatientId = patientId;
 
     if (appointmentId) {
-      appt = await Appointment.findById(appointmentId);
-      if (appt && appt.userId) {
+      appt = TenantAppointment
+        ? await TenantAppointment.findOne({ _id: appointmentId, ...hospScope })
+        : null;
+      if (!appt) {
+        appt = await Appointment.findOne({ _id: appointmentId, ...hospScope });
+      }
+      if (!appt) {
+        return res.status(404).json({ success: false, message: "Appointment not found in your hospital." });
+      }
+      if (appt.userId) {
         targetPatientId = appt.userId;
       }
     } else if (patientId) {
-      appt = await Appointment.findOne({ userId: patientId }).sort({ createdAt: -1 });
+      const patientDoc = (TenantUser ? await TenantUser.findOne({ _id: patientId, ...hospScope }).select('_id').lean() : null)
+        || await User.findOne({ _id: patientId, ...hospScope }).select('_id').lean();
+      if (!patientDoc) {
+        return res.status(404).json({ success: false, message: "Patient not found in your hospital." });
+      }
+      appt = TenantAppointment
+        ? await TenantAppointment.findOne({ userId: patientId, ...hospScope }).sort({ createdAt: -1 })
+        : null;
+      if (!appt) {
+        appt = await Appointment.findOne({ userId: patientId, ...hospScope }).sort({ createdAt: -1 });
+      }
       if (appt) {
         appointmentId = appt._id;
+      }
+    }
+
+    if ((req.user?.role || '').toString().toLowerCase() === 'patient') {
+      const selfId = String(req.user?._id || req.user?.id || '');
+      const ownerId = String(targetPatientId || appt?.userId || '');
+      if (!ownerId || ownerId !== selfId) {
+        return res.status(403).json({ success: false, message: "Access denied: Cannot upload report for another patient." });
       }
     }
 
@@ -505,7 +547,7 @@ router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res
       userId: req.user?._id,
       userName: req.user?.name || req.user?.username || (uploaderRole + ' Staff'),
       userRole: uploaderRole.toLowerCase(),
-      hospitalId: (appt && appt.hospitalId) ? appt.hospitalId : (req.user ? req.user.hospitalId : undefined),
+      hospitalId: (appt && appt.hospitalId) ? appt.hospitalId : hospitalId,
       patientId: targetPatientId || (appt ? appt.userId : null)
     };
 
@@ -587,19 +629,27 @@ router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res
       }
 
       let userDoc = null;
+      const effectiveHospScope = (hospitalId || appt?.hospitalId) ? { hospitalId: hospitalId || appt.hospitalId } : {};
       if (targetPatientId) {
-        userDoc = await User.findById(targetPatientId);
+        userDoc = (TenantUser ? await TenantUser.findOne({ _id: targetPatientId, ...effectiveHospScope }) : null)
+          || await User.findOne({ _id: targetPatientId, ...effectiveHospScope });
       }
       if (!userDoc && appt?.userId) {
-        userDoc = await User.findById(appt.userId);
+        userDoc = (TenantUser ? await TenantUser.findOne({ _id: appt.userId, ...effectiveHospScope }) : null)
+          || await User.findOne({ _id: appt.userId, ...effectiveHospScope });
       }
       if (!userDoc && appt && (appt.patientName || appt.patientPhone)) {
-        userDoc = await User.findOne({
+        const contactFilter = {
+          ...effectiveHospScope,
           $or: [
-            { phone: appt.patientPhone },
-            { name: appt.patientName }
+            ...(appt.patientPhone ? [{ phone: appt.patientPhone }] : []),
+            ...(appt.patientName ? [{ name: appt.patientName }] : [])
           ]
-        });
+        };
+        if (contactFilter.$or.length > 0) {
+          userDoc = (TenantUser ? await TenantUser.findOne(contactFilter) : null)
+            || await User.findOne(contactFilter);
+        }
       }
 
       if (userDoc) {
@@ -639,17 +689,38 @@ router.post('/upload', verifyToken, upload.single('reportFile'), async (req, res
 });
 
 // Route: GET /api/reports/patient/:patientId — Fetch all reports for a patient
-router.get('/patient/:patientId', verifyToken, async (req, res) => {
+router.get('/patient/:patientId', verifyToken, resolveTenant, async (req, res) => {
   try {
     const { patientId } = req.params;
+    const hospitalId = req.hospitalId || req.user?.hospitalId || null;
+    const isPlatformAdmin = isPlatformAdminUser(req.user);
+
+    if (!isPlatformAdmin && !hospitalId) {
+      return res.status(403).json({ success: false, message: 'Hospital context required' });
+    }
+    if ((req.user?.role || '').toString().toLowerCase() === 'patient' &&
+        String(patientId) !== String(req.user?._id || req.user?.id || '')) {
+      return res.status(403).json({ success: false, message: 'Access denied: Cannot access another patient reports' });
+    }
+
     const User = require('../models/user.model');
     const Appointment = require('../models/appointment.model');
+    const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+    const hospScope = hospitalId ? { hospitalId } : {};
 
-    const [userDoc, directReports, appts] = await Promise.all([
+    const [tenantUserDoc, masterUserDoc, directReports, tenantAppts, masterAppts] = await Promise.all([
+      tenantModels?.User ? tenantModels.User.findById(patientId) : Promise.resolve(null),
       User.findById(patientId),
-      Report.find({ patientId }).sort({ uploadedAt: -1 }),
-      Appointment.find({ userId: patientId }).select('_id prescriptions')
+      Report.find({ patientId, ...hospScope }).sort({ uploadedAt: -1 }),
+      tenantModels?.Appointment ? tenantModels.Appointment.find({ userId: patientId, ...hospScope }).select('_id prescriptions') : Promise.resolve([]),
+      Appointment.find({ userId: patientId, ...hospScope }).select('_id prescriptions')
     ]);
+    const rawUserDoc = tenantUserDoc || masterUserDoc;
+    if (rawUserDoc && hospitalId && rawUserDoc.hospitalId && String(rawUserDoc.hospitalId) !== String(hospitalId)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Patient belongs to another hospital' });
+    }
+    const userDoc = rawUserDoc;
+    const appts = tenantAppts.length > 0 ? tenantAppts : masterAppts;
 
     const allReports = [...directReports];
     const seenUrls = new Set(directReports.map(r => r.url));
@@ -709,7 +780,27 @@ router.get('/patient/:patientId', verifyToken, async (req, res) => {
 const getReportsByAppointmentHandler = async (req, res) => {
   try {
     const { appointmentId } = req.params;
-    const reports = await Report.find({ appointmentId }).sort({ uploadedAt: -1 });
+    const hospitalId = req.hospitalId || req.user?.hospitalId || null;
+    const isPlatformAdmin = isPlatformAdminUser(req.user);
+
+    if (!isPlatformAdmin && !hospitalId) {
+      return res.status(403).json({ success: false, message: 'Hospital context required' });
+    }
+
+    const Appointment = require('../models/appointment.model');
+    const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+    const hospScope = hospitalId ? { hospitalId } : {};
+
+    if ((req.user?.role || '').toString().toLowerCase() === 'patient') {
+      const appt = (tenantModels?.Appointment
+        ? await tenantModels.Appointment.findOne({ _id: appointmentId, ...hospScope }).select('userId').lean()
+        : null) || await Appointment.findOne({ _id: appointmentId, ...hospScope }).select('userId').lean();
+      if (!appt || String(appt.userId) !== String(req.user?._id || req.user?.id || '')) {
+        return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+    }
+
+    const reports = await Report.find({ appointmentId, ...hospScope }).sort({ uploadedAt: -1 });
 
     res.status(200).json({
       success: true,
@@ -724,11 +815,11 @@ const getReportsByAppointmentHandler = async (req, res) => {
   }
 };
 
-router.get('/appointment/:appointmentId', verifyToken, getReportsByAppointmentHandler);
-router.get('/:appointmentId', verifyToken, getReportsByAppointmentHandler);
+router.get('/appointment/:appointmentId', verifyToken, resolveTenant, getReportsByAppointmentHandler);
+router.get('/:appointmentId', verifyToken, resolveTenant, getReportsByAppointmentHandler);
 
 // Route: POST /api/reports/summary
-router.post('/summary', verifyToken, async (req, res) => {
+router.post('/summary', verifyToken, resolveTenant, async (req, res) => {
   try {
     const { fileUrl, mimeType, fileName, patientId = null } = req.body;
     
@@ -825,7 +916,7 @@ router.post('/summary', verifyToken, async (req, res) => {
 });
 
 // Route: POST /api/reports/analyze — General media analysis with optional question
-router.post('/analyze', verifyToken, async (req, res) => {
+router.post('/analyze', verifyToken, resolveTenant, async (req, res) => {
   try {
     const { fileUrl, mimeType, question, fileName } = req.body;
 
@@ -897,7 +988,7 @@ router.post('/analyze', verifyToken, async (req, res) => {
 });
 
 // Route: POST /api/reports/compare
-router.post('/compare', verifyToken, async (req, res) => {
+router.post('/compare', verifyToken, resolveTenant, async (req, res) => {
   const requestId = `cmp_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   try {
     const { 
@@ -931,21 +1022,27 @@ router.post('/compare', verifyToken, async (req, res) => {
       return res.status(403).json({ success: false, message: "Only medical staff / doctors can compare reports." });
     }
 
-    const hospitalId = req.user?.hospitalId;
+    const hospitalId = req.hospitalId || req.user?.hospitalId;
     if (!hospitalId) {
-      return res.status(400).json({ success: false, message: "No hospital associated with this user session." });
+      return res.status(403).json({ success: false, message: "No hospital associated with this user session." });
     }
 
     // 1. Security check: If patientId provided, verify patient belongs to hospital
     if (patientId) {
       const User = require('../models/user.model');
       const mongoose = require('mongoose');
+      const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
       const isObjectId = mongoose.Types.ObjectId.isValid(patientId) && String(patientId).length === 24;
-      const userQuery = isObjectId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] };
-      const patient = await User.findOne(userQuery).select('hospitalId').lean();
+      const userQuery = {
+        ...(isObjectId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] }),
+        hospitalId
+      };
+      const patient = (tenantModels?.User
+        ? await tenantModels.User.findOne(userQuery).select('hospitalId').lean()
+        : null) || await User.findOne(userQuery).select('hospitalId').lean();
       
-      if (patient && patient.hospitalId && String(patient.hospitalId) !== String(hospitalId)) {
-        return res.status(403).json({ success: false, message: "Access denied. Patient belongs to another hospital." });
+      if (!patient) {
+        return res.status(403).json({ success: false, message: "Access denied. Patient not found in your hospital." });
       }
     }
 
@@ -1004,7 +1101,7 @@ router.post('/compare', verifyToken, async (req, res) => {
 });
 
 // Route: POST /api/reports/search
-router.post('/search', verifyToken, async (req, res) => {
+router.post('/search', verifyToken, resolveTenant, async (req, res) => {
   try {
     const {
       patientId,
@@ -1018,22 +1115,37 @@ router.post('/search', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: "patientId and keyword are required." });
     }
 
+    const reqHospId = req.hospitalId || (req.user?.hospitalId ? String(req.user.hospitalId) : null);
+    const isPlatformAdmin = isPlatformAdminUser(req.user);
+    if (!isPlatformAdmin && !reqHospId) {
+      return res.status(403).json({ success: false, message: "Hospital context required." });
+    }
+
     const cleanKeyword = String(keyword).trim();
     const User = require('../models/user.model');
     const Appointment = require('../models/appointment.model');
     const LabReport = require('../models/labReport.model');
     const mongoose = require('mongoose');
+    const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
 
     const isObjectId = mongoose.Types.ObjectId.isValid(patientId) && String(patientId).length === 24;
-    const userQuery = isObjectId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] };
+    const userQuery = {
+      ...(isObjectId ? { _id: patientId } : { $or: [{ patientId }, { mrn: patientId }] }),
+      ...(reqHospId ? { hospitalId: reqHospId } : {})
+    };
 
-    const user = await User.findOne(userQuery).lean();
+    const user = (tenantModels?.User ? await tenantModels.User.findOne(userQuery).lean() : null)
+      || await User.findOne(userQuery).lean();
     if (!user) {
       return res.status(404).json({ success: false, message: "Patient not found." });
     }
 
-    const reqHospId = req.user?.hospitalId ? String(req.user.hospitalId) : null;
-    if (reqHospId && user.hospitalId && String(user.hospitalId) !== reqHospId) {
+    if ((req.user?.role || '').toString().toLowerCase() === 'patient' &&
+        String(user._id) !== String(req.user?._id || req.user?.id || '')) {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+
+    if (reqHospId && user.hospitalId && String(user.hospitalId) !== String(reqHospId)) {
       return res.status(403).json({ success: false, message: "Access denied. Patient belongs to another facility." });
     }
 
@@ -1043,15 +1155,26 @@ router.post('/search', verifyToken, async (req, res) => {
     if (user.patientId) stringIdCandidates.push(String(user.patientId));
     if (user.mrn) stringIdCandidates.push(String(user.mrn));
 
-    const [directReports, appts, lmsReports] = await Promise.all([
+    const [directReports, tenantAppts, masterAppts, tenantLmsReports, masterLmsReports] = await Promise.all([
       Report.find({
         ...(reqHospId ? { hospitalId: reqHospId } : {}),
         $or: [{ patientId: user._id }, ...(user.patientId ? [{ patientId: user.patientId }] : [])]
       }).lean().catch(() => []),
+      tenantModels?.Appointment ? tenantModels.Appointment.find({
+        $or: [{ userId: { $in: idCandidates } }, { patientId: { $in: idCandidates } }],
+        ...(reqHospId ? { hospitalId: reqHospId } : {})
+      }).select('_id prescriptions').lean().catch(() => []) : Promise.resolve([]),
       Appointment.find({
         $or: [{ userId: { $in: idCandidates } }, { patientId: { $in: idCandidates } }],
         ...(reqHospId ? { hospitalId: reqHospId } : {})
       }).select('_id prescriptions').lean().catch(() => []),
+      tenantModels?.LabReport ? tenantModels.LabReport.find({
+        ...(reqHospId ? { hospitalId: reqHospId } : {}),
+        $or: [
+          { userId: { $in: idCandidates } },
+          { patientId: { $in: stringIdCandidates } }
+        ]
+      }).lean().catch(() => []) : Promise.resolve([]),
       LabReport.find({
         ...(reqHospId ? { hospitalId: reqHospId } : {}),
         $or: [
@@ -1060,6 +1183,8 @@ router.post('/search', verifyToken, async (req, res) => {
         ]
       }).lean().catch(() => [])
     ]);
+    const appts = tenantAppts.length > 0 ? tenantAppts : masterAppts;
+    const lmsReports = tenantLmsReports.length > 0 ? tenantLmsReports : masterLmsReports;
 
     const directByUrl = new Map();
     directReports.forEach((dr) => {
@@ -1304,7 +1429,7 @@ router.post('/search', verifyToken, async (req, res) => {
 });
 
 // Route: POST /api/reports/chat — supports optional media attachments
-router.post('/chat', verifyToken, async (req, res) => {
+router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
   try {
     const { messages, mediaUrls } = req.body;
     if (!messages || !Array.isArray(messages)) {
@@ -1377,7 +1502,7 @@ router.post('/chat', verifyToken, async (req, res) => {
 });
 
 // Route: GET /api/reports/ai-usage/stats (Backward Compatibility bridge -> AIWalletService)
-router.get('/ai-usage/stats', verifyToken, async (req, res) => {
+router.get('/ai-usage/stats', verifyToken, resolveTenant, async (req, res) => {
   try {
     const hospitalId = req.user?.hospitalId;
     if (!hospitalId) {
@@ -1419,7 +1544,7 @@ router.get('/ai-usage/stats', verifyToken, async (req, res) => {
 });
 
 // Route: GET /api/reports/ai-usage/history (Backward Compatibility bridge -> AIWalletService)
-router.get('/ai-usage/history', verifyToken, async (req, res) => {
+router.get('/ai-usage/history', verifyToken, resolveTenant, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 30;
     const hospitalId = req.user?.hospitalId;

@@ -3,6 +3,7 @@ const router = express.Router();
 const mongoose = require('mongoose');
 
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const User = require('../models/user.model');
 const Hospital = require('../models/hospital.model');
 const LabOrder = require('../models/labOrder.model');
@@ -344,16 +345,18 @@ const verifyResultAccess = (req, res, next) => {
         return res.status(403).json({ success: false, message: 'Access denied: Result workflow permissions required' });
     }
 
-    const isCentral = roleName === 'centraladmin' || roleName === 'superadmin';
-    req.hospitalId = isCentral
-        ? (req.user.hospitalId || req.headers['x-hospital-id'] || (req.tenant ? req.tenant._id : null))
-        : (req.user.hospitalId || (req.tenant ? req.tenant._id : null));
+    return resolveTenant(req, res, () => {
+        const isCentral = isPlatformAdminUser(user);
+        req.hospitalId = isCentral
+            ? (req.hospitalId || user.hospitalId || req.headers['x-hospital-id'] || (req.tenant ? req.tenant._id : null))
+            : (req.hospitalId || user.hospitalId || null);
 
-    if (!req.hospitalId && !isCentral) {
-        return res.status(403).json({ success: false, message: 'Hospital tenant context required' });
-    }
+        if (!req.hospitalId && !isCentral) {
+            return res.status(403).json({ success: false, message: 'Hospital tenant context required' });
+        }
 
-    next();
+        next();
+    });
 };
 
 const verifyVerificationPermission = (req, res, next) => {

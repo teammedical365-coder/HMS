@@ -3,10 +3,10 @@ const router = express.Router();
 const { verifyToken } = require('../middleware/auth.middleware');
 const BedMaster = require('../models/bed.model');
 const { getTenantModels } = require('../db/tenantModels');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 
 const getBedModel = (req) => {
-    if (req.tenantDb) return getTenantModels(req.tenantDb).Bed || BedMaster; // Fallback to master if needed, but in tenant architectures, it might not exist yet. Assuming Bed is in Master for now if not in tenant.
+    if (req.tenantDb) return getTenantModels(req.tenantDb).Bed;
     return BedMaster;
 };
 
@@ -28,7 +28,7 @@ const verifyAdminAccess = async (req, res, next) => {
 };
 
 // GET /api/beds - List beds
-router.get('/', verifyToken, resolveTenant, async (req, res) => {
+router.get('/', verifyToken, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const query = { hospitalId };
@@ -53,7 +53,7 @@ router.get('/', verifyToken, resolveTenant, async (req, res) => {
 });
 
 // POST /api/beds - Create a bed (Admin only)
-router.post('/', verifyAdminAccess, resolveTenant, async (req, res) => {
+router.post('/', verifyAdminAccess, requireTenant, async (req, res) => {
     try {
         const bedNumber = String(req.body.bedNumber || '').trim();
         const ward = String(req.body.ward || '').trim();
@@ -108,12 +108,13 @@ router.post('/', verifyAdminAccess, resolveTenant, async (req, res) => {
 });
 
 // PUT /api/beds/:id - Update bed (Admin only)
-router.put('/:id', verifyAdminAccess, resolveTenant, async (req, res) => {
+router.put('/:id', verifyAdminAccess, requireTenant, async (req, res) => {
     try {
         const { bedNumber, ward, bedType, status } = req.body;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const Bed = getBedModel(req);
         
-        const bed = await Bed.findById(req.params.id);
+        const bed = await Bed.findOne({ _id: req.params.id, hospitalId });
         if (!bed) return res.status(404).json({ success: false, message: 'Bed not found' });
         
         if (bedNumber || ward) {
@@ -165,17 +166,18 @@ router.put('/:id', verifyAdminAccess, resolveTenant, async (req, res) => {
 });
 
 // DELETE /api/beds/:id - Delete bed (Admin only)
-router.delete('/:id', verifyAdminAccess, resolveTenant, async (req, res) => {
+router.delete('/:id', verifyAdminAccess, requireTenant, async (req, res) => {
     try {
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const Bed = getBedModel(req);
-        const bed = await Bed.findById(req.params.id);
+        const bed = await Bed.findOne({ _id: req.params.id, hospitalId });
         if (!bed) return res.status(404).json({ success: false, message: 'Bed not found' });
         
         if (bed.status === 'OCCUPIED') {
             return res.status(400).json({ success: false, message: 'Cannot delete an occupied bed' });
         }
         
-        await Bed.findByIdAndDelete(req.params.id);
+        await Bed.findOneAndDelete({ _id: req.params.id, hospitalId });
 
         const io = req.app.get('io');
         if (io) {

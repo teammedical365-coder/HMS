@@ -11,6 +11,8 @@ const Doctor = require('../models/doctor.model');
 const Hospital = require('../models/hospital.model');
 const ConsentFillerService = require('../services/consentFiller.service');
 const { verifyToken, verifySuperAdmin } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 
 // --- Multer Configuration ---
 const uploadDir = path.join(__dirname, '../../uploads/consent-templates');
@@ -46,7 +48,7 @@ const upload = multer({
 // ==========================================
 // Dashboard Stats
 // ==========================================
-router.get('/stats', verifyToken, async (req, res) => {
+router.get('/stats', verifyToken, resolveTenant, async (req, res) => {
     try {
         const totalCategories = await ConsentCategory.countDocuments();
         const totalTemplates = await ConsentTemplate.countDocuments();
@@ -70,7 +72,7 @@ router.get('/stats', verifyToken, async (req, res) => {
 // ==========================================
 // Category Management
 // ==========================================
-router.get('/categories', verifyToken, async (req, res) => {
+router.get('/categories', verifyToken, resolveTenant, async (req, res) => {
     try {
         const categories = await ConsentCategory.find().sort({ sortOrder: 1, createdAt: -1 });
         res.json({ success: true, data: categories });
@@ -141,7 +143,7 @@ router.delete('/categories/:id', verifyToken, verifySuperAdmin, async (req, res)
 // ==========================================
 // Template Management
 // ==========================================
-router.get('/templates', verifyToken, async (req, res) => {
+router.get('/templates', verifyToken, resolveTenant, async (req, res) => {
     try {
         const { search, categoryId, status } = req.query;
         let query = {};
@@ -161,7 +163,7 @@ router.get('/templates', verifyToken, async (req, res) => {
     }
 });
 
-router.get('/templates/:id', verifyToken, async (req, res) => {
+router.get('/templates/:id', verifyToken, resolveTenant, async (req, res) => {
     try {
         const template = await ConsentTemplate.findById(req.params.id).populate('categoryId', 'name');
         if (!template) return res.status(404).json({ success: false, message: 'Template not found' });
@@ -251,7 +253,7 @@ router.delete('/templates/:id', verifyToken, verifySuperAdmin, async (req, res) 
     }
 });
 
-router.get('/templates/:id/download', verifyToken, async (req, res) => {
+router.get('/templates/:id/download', verifyToken, resolveTenant, async (req, res) => {
     try {
         const template = await ConsentTemplate.findById(req.params.id);
         if (!template) return res.status(404).json({ success: false, message: 'Template not found' });
@@ -277,8 +279,27 @@ const fetchContextData = async (patientId, req) => {
         current_time: new Date().toLocaleTimeString()
     };
 
+    const hospitalId = req.hospitalId || req.user?.hospitalId || null;
+    const isPlatformAdmin = isPlatformAdminUser(req.user);
+
+    if (!isPlatformAdmin && !hospitalId) {
+        const err = new Error('Hospital context required');
+        err.status = 403;
+        throw err;
+    }
+
     if (patientId) {
-        const patient = await User.findById(patientId);
+        if ((req.user?.role || '').toLowerCase() === 'patient' && String(patientId) !== String(req.user._id || req.user.id)) {
+            const err = new Error('Access denied: Cannot access another patient context');
+            err.status = 403;
+            throw err;
+        }
+        const { User: TenantUser } = req.tenantDb ? getTenantModels(req.tenantDb) : { User: null };
+        const patientFilter = hospitalId ? { _id: patientId, hospitalId } : { _id: patientId };
+        let patient = TenantUser ? await TenantUser.findOne(patientFilter) : null;
+        if (!patient) {
+            patient = await User.findOne(patientFilter);
+        }
         if (patient) {
             data.patient_name = patient.name || '';
             data.gender = patient.gender || '';
@@ -291,8 +312,8 @@ const fetchContextData = async (patientId, req) => {
         }
     }
 
-    if (req.user && req.user.hospitalId) {
-        const hospital = await Hospital.findById(req.user.hospitalId);
+    if (hospitalId) {
+        const hospital = await Hospital.findById(hospitalId);
         if (hospital) {
             data.hospital_name = hospital.name || '';
         }
@@ -300,7 +321,10 @@ const fetchContextData = async (patientId, req) => {
 
     // Try to get doctor info if the current user is a doctor
     if (req.user) {
-        const doctor = await Doctor.findOne({ userId: req.user._id || req.user.id });
+        const doctor = await Doctor.findOne({
+            userId: req.user._id || req.user.id,
+            ...(hospitalId ? { hospitalId } : {})
+        });
         if (doctor) {
             data.doctor_name = doctor.name || '';
         }
@@ -309,7 +333,7 @@ const fetchContextData = async (patientId, req) => {
     return data;
 };
 
-router.get('/templates/:id/generate', verifyToken, async (req, res) => {
+router.get('/templates/:id/generate', verifyToken, resolveTenant, async (req, res) => {
     try {
         const { patientId } = req.query;
         const template = await ConsentTemplate.findById(req.params.id);
@@ -330,11 +354,11 @@ router.get('/templates/:id/generate', verifyToken, async (req, res) => {
 
     } catch (error) {
         console.error('Docx generate error:', error);
-        res.status(500).json({ success: false, message: error.message });
+        res.status(error.status || 500).json({ success: false, message: error.message });
     }
 });
 
-router.get('/templates/:id/generate-pdf', verifyToken, async (req, res) => {
+router.get('/templates/:id/generate-pdf', verifyToken, resolveTenant, async (req, res) => {
     try {
         const { patientId } = req.query;
         const template = await ConsentTemplate.findById(req.params.id);

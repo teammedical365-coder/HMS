@@ -2,9 +2,10 @@ const express = require('express');
 const router = express.Router();
 const Medicine = require('../models/medicine.model');
 const { verifyAdminOrSuperAdmin, verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant } = require('../middleware/tenantMiddleware');
 
-// Get all medicines
-router.get('/', verifyToken, async (req, res) => {
+// Get all medicines (global catalog)
+router.get('/', verifyToken, resolveTenant, async (req, res) => {
     try {
         const medicines = await Medicine.find({}).sort({ name: 1 });
         res.json({ success: true, data: medicines });
@@ -14,7 +15,7 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // Add a new medicine
-router.post('/', verifyAdminOrSuperAdmin, async (req, res) => {
+router.post('/', verifyAdminOrSuperAdmin, resolveTenant, async (req, res) => {
     try {
         const { name, genericName, category, description } = req.body;
 
@@ -31,7 +32,7 @@ router.post('/', verifyAdminOrSuperAdmin, async (req, res) => {
 });
 
 // Update a medicine
-router.put('/:id', verifyAdminOrSuperAdmin, async (req, res) => {
+router.put('/:id', verifyAdminOrSuperAdmin, resolveTenant, async (req, res) => {
     try {
         const { id } = req.params;
         const { name, genericName, category, description } = req.body;
@@ -46,7 +47,7 @@ router.put('/:id', verifyAdminOrSuperAdmin, async (req, res) => {
 });
 
 // Delete a medicine
-router.delete('/:id', verifyAdminOrSuperAdmin, async (req, res) => {
+router.delete('/:id', verifyAdminOrSuperAdmin, resolveTenant, async (req, res) => {
     try {
         const { id } = req.params;
         const medicine = await Medicine.findByIdAndDelete(id);

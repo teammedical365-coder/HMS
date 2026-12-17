@@ -3,9 +3,9 @@ const router = express.Router();
 const multer = require('multer');
 const mongoose = require('mongoose');
 
-const User = require('../models/user.model');
+const MasterUser = require('../models/user.model');
 const Doctor = require('../models/doctor.model');
-const Appointment = require('../models/appointment.model');
+const MasterAppointment = require('../models/appointment.model');
 const QuestionLibrary = require('../models/questionLibrary.model');
 const Hospital = require('../models/hospital.model');
 const DoctorAssistantPreparation = require('../models/doctorAssistantPreparation.model');
@@ -13,8 +13,21 @@ const Notification = require('../models/notification.model');
 const AuditLog = require('../models/auditLog.model');
 
 const { verifyToken } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 const imagekit = require('../utils/imagekit');
 const validateFileType = require('../utils/validateFileType');
+
+const getAssistantModels = (req) => {
+    if (req.tenantDb) {
+        const t = getTenantModels(req.tenantDb);
+        return {
+            User: t.User || MasterUser,
+            Appointment: t.Appointment || MasterAppointment,
+        };
+    }
+    return { User: MasterUser, Appointment: MasterAppointment };
+};
 
 const verifyAssistantAccess = (req, res, next) => {
     verifyToken(req, res, () => {
@@ -33,7 +46,7 @@ const verifyAssistantAccess = (req, res, next) => {
     });
 };
 
-router.use(verifyAssistantAccess);
+router.use(verifyAssistantAccess, requireTenant);
 
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
@@ -59,7 +72,7 @@ async function getAssistantContext(user) {
 
     // Admins have access to all hospital doctors & departments
     if (isGlobalAdmin || isHospitalAdmin) {
-        const query = hospitalId ? { hospitalId, status: { $ne: 'Inactive' } } : { status: { $ne: 'Inactive' } };
+        const query = { hospitalId, status: { $ne: 'Inactive' } };
         const doctors = await Doctor.find(query).select('name specialty departments userId hospitalId doctorId image availability').lean();
         const deptsSet = new Set();
         doctors.forEach(d => (d.departments || []).forEach(dept => dept && deptsSet.add(dept)));
@@ -97,16 +110,15 @@ async function getAssistantContext(user) {
     }
 
     // Doctor Assistant / Clinical Assistant
-    const userDoc = await User.findById(userId).populate({
+    const userDoc = await MasterUser.findOne({ _id: userId, hospitalId }).populate({
         path: 'assignedDoctors',
-        match: hospitalId ? { hospitalId, status: { $ne: 'Inactive' } } : { status: { $ne: 'Inactive' } }
+        match: { hospitalId, status: { $ne: 'Inactive' } }
     }).lean();
 
     let assignedDocs = userDoc?.assignedDoctors || [];
-    // If no specific doctors assigned in profile, default to all active doctors for their hospital (or all active doctors)
+    // If no specific doctors assigned in profile, default to all active doctors for their hospital
     if (assignedDocs.length === 0) {
-        const docQuery = hospitalId ? { hospitalId, status: { $ne: 'Inactive' } } : { status: { $ne: 'Inactive' } };
-        assignedDocs = await Doctor.find(docQuery)
+        assignedDocs = await Doctor.find({ hospitalId, status: { $ne: 'Inactive' } })
             .select('name specialty departments userId hospitalId doctorId image availability')
             .lean();
     }
@@ -199,7 +211,8 @@ function calculateChecklistAndProgress(prep) {
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/dashboard', verifyToken, async (req, res) => {
     try {
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { Appointment } = getAssistantModels(req);
         const ctx = await getAssistantContext(req.user);
 
         const todayStart = new Date();
@@ -208,11 +221,10 @@ router.get('/dashboard', verifyToken, async (req, res) => {
         todayEnd.setHours(23, 59, 59, 999);
 
         const appointmentQuery = {
+            hospitalId,
             appointmentDate: { $gte: todayStart, $lte: todayEnd },
             status: { $ne: 'cancelled' }
         };
-
-        if (hospitalId) appointmentQuery.hospitalId = hospitalId;
 
         // If not admin, restrict to assigned doctors
         if (!ctx.isAdmin) {
@@ -222,14 +234,21 @@ router.get('/dashboard', verifyToken, async (req, res) => {
             ];
         }
 
-        const todayAppointments = await Appointment.find(appointmentQuery)
+        let todayAppointments = await Appointment.find(appointmentQuery)
             .populate('userId', 'name patientId uhid mrn age gender phone bloodGroup')
             .populate('doctorId', 'name specialty departments image')
             .sort({ appointmentTime: 1, createdAt: 1 })
             .lean();
+        if (todayAppointments.length === 0 && Appointment !== MasterAppointment) {
+            todayAppointments = await MasterAppointment.find(appointmentQuery)
+                .populate('userId', 'name patientId uhid mrn age gender phone bloodGroup')
+                .populate('doctorId', 'name specialty departments image')
+                .sort({ appointmentTime: 1, createdAt: 1 })
+                .lean();
+        }
 
         const apptIds = todayAppointments.map(a => a._id);
-        const preps = await DoctorAssistantPreparation.find({ appointmentId: { $in: apptIds } }).lean();
+        const preps = await DoctorAssistantPreparation.find({ hospitalId, appointmentId: { $in: apptIds } }).lean();
         const prepMap = new Map();
         preps.forEach(p => prepMap.set(String(p.appointmentId), p));
 
@@ -347,7 +366,8 @@ router.get('/doctors', verifyToken, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/appointments', verifyToken, async (req, res) => {
     try {
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { Appointment } = getAssistantModels(req);
         const ctx = await getAssistantContext(req.user);
         const { date, doctorId, department, status, search } = req.query;
 
@@ -368,11 +388,10 @@ router.get('/appointments', verifyToken, async (req, res) => {
         }
 
         const query = {
+            hospitalId,
             ...dateFilter,
             status: { $ne: 'cancelled' }
         };
-
-        if (hospitalId) query.hospitalId = hospitalId;
 
         // Doctor filter
         if (doctorId && doctorId !== 'All') {
@@ -389,14 +408,21 @@ router.get('/appointments', verifyToken, async (req, res) => {
             query.department = { $regex: new RegExp(`^${department.trim()}$`, 'i') };
         }
 
-        const appointments = await Appointment.find(query)
+        let appointments = await Appointment.find(query)
             .populate('userId', 'name patientId uhid mrn age gender phone bloodGroup avatar')
             .populate('doctorId', 'name specialty departments image')
             .sort({ appointmentTime: 1, createdAt: 1 })
             .lean();
+        if (appointments.length === 0 && Appointment !== MasterAppointment) {
+            appointments = await MasterAppointment.find(query)
+                .populate('userId', 'name patientId uhid mrn age gender phone bloodGroup avatar')
+                .populate('doctorId', 'name specialty departments image')
+                .sort({ appointmentTime: 1, createdAt: 1 })
+                .lean();
+        }
 
         const apptIds = appointments.map(a => a._id);
-        const preps = await DoctorAssistantPreparation.find({ appointmentId: { $in: apptIds } }).lean();
+        const preps = await DoctorAssistantPreparation.find({ hospitalId, appointmentId: { $in: apptIds } }).lean();
         const prepMap = new Map();
         preps.forEach(p => prepMap.set(String(p.appointmentId), p));
 
@@ -474,15 +500,12 @@ const { MASTER_DEFAULT_QUESTION_LIBRARY, resolveDepartmentQuestions } = require(
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/question-library', verifyToken, async (req, res) => {
     try {
-        const hospitalId = req.user.hospitalId || null;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const ctx = await getAssistantContext(req.user);
         const { department, doctorId } = req.query;
 
         // Fetch Question Library from DB
-        let library = null;
-        if (hospitalId) {
-            library = await QuestionLibrary.findOne({ hospitalId }).sort({ version: -1 });
-        }
+        let library = await QuestionLibrary.findOne({ hospitalId }).sort({ version: -1 });
         if (!library || !library.data || Object.keys(library.data).length === 0) {
             library = await QuestionLibrary.findOne({ hospitalId: null }).sort({ version: -1 });
         }
@@ -490,21 +513,12 @@ router.get('/question-library', verifyToken, async (req, res) => {
         // Merge DB data with master default to guarantee no empty gaps
         const mergedData = { ...MASTER_DEFAULT_QUESTION_LIBRARY, ...(library?.data || {}) };
 
-        // Fetch all active hospital doctors for filtering
-        let hospitalDoctors = [];
-        if (hospitalId) {
-            hospitalDoctors = await Doctor.find({ hospitalId, status: { $ne: 'Inactive' } })
-                .select('name specialty departments userId hospitalId doctorId image availability')
-                .lean();
-        }
+        // Fetch active doctors strictly for the authenticated hospital
+        let hospitalDoctors = await Doctor.find({ hospitalId, status: { $ne: 'Inactive' } })
+            .select('name specialty departments userId hospitalId doctorId image availability')
+            .lean();
         if (!hospitalDoctors || hospitalDoctors.length === 0) {
-            hospitalDoctors = ctx.assignedDoctors || [];
-        }
-        if (!hospitalDoctors || hospitalDoctors.length === 0) {
-            hospitalDoctors = await Doctor.find({ status: { $ne: 'Inactive' } })
-                .select('name specialty departments userId hospitalId doctorId image availability')
-                .limit(50)
-                .lean();
+            hospitalDoctors = (ctx.assignedDoctors || []).filter(d => String(d.hospitalId) === String(hospitalId));
         }
 
         // If doctorId is provided, resolve that doctor's department
@@ -564,16 +578,22 @@ router.get('/question-library', verifyToken, async (req, res) => {
 router.get('/preparation/:appointmentId', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { Appointment } = getAssistantModels(req);
         const ctx = await getAssistantContext(req.user);
 
-        const apptQuery = { _id: appointmentId };
-        if (hospitalId) apptQuery.hospitalId = hospitalId;
+        const apptQuery = { _id: appointmentId, hospitalId };
 
-        const appointment = await Appointment.findOne(apptQuery)
+        let appointment = await Appointment.findOne(apptQuery)
             .populate('userId')
             .populate('doctorId')
             .lean();
+        if (!appointment && Appointment !== MasterAppointment) {
+            appointment = await MasterAppointment.findOne(apptQuery)
+                .populate('userId')
+                .populate('doctorId')
+                .lean();
+        }
 
         if (!appointment) {
             return res.status(404).json({ success: false, message: 'Appointment not found or access denied' });
@@ -597,7 +617,7 @@ router.get('/preparation/:appointmentId', verifyToken, async (req, res) => {
 
         // Atomically find or create preparation record (prevents duplicate records per appointment)
         let prep = await DoctorAssistantPreparation.findOneAndUpdate(
-            { appointmentId: appointment._id },
+            { appointmentId: appointment._id, hospitalId },
             {
                 $setOnInsert: {
                     hospitalId: appointment.hospitalId || hospitalId,
@@ -661,10 +681,11 @@ router.get('/preparation/:appointmentId', verifyToken, async (req, res) => {
 router.put('/preparation/:appointmentId/vitals', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { Appointment } = getAssistantModels(req);
         const { height, weight, bp, pulse, temperature, spo2, rr, bloodSugar, painScore } = req.body;
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         // Calculate BMI
@@ -699,7 +720,7 @@ router.put('/preparation/:appointmentId/vitals', verifyToken, async (req, res) =
         await prep.save();
 
         // Sync to Appointment vitals so existing doctor consultation sees it instantly
-        await Appointment.findByIdAndUpdate(appointmentId, {
+        const vitalsPatch = {
             vitals: {
                 weight: prep.vitals.weight,
                 height: prep.vitals.height,
@@ -710,7 +731,11 @@ router.put('/preparation/:appointmentId/vitals', verifyToken, async (req, res) =
                 spo2: prep.vitals.spo2,
                 rr: prep.vitals.rr
             }
-        });
+        };
+        await Appointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, vitalsPatch);
+        if (Appointment !== MasterAppointment) {
+            await MasterAppointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, vitalsPatch).catch(() => {});
+        }
 
         // Audit Log
         const audit = new AuditLog({
@@ -729,7 +754,7 @@ router.put('/preparation/:appointmentId/vitals', verifyToken, async (req, res) =
 
         const io = req.app.get('io');
         if (io) {
-            io.emit('assistant_vitals_updated', {
+            io.to(`hospital_${hospitalId}`).emit('assistant_vitals_updated', {
                 appointmentId,
                 vitals: prep.vitals,
                 progressPercentage: prep.progressPercentage
@@ -749,10 +774,10 @@ router.put('/preparation/:appointmentId/vitals', verifyToken, async (req, res) =
 router.put('/preparation/:appointmentId/history', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const historyData = req.body;
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         prep.preparation = {
@@ -789,10 +814,11 @@ router.put('/preparation/:appointmentId/history', verifyToken, async (req, res) 
 router.put('/preparation/:appointmentId/questionnaire', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { User, Appointment } = getAssistantModels(req);
         const { questionnaireAnswers } = req.body;
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         prep.questionnaireAnswers = questionnaireAnswers || {};
@@ -808,20 +834,29 @@ router.put('/preparation/:appointmentId/questionnaire', verifyToken, async (req,
         await prep.save();
 
         // Also sync to Appointment & Patient
-        await Appointment.findByIdAndUpdate(appointmentId, {
+        const qPatch = {
             $set: {
                 questionnaireAnswers: prep.questionnaireAnswers,
                 assistantPreparation: prep._id,
                 preparationStatus: prep.status
             }
-        }).catch(() => {});
+        };
+        await Appointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, qPatch).catch(() => {});
+        if (Appointment !== MasterAppointment) {
+            await MasterAppointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, qPatch).catch(() => {});
+        }
 
         if (prep.patientId) {
-            await User.findByIdAndUpdate(prep.patientId, {
+            await User.findOneAndUpdate({ _id: prep.patientId, hospitalId }, {
                 $set: {
                     'fertilityProfile.intakeData': prep.questionnaireAnswers
                 }
             }).catch(() => {});
+            if (User !== MasterUser) {
+                await MasterUser.findOneAndUpdate({ _id: prep.patientId, hospitalId }, {
+                    $set: { 'fertilityProfile.intakeData': prep.questionnaireAnswers }
+                }).catch(() => {});
+            }
         }
 
         // Audit Log
@@ -852,20 +887,29 @@ router.put('/preparation/:appointmentId/questionnaire', verifyToken, async (req,
 router.post('/preparation/:appointmentId/reports', verifyToken, upload.single('file'), async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { Appointment } = getAssistantModels(req);
         const { name, docType } = req.body;
 
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'No file provided' });
         }
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const typeErr = await validateFileType(req.file, ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+        if (typeErr) {
+            return res.status(400).json({ success: false, message: typeErr });
+        }
+
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         // Upload using ImageKit
+        const safeName = validateFileType.sanitizeFilename
+            ? validateFileType.sanitizeFilename(req.file.originalname)
+            : req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
         const uploadResponse = await imagekit.upload({
             file: req.file.buffer,
-            fileName: `${Date.now()}_${req.file.originalname}`,
+            fileName: `${Date.now()}_${safeName}`,
             folder: '/medical365/patient_reports'
         });
 
@@ -885,7 +929,7 @@ router.post('/preparation/:appointmentId/reports', verifyToken, upload.single('f
         await prep.save();
 
         // Also append to Appointment.prescriptions for legacy views
-        await Appointment.findByIdAndUpdate(appointmentId, {
+        const rxPush = {
             $push: {
                 prescriptions: {
                     name: newReport.name,
@@ -895,7 +939,11 @@ router.post('/preparation/:appointmentId/reports', verifyToken, upload.single('f
                     uploadedAt: newReport.uploadedAt
                 }
             }
-        });
+        };
+        await Appointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, rxPush);
+        if (Appointment !== MasterAppointment) {
+            await MasterAppointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, rxPush).catch(() => {});
+        }
 
         // Audit Log
         const audit = new AuditLog({
@@ -925,10 +973,10 @@ router.post('/preparation/:appointmentId/reports', verifyToken, upload.single('f
 router.put('/preparation/:appointmentId/investigations', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const { investigations } = req.body;
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         prep.investigationSuggestions = Array.isArray(investigations) ? investigations : [];
@@ -965,10 +1013,10 @@ router.put('/preparation/:appointmentId/investigations', verifyToken, async (req
 router.put('/preparation/:appointmentId/notes', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const { draftClinicalNotes } = req.body;
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         prep.draftClinicalNotes = draftClinicalNotes || '';
@@ -1005,9 +1053,10 @@ router.put('/preparation/:appointmentId/notes', verifyToken, async (req, res) =>
 router.post('/preparation/:appointmentId/mark-ready', verifyToken, async (req, res) => {
     try {
         const { appointmentId } = req.params;
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { Appointment } = getAssistantModels(req);
 
-        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, ...(hospitalId ? { hospitalId } : {}) });
+        const prep = await DoctorAssistantPreparation.findOne({ appointmentId, hospitalId });
         if (!prep) return res.status(404).json({ success: false, message: 'Preparation record not found' });
 
         const v = prep.vitals || {};
@@ -1031,7 +1080,7 @@ router.post('/preparation/:appointmentId/mark-ready', verifyToken, async (req, r
         await prep.save();
 
         // Sync to Appointment
-        await Appointment.findByIdAndUpdate(appointmentId, {
+        const readyPatch = {
             $set: {
                 preparationStatus: 'ready_for_doctor',
                 assistantPreparation: prep._id,
@@ -1047,9 +1096,16 @@ router.post('/preparation/:appointmentId/mark-ready', verifyToken, async (req, r
                 },
                 questionnaireAnswers: prep.questionnaireAnswers || {}
             }
-        }).catch(() => {});
+        };
+        await Appointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, readyPatch).catch(() => {});
+        if (Appointment !== MasterAppointment) {
+            await MasterAppointment.findOneAndUpdate({ _id: appointmentId, hospitalId }, readyPatch).catch(() => {});
+        }
 
-        const appointment = await Appointment.findById(appointmentId).populate('userId', 'name uhid patientId').lean();
+        let appointment = await Appointment.findOne({ _id: appointmentId, hospitalId }).populate('userId', 'name uhid patientId').lean();
+        if (!appointment && Appointment !== MasterAppointment) {
+            appointment = await MasterAppointment.findOne({ _id: appointmentId, hospitalId }).populate('userId', 'name uhid patientId').lean();
+        }
 
         // Create Notification for assigned doctor
         const patientName = appointment?.userId?.name || 'Patient';
@@ -1082,10 +1138,10 @@ router.post('/preparation/:appointmentId/mark-ready', verifyToken, async (req, r
         });
         await audit.save().catch(e => console.error('AuditLog error:', e.message));
 
-        // Socket.IO real-time emission
+        // Socket.IO real-time emission (hospital-scoped)
         const io = req.app.get('io');
         if (io) {
-            io.emit('patient_ready_for_doctor', {
+            io.to(`hospital_${hospitalId}`).emit('patient_ready_for_doctor', {
                 appointmentId,
                 preparationId: prep._id,
                 doctorUserId: docUserId,
@@ -1096,7 +1152,6 @@ router.post('/preparation/:appointmentId/mark-ready', verifyToken, async (req, r
             if (docUserId) {
                 io.to(`user_${docUserId}`).emit('new_notification', notif);
             }
-            io.to('doctor').emit('new_notification', notif);
         }
 
         res.json({

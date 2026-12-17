@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const { verifyToken, requirePermission } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 const VoiceScribe = require('../models/voiceScribe.model');
 const Appointment = require('../models/appointment.model');
 const voiceScribeService = require('../services/ai/voiceScribe.service');
@@ -39,8 +41,8 @@ const requireClinicalAccess = (req, res, next) => {
     return res.status(403).json({ success: false, message: 'Clinical authorization required for Voice Scribe' });
 };
 
-// All routes require authentication + clinical-level permissions
-router.use(verifyToken);
+// All routes require authentication + strict tenant resolution
+router.use(verifyToken, requireTenant);
 
 // ── POST /api/voice-scribe/analyze ─────────────────────────────────────────────
 // Upload audio → transcribe via Gemini → return structured clinical analysis
@@ -124,7 +126,7 @@ router.post('/save-draft',
     requireClinicalAccess,
     async (req, res) => {
         try {
-            const hospitalId = req.user.hospitalId;
+            const hospitalId = req.hospitalId || req.user.hospitalId;
             const doctorId = req.user._id || req.user.userId;
             const {
                 appointmentId, patientId,
@@ -138,11 +140,15 @@ router.post('/save-draft',
                 return res.status(400).json({ success: false, message: 'appointmentId and patientId are required.' });
             }
 
-            // Verify appointment belongs to this hospital
+            // Verify appointment belongs to this hospital (Master or Tenant DB)
+            const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
             const appointment = await Appointment.findOne({
                 _id: appointmentId,
                 hospitalId
-            }).lean();
+            }).lean() || (tenantModels?.Appointment ? await tenantModels.Appointment.findOne({
+                _id: appointmentId,
+                hospitalId
+            }).lean() : null);
 
             if (!appointment) {
                 return res.status(404).json({ success: false, message: 'Appointment not found.' });

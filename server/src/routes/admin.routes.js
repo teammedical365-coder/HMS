@@ -249,8 +249,8 @@ router.put('/roles/:roleId', verifyAdminOrSuperAdmin, async (req, res) => {
 
         // Hospital admin can only edit their own hospital's roles
         const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(roleDoc.hospitalId) !== String(req.user.hospitalId)) {
-            return res.status(403).json({ success: false, message: 'Cannot edit roles from another hospital' });
+        if (!isCentral && (!req.user.hospitalId || !roleDoc.hospitalId || String(roleDoc.hospitalId) !== String(req.user.hospitalId))) {
+            return res.status(403).json({ success: false, message: 'Cannot edit global or other-hospital roles' });
         }
 
         if (roleDoc.isSystemRole && name && name !== roleDoc.name) {
@@ -283,8 +283,8 @@ router.delete('/roles/:roleId', verifyAdminOrSuperAdmin, async (req, res) => {
         }
 
         const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(roleDoc.hospitalId) !== String(req.user.hospitalId)) {
-            return res.status(403).json({ success: false, message: 'Cannot delete roles from another hospital' });
+        if (!isCentral && (!req.user.hospitalId || !roleDoc.hospitalId || String(roleDoc.hospitalId) !== String(req.user.hospitalId))) {
+            return res.status(403).json({ success: false, message: 'Cannot delete global or other-hospital roles' });
         }
 
         const userCount = await User.countDocuments({ role: roleId });
@@ -923,7 +923,7 @@ router.put('/users/:userId', verifyAdminOrSuperAdmin, async (req, res) => {
 
         // Hospital admin can ONLY update users in their hospital
         const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
-        if (!isCentral && String(user.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isCentral && (!req.user.hospitalId || !user.hospitalId || String(user.hospitalId) !== String(req.user.hospitalId))) {
             return res.status(403).json({ success: false, message: 'Cannot edit users from another hospital' });
         }
 
@@ -1066,14 +1066,15 @@ router.put('/users/:userId', verifyAdminOrSuperAdmin, async (req, res) => {
                     await doctorProfile.save();
                 }
             }
+            const profileHospScope = hospitalId ? { hospitalId } : {};
             if (newRoleName && ['lab', 'lab technician'].includes(newRoleName)) {
-                await Lab.findOneAndUpdate({ userId: user._id }, { name: cleanName, email: cleanEmail, phone: cleanPhone, hospitalId }, { upsert: false });
+                await Lab.findOneAndUpdate({ userId: user._id, ...profileHospScope }, { name: cleanName, email: cleanEmail, phone: cleanPhone, hospitalId }, { upsert: false });
             }
             if (newRoleName && ['pharmacy', 'pharmacist'].includes(newRoleName)) {
-                await Pharmacy.findOneAndUpdate({ userId: user._id }, { name: cleanName, email: cleanEmail, phone: cleanPhone, hospitalId }, { upsert: false });
+                await Pharmacy.findOneAndUpdate({ userId: user._id, ...profileHospScope }, { name: cleanName, email: cleanEmail, phone: cleanPhone, hospitalId }, { upsert: false });
             }
             if (newRoleName && ['reception', 'receptionist'].includes(newRoleName)) {
-                await Reception.findOneAndUpdate({ userId: user._id }, { name: cleanName, email: cleanEmail, phone: cleanPhone, hospitalId }, { upsert: false });
+                await Reception.findOneAndUpdate({ userId: user._id, ...profileHospScope }, { name: cleanName, email: cleanEmail, phone: cleanPhone, hospitalId }, { upsert: false });
             }
         } catch (profileError) {
             console.error('Error updating linked profile:', profileError);
@@ -1102,7 +1103,7 @@ router.delete('/users/:userId', verifyAdminOrSuperAdmin, async (req, res) => {
         const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
 
         // Hospital admin can only delete users in their hospital
-        if (!isCentral && String(user.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isCentral && (!req.user.hospitalId || !user.hospitalId || String(user.hospitalId) !== String(req.user.hospitalId))) {
             return res.status(403).json({ success: false, message: 'Cannot delete users from another hospital' });
         }
 
@@ -1117,10 +1118,11 @@ router.delete('/users/:userId', verifyAdminOrSuperAdmin, async (req, res) => {
             roleName = (roleDoc && typeof roleDoc.name === 'string') ? roleDoc.name.toLowerCase() : null;
         }
 
-        if (roleName === 'doctor' || roleName === 'clinic doctor') await Doctor.findOneAndDelete({ userId: user._id });
-        if (roleName === 'lab' || roleName === 'lab technician') await Lab.findOneAndDelete({ userId: user._id });
-        if (roleName === 'pharmacy' || roleName === 'pharmacist') await Pharmacy.findOneAndDelete({ userId: user._id });
-        if (roleName === 'reception' || roleName === 'receptionist') await Reception.findOneAndDelete({ userId: user._id });
+        const delProfileScope = user.hospitalId ? { hospitalId: user.hospitalId } : {};
+        if (roleName === 'doctor' || roleName === 'clinic doctor') await Doctor.findOneAndDelete({ userId: user._id, ...delProfileScope });
+        if (roleName === 'lab' || roleName === 'lab technician') await Lab.findOneAndDelete({ userId: user._id, ...delProfileScope });
+        if (roleName === 'pharmacy' || roleName === 'pharmacist') await Pharmacy.findOneAndDelete({ userId: user._id, ...delProfileScope });
+        if (roleName === 'reception' || roleName === 'receptionist') await Reception.findOneAndDelete({ userId: user._id, ...delProfileScope });
 
         await User.findByIdAndDelete(userId);
         invalidateAuthCache({ userId });

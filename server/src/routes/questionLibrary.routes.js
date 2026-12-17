@@ -3,14 +3,15 @@ const router = express.Router();
 const QuestionLibrary = require('../models/questionLibrary.model');
 const Hospital = require('../models/hospital.model');
 const { verifyAdminOrSuperAdmin, verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const { MASTER_DEFAULT_QUESTION_LIBRARY, resolveDepartmentQuestions } = require('../config/masterQuestionLibrary');
 
 const defaultQuestionLibraryData = MASTER_DEFAULT_QUESTION_LIBRARY;
 
 // Get the latest question library configuration
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, resolveTenant, async (req, res) => {
     try {
-        const hospitalId = req.user.hospitalId || null;
+        const hospitalId = req.hospitalId || req.user.hospitalId || null;
         let library = null;
 
         if (hospitalId) {
@@ -88,11 +89,12 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // Update or create question library
-router.post('/', verifyAdminOrSuperAdmin, async (req, res) => {
+router.post('/', verifyAdminOrSuperAdmin, resolveTenant, async (req, res) => {
     try {
         const { data } = req.body;
-        const hospitalId = req.user.hospitalId || null;
+        const hospitalId = req.hospitalId || req.user.hospitalId || null;
 
+        if (!isPlatformAdminUser(req.user) && !hospitalId) return res.status(403).json({ success: false, message: 'Hospital context required' });
         if (!data) return res.status(400).json({ success: false, message: 'Library data is required' });
 
         const latestLibrary = await QuestionLibrary.findOne({ hospitalId }).sort({ version: -1 });

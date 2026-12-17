@@ -6,22 +6,40 @@ const PharmacyOrder = require('../models/pharmacyOrder.model');
 const PharmacyReturn = require('../models/pharmacyReturn.model');
 const Inventory = require('../models/inventory.model');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
+
+const requirePharmacyOrderStaff = (req, res, next) => {
+    const roleStr = (req.user?._roleData?.name || req.user?.role || '').toString().toLowerCase();
+    if (roleStr === 'patient') {
+        return res.status(403).json({ success: false, message: 'Access denied: Hospital/pharmacy staff authorization required.' });
+    }
+    next();
+};
+
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+router.use(verifyToken, requireTenant);
 
 const User = require('../models/user.model');
 
 // GET all orders for the pharmacy dashboard (Admin/Pharmacy role)
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', requirePharmacyOrderStaff, async (req, res) => {
     try {
-        let query = {};
-        // HARD ISOLATION: Use hospitalId directly on the order document
-        if (req.user.hospitalId) {
-            query.hospitalId = req.user.hospitalId;
-        }
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const query = { hospitalId };
+        const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
 
-        const orders = await PharmacyOrder.find(query)
+        let orders = await PharmacyOrder.find(query)
             .populate('userId', 'name phone email mrn')
             .populate('doctorId', 'name')
             .sort({ createdAt: -1 });
+        if (orders.length === 0 && tenantModels?.PharmacyOrder) {
+            orders = await tenantModels.PharmacyOrder.find(query)
+                .populate('userId', 'name phone email mrn')
+                .populate('doctorId', 'name')
+                .sort({ createdAt: -1 });
+        }
         res.json({ success: true, orders });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -29,9 +47,11 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // GET orders for the currently logged-in patient (User role)
-router.get('/my-orders', verifyToken, async (req, res) => {
+router.get('/my-orders', async (req, res) => {
     try {
-        const orders = await PharmacyOrder.find({ userId: req.user.userId })
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const filter = { userId: req.user.userId || req.user._id || req.user.id, ...(hospitalId ? { hospitalId } : {}) };
+        const orders = await PharmacyOrder.find(filter)
             .populate('doctorId', 'name')
             .sort({ createdAt: -1 });
         res.json({ success: true, orders });
@@ -41,23 +61,31 @@ router.get('/my-orders', verifyToken, async (req, res) => {
 });
 
 // Search Bills
-router.get('/search-bill', verifyToken, async (req, res) => {
+router.get('/search-bill', requirePharmacyOrderStaff, async (req, res) => {
     try {
         const { query } = req.query;
         if (!query) return res.status(400).json({ success: false, message: "Search query required" });
 
-        let hospitalFilter = {};
-        if (req.user.hospitalId) hospitalFilter.hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const hospitalFilter = { hospitalId };
+        const safeRegex = new RegExp(escapeRegex(query), 'i');
+        const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
 
-        // Try to find users matching mrn, name, or phone
-        const users = await User.find({
+        // Try to find users matching mrn, name, or phone within same hospital
+        const userFilter = {
+            ...hospitalFilter,
             $or: [
-                { mrn: { $regex: query, $options: 'i' } },
-                { name: { $regex: query, $options: 'i' } },
-                { phone: { $regex: query, $options: 'i' } },
-                { patientId: { $regex: query, $options: 'i' } }
+                { mrn: safeRegex },
+                { name: safeRegex },
+                { phone: safeRegex },
+                { patientId: safeRegex }
             ]
-        }).select('_id patientId');
+        };
+        const [masterUsers, tenantUsers] = await Promise.all([
+            User.find(userFilter).select('_id patientId'),
+            tenantModels?.User ? tenantModels.User.find(userFilter).select('_id patientId') : Promise.resolve([])
+        ]);
+        const users = [...masterUsers, ...tenantUsers];
 
         const userIds = users.map(u => u._id);
         const patientIds = users.map(u => u.patientId).filter(Boolean);
@@ -89,7 +117,7 @@ router.get('/search-bill', verifyToken, async (req, res) => {
 });
 
 // Process Return/Exchange
-router.post('/process-return', verifyToken, async (req, res) => {
+router.post('/process-return', requirePharmacyOrderStaff, async (req, res) => {
     try {
         const { originalOrderId, returnType, returnedItems, exchangedItems, netAmount, returnReason, refundAmount } = req.body;
 
@@ -171,7 +199,7 @@ router.post('/process-return', verifyToken, async (req, res) => {
 });
 
 // GET dashboard summary
-router.get('/dashboard-summary', verifyToken, async (req, res) => {
+router.get('/dashboard-summary', requirePharmacyOrderStaff, async (req, res) => {
     try {
         let hospitalFilter = {};
         if (req.user.hospitalId) {
@@ -303,7 +331,7 @@ router.get('/dashboard-summary', verifyToken, async (req, res) => {
 // ─────────────────────────────────────────────
 // COMPLETE AN ORDER — POST /api/pharmacy/orders/:id/complete
 // ─────────────────────────────────────────────
-router.patch('/:id/complete', verifyToken, async (req, res) => {
+router.patch('/:id/complete', requirePharmacyOrderStaff, async (req, res) => {
     try {
         console.log("\n🚀 [BACKEND CHECKOUT] Received req.body:", JSON.stringify(req.body, null, 2));
         console.log("🚀 [BACKEND CHECKOUT] req.user:", req.user);
@@ -590,20 +618,20 @@ router.patch('/:id/complete', verifyToken, async (req, res) => {
 });
 
 // Create Walk-in / Outside Patient Bill
-router.post('/outside-patient-bill', verifyToken, async (req, res) => {
+router.post('/outside-patient-bill', requirePharmacyOrderStaff, async (req, res) => {
     try {
         const { patientName, patientPhone, doctorName, items, totalAmount, taxableAmount, cgstAmount, sgstAmount, discountAmount, paymentMode } = req.body;
         
-        let hospitalId = req.user.hospitalId || req.body.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
 
         // Validation
         if (!patientName || !items || items.length === 0) {
             return res.status(400).json({ success: false, message: 'Patient name and items are required' });
         }
 
-        // Deduct inventory
+        // Deduct inventory (scoped strictly to hospital)
         for (const item of items) {
-            const invItem = await Inventory.findById(item.inventoryId);
+            const invItem = await Inventory.findOne({ _id: item.inventoryId, hospitalId });
             if (invItem) {
                 // simple deduction for walk-in
                 let qtyToDeduct = Number(item.quantity) || 1;

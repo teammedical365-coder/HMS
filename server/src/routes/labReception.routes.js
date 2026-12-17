@@ -5,6 +5,7 @@ const fs = require('fs');
 const multer = require('multer');
 
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const User = require('../models/user.model');
 const Hospital = require('../models/hospital.model');
 const LabTest = require('../models/labTest.model');
@@ -70,10 +71,14 @@ const verifyReceptionAccess = (req, res, next) => {
     }
 
     // Resolve tenant hospital (only verified platform admins without hospital scoping may supply x-hospital-id)
-    const compactRole = roleName.replace(/[\s_]+/g, '');
-    const isPlatformAdmin = !user.hospitalId && !(roleData && roleData.hospitalId) && (compactRole === 'superadmin' || compactRole === 'centraladmin');
-    req.hospitalId = user.hospitalId || (isPlatformAdmin ? req.headers['x-hospital-id'] : null) || null;
-    next();
+    return resolveTenant(req, res, () => {
+        const isPlatformAdmin = isPlatformAdminUser(user);
+        req.hospitalId = req.hospitalId || user.hospitalId || (isPlatformAdmin ? req.headers['x-hospital-id'] : null) || null;
+        if (!req.hospitalId && !isPlatformAdmin) {
+            return res.status(403).json({ success: false, message: 'Hospital tenant context required' });
+        }
+        next();
+    });
 };
 
 // =========================================================================
@@ -793,7 +798,7 @@ router.post('/orders', verifyToken, verifyReceptionAccess, async (req, res) => {
         let refDocName = referringDoctorName.trim();
         let refDocId = referringDoctor || null;
         if (refDocId) {
-            const doc = await LabDoctor.findById(refDocId);
+            const doc = await LabDoctor.findOne({ _id: refDocId, ...(hospitalId ? { hospitalId } : {}) });
             if (doc) refDocName = `Dr. ${doc.doctorName}`;
         }
 

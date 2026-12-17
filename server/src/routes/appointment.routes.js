@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const { getTenantModels } = require('../db/tenantModels');
 // Master fallbacks
 const MasterAppointment = require('../models/appointment.model');
@@ -35,7 +35,7 @@ const getModels = (req) => {
 // ==========================================
 
 // GET All Appointments — scoped to this hospital's tenant DB
-router.get('/reception/all', verifyToken, resolveTenant, async (req, res) => {
+router.get('/reception/all', verifyToken, requireTenant, async (req, res) => {
     try {
         if (!checkAccess(req.user, ['reception', 'admin', 'hospitaladmin'], 'appointment_view_all')) {
             return res.status(403).json({ success: false, message: 'Access denied. Requires Reception or Admin privileges.' });
@@ -58,7 +58,7 @@ router.get('/reception/all', verifyToken, resolveTenant, async (req, res) => {
 });
 
 // Reschedule Appointment
-router.patch('/reception/reschedule/:id', verifyToken, resolveTenant, async (req, res) => {
+router.patch('/reception/reschedule/:id', verifyToken, requireTenant, async (req, res) => {
     try {
         if (!checkAccess(req.user, ['reception', 'admin', 'hospitaladmin'], 'appointment_manage')) {
             return res.status(403).json({ success: false, message: 'Access denied' });
@@ -71,14 +71,12 @@ router.patch('/reception/reschedule/:id', verifyToken, resolveTenant, async (req
         const effectiveHospitalId = req.hospitalId || req.user?.hospitalId;
         const isCentral = req.user?.role === 'centraladmin' || req.user?.role === 'superadmin';
 
+        const hospFilter = (!isCentral && effectiveHospitalId) ? { hospitalId: effectiveHospitalId } : {};
         const { Appointment } = getModels(req);
-        let appointment = await Appointment.findById(id);
+        let appointment = await Appointment.findOne({ _id: id, ...hospFilter });
         if (!appointment && MasterAppointment !== Appointment) {
-            const masterAppt = await MasterAppointment.findById(id);
+            const masterAppt = await MasterAppointment.findOne({ _id: id, ...hospFilter });
             if (masterAppt) {
-                if (!isCentral && effectiveHospitalId && masterAppt.hospitalId && String(masterAppt.hospitalId) !== String(effectiveHospitalId)) {
-                    return res.status(403).json({ success: false, message: 'Access denied: Appointment belongs to another hospital facility' });
-                }
                 appointment = masterAppt;
             }
         }
@@ -149,7 +147,7 @@ router.patch('/reception/reschedule/:id', verifyToken, resolveTenant, async (req
         await appointment.save();
 
         if (MasterAppointment !== Appointment) {
-            await MasterAppointment.findByIdAndUpdate(id, {
+            await MasterAppointment.findOneAndUpdate({ _id: id, ...hospFilter }, {
                 appointmentDate: new Date(reqDateStr),
                 appointmentTime: time,
                 status: appointment.status
@@ -163,7 +161,7 @@ router.patch('/reception/reschedule/:id', verifyToken, resolveTenant, async (req
 });
 
 // Cancel Appointment (FINDING-06 Remediation)
-router.patch('/reception/cancel/:id', verifyToken, resolveTenant, async (req, res) => {
+router.patch('/reception/cancel/:id', verifyToken, requireTenant, async (req, res) => {
     try {
         if (!checkAccess(req.user, ['reception', 'admin', 'hospitaladmin'], 'appointment_manage')) {
             return res.status(403).json({ success: false, message: 'Access denied' });
@@ -171,15 +169,13 @@ router.patch('/reception/cancel/:id', verifyToken, resolveTenant, async (req, re
 
         const effectiveHospitalId = req.hospitalId || req.user?.hospitalId;
         const isCentral = req.user?.role === 'centraladmin' || req.user?.role === 'superadmin';
+        const hospFilter = (!isCentral && effectiveHospitalId) ? { hospitalId: effectiveHospitalId } : {};
 
         const { Appointment } = getModels(req);
-        let appointment = await Appointment.findById(req.params.id);
+        let appointment = await Appointment.findOne({ _id: req.params.id, ...hospFilter });
         if (!appointment && MasterAppointment !== Appointment) {
-            const masterAppt = await MasterAppointment.findById(req.params.id);
+            const masterAppt = await MasterAppointment.findOne({ _id: req.params.id, ...hospFilter });
             if (masterAppt) {
-                if (!isCentral && effectiveHospitalId && masterAppt.hospitalId && String(masterAppt.hospitalId) !== String(effectiveHospitalId)) {
-                    return res.status(403).json({ success: false, message: 'Access denied: Appointment belongs to another hospital facility' });
-                }
                 appointment = masterAppt;
             }
         }
@@ -199,7 +195,7 @@ router.patch('/reception/cancel/:id', verifyToken, resolveTenant, async (req, re
         await appointment.save();
 
         if (MasterAppointment !== Appointment) {
-            await MasterAppointment.findByIdAndUpdate(req.params.id, { status: 'cancelled' });
+            await MasterAppointment.findOneAndUpdate({ _id: req.params.id, ...hospFilter }, { status: 'cancelled' });
         }
 
         // Release daily quota slot
@@ -220,7 +216,7 @@ router.patch('/reception/cancel/:id', verifyToken, resolveTenant, async (req, re
 // ==========================================
 
 // Create Appointment — saved to tenant DB
-router.post('/create', verifyToken, resolveTenant, async (req, res) => {
+router.post('/create', verifyToken, requireTenant, async (req, res) => {
     try {
         const {
             doctorId, serviceId, serviceName, appointmentDate, appointmentTime, amount,
@@ -232,11 +228,16 @@ router.post('/create', verifyToken, resolveTenant, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Missing required fields (doctorId or date)' });
         }
 
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const { User, Appointment } = getModels(req);
         const user = await User.findById(userId);
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+        if (hospitalId && user.hospitalId && String(user.hospitalId) !== String(hospitalId)) {
+            return res.status(403).json({ success: false, message: 'Access denied: Hospital mismatch' });
+        }
 
         let doctorDoc = await Doctor.findOne({
+            hospitalId,
             $or: [
                 { _id: (doctorId.match(/^[0-9a-fA-F]{24}$/) ? doctorId : null) },
                 { userId: (doctorId.match(/^[0-9a-fA-F]{24}$/) ? doctorId : null) },
@@ -255,7 +256,6 @@ router.post('/create', verifyToken, resolveTenant, async (req, res) => {
         }
 
         // Determine appointment mode for this hospital
-        const hospitalId = req.hospitalId || req.user.hospitalId;
         const hospital = hospitalId ? await Hospital.findById(hospitalId).select('appointmentMode') : null;
         const isTokenMode = hospital?.appointmentMode === 'token';
 
@@ -359,7 +359,7 @@ router.post('/create', verifyToken, resolveTenant, async (req, res) => {
 });
 
 // Get My Appointments
-router.get('/my-appointments', verifyToken, resolveTenant, async (req, res) => {
+router.get('/my-appointments', verifyToken, requireTenant, async (req, res) => {
     try {
         const userId = req.user._id || req.user.userId;
         const { Appointment } = getModels(req);

@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const MasterAdmission = require('../models/admission.model');
 const MasterIPDWristband = require('../models/ipdWristband.model');
 const BedMaster = require('../models/bed.model');
@@ -32,7 +32,7 @@ const verifyAdmissionAccess = async (req, res, next) => {
                 perms.includes('ipd_view') ||
                 perms.includes('appointment_manage') ||
                 perms.includes('*')) {
-                await resolveTenant(req, res, next);
+                await requireTenant(req, res, next);
             } else {
                 return res.status(403).json({ success: false, message: 'Admission access required' });
             }
@@ -307,21 +307,22 @@ router.post('/', verifyAdmissionAccess, async (req, res) => {
         if (!bedId) return res.status(400).json({ success: false, message: 'bedId is required' });
 
         const hospitalId = req.hospitalId || req.user.hospitalId;
-        const Bed = req.tenantDb ? getTenantModels(req.tenantDb).Bed || BedMaster : BedMaster;
+        const Bed = req.tenantDb ? getTenantModels(req.tenantDb).Bed : BedMaster;
         const MasterUser = require('../models/user.model');
         const MasterDoctor = require('../models/doctor.model');
         const mongoose = require('mongoose');
 
-        // Resolve patientId (ObjectId or patient UID/MRN)
+        // Resolve patientId (ObjectId or patient UID/MRN) strictly scoped to hospital
         let resolvedPatientId = patientId;
         if (mongoose.Types.ObjectId.isValid(patientId)) {
             const ptUser = await MasterUser.findOne({
                 _id: patientId,
-                $or: [{ hospitalId }, { hospitalId: null }]
+                hospitalId
             });
             if (ptUser) resolvedPatientId = ptUser._id;
         } else {
             const ptUser = await MasterUser.findOne({
+                hospitalId,
                 $or: [
                     { patientId: String(patientId) },
                     { patientUid: String(patientId) },
@@ -336,23 +337,23 @@ router.post('/', verifyAdmissionAccess, async (req, res) => {
         let validatedDoctorId = undefined;
         if (doctorId) {
             if (mongoose.Types.ObjectId.isValid(doctorId)) {
-                // 1. Try finding in Doctor collection
+                // 1. Try finding in Doctor collection within hospital
                 const doctorDoc = await MasterDoctor.findOne({
                     _id: doctorId,
-                    $or: [{ hospitalId }, { hospitalId: null }]
+                    hospitalId
                 }) || await MasterDoctor.findOne({
                     userId: doctorId,
-                    $or: [{ hospitalId }, { hospitalId: null }]
-                }) || await MasterDoctor.findById(doctorId);
+                    hospitalId
+                });
 
                 if (doctorDoc) {
                     validatedDoctorId = doctorDoc.userId || doctorDoc._id;
                 } else {
-                    // 2. Try finding in User collection
+                    // 2. Try finding in User collection within hospital
                     const doctorUser = await MasterUser.findOne({
                         _id: doctorId,
-                        $or: [{ hospitalId }, { hospitalId: null }]
-                    }) || await MasterUser.findById(doctorId);
+                        hospitalId
+                    });
 
                     if (doctorUser) {
                         validatedDoctorId = doctorUser._id;
@@ -363,10 +364,10 @@ router.post('/', verifyAdmissionAccess, async (req, res) => {
             } else {
                 const docByName = await MasterDoctor.findOne({
                     name: String(doctorId),
-                    $or: [{ hospitalId }, { hospitalId: null }]
+                    hospitalId
                 }) || await MasterUser.findOne({
                     name: String(doctorId),
-                    $or: [{ hospitalId }, { hospitalId: null }]
+                    hospitalId
                 });
                 if (docByName) validatedDoctorId = docByName.userId || docByName._id;
             }
@@ -386,9 +387,8 @@ router.post('/', verifyAdmissionAccess, async (req, res) => {
             });
         }
 
-        // Fetch selected bed
-        const bedQuery = req.tenantDb ? { _id: bedId } : { _id: bedId, hospitalId };
-        const bed = await Bed.findOne(bedQuery) || await BedMaster.findOne({ _id: bedId });
+        // Fetch selected bed strictly from this hospital
+        const bed = await Bed.findOne({ _id: bedId, hospitalId });
         if (!bed) return res.status(404).json({ success: false, message: 'Selected bed not found in this hospital' });
         if (ward && bed.ward.toLowerCase() !== String(ward).toLowerCase()) {
             return res.status(400).json({ success: false, message: `Selected bed belongs to '${bed.ward}', not '${ward}'` });
@@ -855,16 +855,11 @@ router.get('/:id', verifyAdmissionAccess, async (req, res) => {
                 status: { $in: ['Admitted', 'ADMITTED', 'admitted'] }
             }).lean();
         } else if (mongoose.Types.ObjectId.isValid(id)) {
-            if (hospitalId) {
-                admission = await Admission.findOne({ _id: id, hospitalId }).lean();
-            }
+            admission = await Admission.findOne({ _id: id, hospitalId }).lean();
             if (!admission) {
-                admission = await Admission.findById(id).lean();
-            }
-            if (!admission) {
-                // Check if id is a patientId
+                // Check if id is a patientId within same hospital
                 admission = await Admission.findOne({
-                    ...(hospitalId ? { hospitalId } : {}),
+                    hospitalId,
                     patientId: id,
                     status: { $in: ['Admitted', 'ADMITTED', 'admitted'] }
                 }).lean();
@@ -877,31 +872,31 @@ router.get('/:id', verifyAdmissionAccess, async (req, res) => {
 
         const User = require('../models/user.model');
         const Appointment = require('../models/appointment.model');
-        const Bed = req.tenantDb ? getTenantModels(req.tenantDb).Bed || BedMaster : BedMaster;
+        const Bed = req.tenantDb ? getTenantModels(req.tenantDb).Bed : BedMaster;
 
         try {
             if (admission.patientId) {
-                admission.patientId = await User.findById(admission.patientId).select('name phone patientId mrn uhid gender dob age').lean() || admission.patientId;
+                admission.patientId = await User.findOne({ _id: admission.patientId, hospitalId }).select('name phone patientId mrn uhid gender dob age').lean() || admission.patientId;
             }
         } catch (err) {}
         try {
             if (admission.appointmentId) {
-                admission.appointmentId = await Appointment.findById(admission.appointmentId).select('doctorName department serviceName').lean() || admission.appointmentId;
+                admission.appointmentId = await Appointment.findOne({ _id: admission.appointmentId, hospitalId }).select('doctorName department serviceName').lean() || admission.appointmentId;
             }
         } catch (err) {}
         try {
             if (admission.doctorId) {
-                admission.doctorId = await User.findById(admission.doctorId).select('name phone email specialization department role').lean() || admission.doctorId;
+                admission.doctorId = await User.findOne({ _id: admission.doctorId, hospitalId }).select('name phone email specialization department role').lean() || admission.doctorId;
             }
         } catch (err) {}
         try {
             if (admission.admittedBy) {
-                admission.admittedBy = await User.findById(admission.admittedBy).select('name role specialization department').lean() || admission.admittedBy;
+                admission.admittedBy = await User.findOne({ _id: admission.admittedBy, hospitalId }).select('name role specialization department').lean() || admission.admittedBy;
             }
         } catch (err) {}
         try {
             if (admission.bedId) {
-                admission.bedId = await Bed.findById(admission.bedId).select('bedNumber ward bedType status').lean() || admission.bedId;
+                admission.bedId = await Bed.findOne({ _id: admission.bedId, hospitalId }).select('bedNumber ward bedType status').lean() || admission.bedId;
             }
         } catch (err) {}
 

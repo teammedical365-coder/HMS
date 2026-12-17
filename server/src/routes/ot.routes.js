@@ -7,7 +7,7 @@ const FacilityChargeMaster = require('../models/facilityCharge.model');
 const DoctorMaster = require('../models/doctor.model');
 const UserMaster = require('../models/user.model');
 const { getTenantModels } = require('../db/tenantModels');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 
 const getOTRoomModel = (req) => {
     if (req.tenantDb) return getTenantModels(req.tenantDb).OTRoom || OTRoomMaster;
@@ -269,7 +269,11 @@ const verifyAdminAccess = async (req, res, next) => {
                 'doctorassistant', 'assistant', 'physician', 'clinicalassistant'
             ];
             if (allowed.includes(roleName) || perms.includes('ot_manage') || perms.includes('doctor_access') || perms.includes('*')) {
-                await resolveTenant(req, res, next);
+                if (isPlatformAdminUser(req.user)) {
+                    await require('../middleware/tenantMiddleware').resolveTenant(req, res, next);
+                } else {
+                    await requireTenant(req, res, next);
+                }
             } else {
                 res.status(403).json({ success: false, message: 'Admin / OT access required for OT Dashboard' });
             }
@@ -292,7 +296,11 @@ const verifyDoctorOrAdminAccess = async (req, res, next) => {
                 'doctorassistant', 'assistant', 'physician', 'clinicalassistant'
             ];
             if (allowed.includes(roleName) || perms.includes('ot_manage') || perms.includes('doctor_access') || perms.includes('*')) {
-                await resolveTenant(req, res, next);
+                if (isPlatformAdminUser(req.user)) {
+                    await require('../middleware/tenantMiddleware').resolveTenant(req, res, next);
+                } else {
+                    await requireTenant(req, res, next);
+                }
             } else {
                 res.status(403).json({ success: false, message: 'Access denied' });
             }
@@ -405,7 +413,11 @@ const verifyRoomManageAccess = async (req, res, next) => {
             const perms = req.user._roleData?.permissions || [];
             const allowed = ['hospitaladmin', 'centraladmin', 'superadmin', 'admin'];
             if (allowed.includes(roleName) || perms.includes('*')) {
-                await resolveTenant(req, res, next);
+                if (isPlatformAdminUser(req.user)) {
+                    await require('../middleware/tenantMiddleware').resolveTenant(req, res, next);
+                } else {
+                    await requireTenant(req, res, next);
+                }
             } else {
                 res.status(403).json({ success: false, message: 'Only Hospital Admin can add or configure OT Rooms' });
             }
@@ -1232,14 +1244,15 @@ router.post('/surgery-plans', verifyDoctorOrAdminAccess, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Missing required fields (patientId, surgeonId, surgery, preferredDate, preferredTime)' });
         }
 
-        // Try resolving appointment details if appointmentId is present
+        // Try resolving appointment details if appointmentId is present (scoped to hospital)
         let foundAppointment = null;
         if (appointmentId && require('mongoose').Types.ObjectId.isValid(appointmentId)) {
             try {
                 const MasterAppt = require('../models/appointment.model');
                 const TenantAppt = req.tenantDb ? getTenantModels(req.tenantDb).Appointment : null;
-                if (TenantAppt) foundAppointment = await TenantAppt.findById(appointmentId).lean();
-                if (!foundAppointment) foundAppointment = await MasterAppt.findById(appointmentId).lean();
+                const apptScope = hospitalId ? { _id: appointmentId, hospitalId } : { _id: appointmentId };
+                if (TenantAppt) foundAppointment = await TenantAppt.findOne(apptScope).lean();
+                if (!foundAppointment) foundAppointment = await MasterAppt.findOne(apptScope).lean();
             } catch (apptErr) {
                 console.warn('Appointment lookup warning in create surgery plan:', apptErr);
             }
@@ -1256,6 +1269,7 @@ router.post('/surgery-plans', verifyDoctorOrAdminAccess, async (req, res) => {
         if (!require('mongoose').Types.ObjectId.isValid(resolvedPatientId)) {
             const MasterUser = require('../models/user.model');
             const foundUser = await MasterUser.findOne({
+                ...(hospitalId ? { hospitalId } : {}),
                 $or: [
                     { patientId: String(patientId) },
                     { patientUid: String(patientId) },
@@ -1308,7 +1322,7 @@ router.post('/surgery-plans', verifyDoctorOrAdminAccess, async (req, res) => {
         if (referralId && !finalReferringDoctorId) {
             try {
                 const Referral = require('../models/referral.model');
-                const ref = await Referral.findById(referralId).lean();
+                const ref = await Referral.findOne({ _id: referralId, ...(hospitalId ? { hospitalId } : {}) }).lean();
                 if (ref) finalReferringDoctorId = ref.referringDoctorId;
             } catch (refE) { /* non-fatal */ }
         }
@@ -1354,10 +1368,13 @@ router.post('/surgery-plans', verifyDoctorOrAdminAccess, async (req, res) => {
         if (referralId) {
             try {
                 const Referral = require('../models/referral.model');
-                await Referral.findByIdAndUpdate(referralId, {
-                    status: 'SURGERY_PLANNED',
-                    surgeryPlanId: plan._id
-                });
+                await Referral.findOneAndUpdate(
+                    { _id: referralId, ...(hospitalId ? { hospitalId } : {}) },
+                    {
+                        status: 'SURGERY_PLANNED',
+                        surgeryPlanId: plan._id
+                    }
+                );
             } catch (refErr) {
                 console.error('Error updating referral status:', refErr);
             }
@@ -1444,11 +1461,14 @@ router.get('/surgery-plans/planned', verifyDoctorOrAdminAccess, async (req, res)
 router.get('/surgery-plans/surgeon/my', verifyDoctorOrAdminAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId && !isPlatformAdminUser(req.user)) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const doctorUserId = req.user._id;
         const SurgeryPlan = getSurgeryPlanModel(req);
 
         const Doctor = require('../models/doctor.model');
-        const doctorProfile = await Doctor.findOne({ userId: doctorUserId }).lean();
+        const doctorProfile = await Doctor.findOne({ userId: doctorUserId, ...(hospitalId ? { hospitalId } : {}) }).lean();
 
         const orConditions = [
             { surgeonId: doctorUserId },
@@ -1458,14 +1478,17 @@ router.get('/surgery-plans/surgeon/my', verifyDoctorOrAdminAccess, async (req, r
             orConditions.push({ surgeonId: doctorProfile._id });
         }
 
+        const hospMatch = hospitalId ? buildHospitalMatchQuery(hospitalId, Boolean(req.tenantDb)) : {};
         let rawPlans = await SurgeryPlan.find({
+            ...hospMatch,
             $or: orConditions
         })
             .sort({ createdAt: -1 })
             .lean();
 
         if (rawPlans.length === 0 && req.tenantDb) {
-            const masterPlans = await SurgeryPlanMaster.find({ $or: orConditions }).sort({ createdAt: -1 }).lean();
+            const masterHospMatch = hospitalId ? buildHospitalMatchQuery(hospitalId, false) : {};
+            const masterPlans = await SurgeryPlanMaster.find({ ...masterHospMatch, $or: orConditions }).sort({ createdAt: -1 }).lean();
             if (masterPlans.length > 0) rawPlans = masterPlans;
         }
 
@@ -1482,6 +1505,9 @@ router.get('/surgery-plans/patient/:patientId', verifyDoctorOrAdminAccess, async
     try {
         const { patientId } = req.params;
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId && !isPlatformAdminUser(req.user)) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const SurgeryPlan = getSurgeryPlanModel(req);
 
         const ptConditions = [{ patientId }];
@@ -1489,17 +1515,20 @@ router.get('/surgery-plans/patient/:patientId', verifyDoctorOrAdminAccess, async
             ptConditions.push({ patientId: new (require('mongoose')).Types.ObjectId(patientId) });
         }
 
-        const query = { $or: ptConditions };
-        if (hospitalId && !req.tenantDb) {
-            query.hospitalId = hospitalId;
-        }
+        const query = {
+            ...(hospitalId ? buildHospitalMatchQuery(hospitalId, Boolean(req.tenantDb)) : {}),
+            $or: ptConditions
+        };
 
         let rawPlans = await SurgeryPlan.find(query)
             .sort({ createdAt: -1 })
             .lean();
 
         if (rawPlans.length === 0 && req.tenantDb) {
-            const masterPlans = await SurgeryPlanMaster.find({ $or: ptConditions }).sort({ createdAt: -1 }).lean();
+            const masterPlans = await SurgeryPlanMaster.find({
+                ...(hospitalId ? buildHospitalMatchQuery(hospitalId, false) : {}),
+                $or: ptConditions
+            }).sort({ createdAt: -1 }).lean();
             if (masterPlans.length > 0) rawPlans = masterPlans;
         }
 
@@ -1515,17 +1544,16 @@ router.get('/surgery-plans/patient/:patientId', verifyDoctorOrAdminAccess, async
 router.get('/surgery-plans/scheduled', verifyAdminAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user?.hospitalId;
+        if (!hospitalId && !isPlatformAdminUser(req.user)) {
+            return res.status(403).json({ success: false, message: 'Hospital context required' });
+        }
         const SurgeryPlan = getSurgeryPlanModel(req);
         const { date } = req.query;
 
         const activeStatuses = ['SCHEDULED', 'ADMITTED', 'PRE_OP', 'READY_FOR_OT', 'IN_OT', 'SURGERY_COMPLETED', 'POST_OP', 'COMPLETED', 'CANCELLED'];
         let query = { status: { $in: activeStatuses } };
-        if (hospitalId && !req.tenantDb) {
-            query.$or = [
-                { hospitalId },
-                { hospitalId: hospitalId.toString() },
-                ...(require('mongoose').Types.ObjectId.isValid(hospitalId) ? [{ hospitalId: new (require('mongoose')).Types.ObjectId(hospitalId) }] : [])
-            ];
+        if (hospitalId) {
+            Object.assign(query, buildHospitalMatchQuery(hospitalId, Boolean(req.tenantDb)));
         }
         if (date) {
             const startDate = new Date(date);
@@ -1716,16 +1744,17 @@ const checkConflict = async (SurgeryPlan, hospitalId, otRoomId, surgeonId, anest
 const releaseOTRoomIfIdle = async (req, otRoomId) => {
     if (!otRoomId) return;
     try {
+        const hospitalId = req.hospitalId || req.user?.hospitalId || null;
         const OTRoom = getOTRoomModel(req);
         const SurgeryPlan = getSurgeryPlanModel(req);
-        const stillInOt = await SurgeryPlan.findOne({ otRoomId, status: 'IN_OT' }).lean();
+        const stillInOt = await SurgeryPlan.findOne({ otRoomId, status: 'IN_OT', ...(hospitalId ? { hospitalId } : {}) }).lean();
         if (!stillInOt) {
-            const room = await OTRoom.findById(otRoomId);
+            const room = await OTRoom.findOne({ _id: otRoomId, ...(hospitalId ? { hospitalId } : {}) });
             if (room && !['Maintenance', 'Unavailable'].includes(room.status)) {
                 room.status = 'Available';
                 await room.save();
                 if (req.tenantDb && OTRoom !== OTRoomMaster) {
-                    await OTRoomMaster.findByIdAndUpdate(otRoomId, { $set: { status: 'Available' } }).catch(() => {});
+                    await OTRoomMaster.findOneAndUpdate({ _id: otRoomId, ...(hospitalId ? { hospitalId } : {}) }, { $set: { status: 'Available' } }).catch(() => {});
                 }
             }
         }

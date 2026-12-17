@@ -4,24 +4,30 @@ const UserMaster = require('../models/user.model');
 const { getTenantModels } = require('../db/tenantModels');
 
 const getVialModel = (req) => {
-    if (req.tenantDb) return getTenantModels(req.tenantDb).Vial || VialMaster;
+    if (req.tenantDb) {
+        const { Vial } = getTenantModels(req.tenantDb);
+        if (!Vial) throw new Error('Tenant Vial model unavailable');
+        return Vial;
+    }
     return VialMaster;
 };
 
 /**
  * Robust patient lookup: Checks Master DB (where patients are registered)
- * with fallback to tenant DB if configured.
+ * with fallback to tenant DB if configured, scoped to hospital when present.
  */
 const findPatient = async (patientId, req) => {
     if (!patientId || !mongoose.Types.ObjectId.isValid(patientId)) return null;
-    let patient = await UserMaster.findById(patientId)
+    const hospId = req?.hospitalId || req?.user?.hospitalId || null;
+    const filter = hospId ? { _id: patientId, hospitalId: hospId } : { _id: patientId };
+    let patient = await UserMaster.findOne(filter)
         .select('_id name hospitalId role patientId mrn phone gender dob age avatar')
         .lean();
     if (!patient && req?.tenantDb) {
         try {
             const TenantUser = getTenantModels(req.tenantDb).User;
             if (TenantUser) {
-                patient = await TenantUser.findById(patientId)
+                patient = await TenantUser.findOne(filter)
                     .select('_id name hospitalId role patientId mrn phone gender dob age avatar')
                     .lean();
             }
@@ -39,18 +45,20 @@ const populateVialPatient = async (vials, req) => {
     if (!vials) return vials;
     const isArray = Array.isArray(vials);
     const list = isArray ? vials : [vials];
+    const hospId = req?.hospitalId || req?.user?.hospitalId || null;
 
     await Promise.all(list.map(async (item) => {
         if (item && item.patientId) {
             const rawP = typeof item.patientId === 'object' && item.patientId._id ? item.patientId._id : item.patientId;
-            let p = await UserMaster.findById(rawP)
+            const filter = hospId ? { _id: rawP, hospitalId: hospId } : { _id: rawP };
+            let p = await UserMaster.findOne(filter)
                 .select('_id name patientId mrn phone gender dob age avatar')
                 .lean();
             if (!p && req?.tenantDb) {
                 try {
                     const TenantUser = getTenantModels(req.tenantDb).User;
                     if (TenantUser) {
-                        p = await TenantUser.findById(rawP)
+                        p = await TenantUser.findOne(filter)
                             .select('_id name patientId mrn phone gender dob age avatar')
                             .lean();
                     }
@@ -237,9 +245,13 @@ exports.getVials = async (req, res) => {
 
         const hId = mongoose.Types.ObjectId.isValid(hospitalId) ? new mongoose.Types.ObjectId(hospitalId) : hospitalId;
         const query = {
-            $or: [
-                { hospitalId: hId },
-                { hospitalId: String(hospitalId) }
+            $and: [
+                {
+                    $or: [
+                        { hospitalId: hId },
+                        { hospitalId: String(hospitalId) }
+                    ]
+                }
             ]
         };
 
@@ -284,7 +296,7 @@ exports.getVials = async (req, res) => {
 
             const matchingPatients = await UserMaster.find({
                 $and: [
-                    { $or: [{ hospitalId }, { hospitalId: null }, { hospitalId: { $exists: false } }] },
+                    { hospitalId: { $in: [hId, String(hospitalId)] } },
                     {
                         $or: [
                             { role: { $in: patientRoleIds } },
@@ -305,12 +317,14 @@ exports.getVials = async (req, res) => {
 
             const matchedPatientIds = matchingPatients.map(p => p._id);
 
-            query.$or = [
-                { vialId: regexSearch },
-                { description: regexSearch },
-                { 'currentLocation.storageUnit': regexSearch },
-                { patientId: { $in: matchedPatientIds } }
-            ];
+            query.$and.push({
+                $or: [
+                    { vialId: regexSearch },
+                    { description: regexSearch },
+                    { 'currentLocation.storageUnit': regexSearch },
+                    { patientId: { $in: matchedPatientIds } }
+                ]
+            });
         }
 
         let [vials, totalRecords] = await Promise.all([
@@ -466,6 +480,9 @@ exports.getPatientVials = async (req, res) => {
 exports.getVialById = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -504,6 +521,9 @@ exports.getVialById = async (req, res) => {
 exports.updateVial = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -570,6 +590,9 @@ exports.updateVial = async (req, res) => {
 exports.storeVial = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -643,6 +666,9 @@ exports.storeVial = async (req, res) => {
 exports.moveVial = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -719,6 +745,9 @@ exports.moveVial = async (req, res) => {
 exports.retrieveVial = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -789,6 +818,9 @@ exports.retrieveVial = async (req, res) => {
 exports.returnVial = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -862,6 +894,9 @@ exports.returnVial = async (req, res) => {
 exports.discardVial = async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required' });
+        }
         const { id } = req.params;
 
         if (!mongoose.Types.ObjectId.isValid(id)) {

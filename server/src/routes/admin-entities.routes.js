@@ -30,10 +30,22 @@ function getHospitalFilter(req) {
 }
 
 function getHospitalId(req) {
-  const role = req.user ? req.user.role : null;
+  const role = (req.user?._roleData?.name || String(req.user?.role || '')).toLowerCase().replace(/[\s_-]+/g, '');
   const isCentral = role === 'centraladmin' || role === 'superadmin';
   if (isCentral) return req.body.hospitalId || null;
   return (req.user && req.user.hospitalId) || null;
+}
+
+function isCentralUser(req) {
+  const role = (req.user?._roleData?.name || String(req.user?.role || '')).toLowerCase().replace(/[\s_-]+/g, '');
+  return role === 'centraladmin' || role === 'superadmin';
+}
+
+function ownsHospitalRecord(req, doc) {
+  if (isCentralUser(req)) return true;
+  const userHid = req.user?.hospitalId ? String(req.user.hospitalId) : null;
+  const docHid = doc?.hospitalId ? String(doc.hospitalId) : null;
+  return Boolean(userHid && docHid && userHid === docHid);
 }
 
 // Create doctor
@@ -265,11 +277,9 @@ router.put('/doctors/:id', verifyAdminOrSuperAdmin, async (req, res) => {
       }
     }
 
-    // Hospital isolation check for hospitaladmin
-    if (req.user.role === 'hospitaladmin' && req.user.hospitalId && doctor.hospitalId) {
-      if (String(doctor.hospitalId) !== String(req.user.hospitalId)) {
-        return res.status(403).json({ success: false, message: 'Unauthorized: Cannot update doctors from another hospital' });
-      }
+    // Hospital isolation check for non-central admins
+    if (!ownsHospitalRecord(req, doctor)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot update doctors from another hospital' });
     }
 
     // Validate experience (realistic limit 0-70 years)
@@ -384,10 +394,16 @@ router.delete('/doctors/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!doctor) {
       return res.status(404).json({ success: false, message: 'Doctor not found' });
     }
+    if (!ownsHospitalRecord(req, doctor)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot delete doctors from another hospital' });
+    }
 
-    // Optionally delete associated user
+    // Optionally delete associated user (scoped to hospital)
     if (doctor.userId) {
-      await User.findByIdAndDelete(doctor.userId);
+      await User.findOneAndDelete({
+        _id: doctor.userId,
+        ...(doctor.hospitalId ? { hospitalId: doctor.hospitalId } : {})
+      });
     }
 
     await Doctor.findByIdAndDelete(req.params.id);
@@ -531,8 +547,12 @@ router.put('/labs/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!lab) {
       return res.status(404).json({ success: false, message: 'Lab not found' });
     }
+    if (!ownsHospitalRecord(req, lab)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot update labs from another hospital' });
+    }
 
-    Object.assign(lab, req.body);
+    const { hospitalId: _ignoredHosp, ...safeUpdates } = req.body || {};
+    Object.assign(lab, safeUpdates);
     await lab.save();
     res.json({ success: true, message: 'Lab updated successfully', lab });
   } catch (error) {
@@ -547,10 +567,16 @@ router.delete('/labs/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!lab) {
       return res.status(404).json({ success: false, message: 'Lab not found' });
     }
+    if (!ownsHospitalRecord(req, lab)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot delete labs from another hospital' });
+    }
 
-    // Delete associated user account
+    // Delete associated user account (scoped to hospital)
     if (lab.email) {
-      await User.findOneAndDelete({ email: lab.email });
+      await User.findOneAndDelete({
+        email: lab.email,
+        ...(lab.hospitalId ? { hospitalId: lab.hospitalId } : {})
+      });
     }
 
     await Lab.findByIdAndDelete(req.params.id);
@@ -693,8 +719,12 @@ router.put('/pharmacies/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!pharmacy) {
       return res.status(404).json({ success: false, message: 'Pharmacy not found' });
     }
+    if (!ownsHospitalRecord(req, pharmacy)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot update pharmacies from another hospital' });
+    }
 
-    Object.assign(pharmacy, req.body);
+    const { hospitalId: _ignoredHosp, ...safeUpdates } = req.body || {};
+    Object.assign(pharmacy, safeUpdates);
     await pharmacy.save();
     res.json({ success: true, message: 'Pharmacy updated successfully', pharmacy });
   } catch (error) {
@@ -709,10 +739,16 @@ router.delete('/pharmacies/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!pharmacy) {
       return res.status(404).json({ success: false, message: 'Pharmacy not found' });
     }
+    if (!ownsHospitalRecord(req, pharmacy)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot delete pharmacies from another hospital' });
+    }
 
-    // Delete associated user account
+    // Delete associated user account (scoped to hospital)
     if (pharmacy.email) {
-      await User.findOneAndDelete({ email: pharmacy.email });
+      await User.findOneAndDelete({
+        email: pharmacy.email,
+        ...(pharmacy.hospitalId ? { hospitalId: pharmacy.hospitalId } : {})
+      });
     }
 
     await Pharmacy.findByIdAndDelete(req.params.id);
@@ -854,8 +890,12 @@ router.put('/receptions/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!reception) {
       return res.status(404).json({ success: false, message: 'Reception not found' });
     }
+    if (!ownsHospitalRecord(req, reception)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot update receptions from another hospital' });
+    }
 
-    Object.assign(reception, req.body);
+    const { hospitalId: _ignoredHosp, ...safeUpdates } = req.body || {};
+    Object.assign(reception, safeUpdates);
     await reception.save();
     res.json({ success: true, message: 'Reception updated successfully', reception });
   } catch (error) {
@@ -870,10 +910,16 @@ router.delete('/receptions/:id', verifyAdminOrSuperAdmin, async (req, res) => {
     if (!reception) {
       return res.status(404).json({ success: false, message: 'Reception not found' });
     }
+    if (!ownsHospitalRecord(req, reception)) {
+      return res.status(403).json({ success: false, message: 'Unauthorized: Cannot delete receptions from another hospital' });
+    }
 
-    // Delete associated user account
+    // Delete associated user account (scoped to hospital)
     if (reception.email) {
-      await User.findOneAndDelete({ email: reception.email });
+      await User.findOneAndDelete({
+        email: reception.email,
+        ...(reception.hospitalId ? { hospitalId: reception.hospitalId } : {})
+      });
     }
 
     await Reception.findByIdAndDelete(req.params.id);

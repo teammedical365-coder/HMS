@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const { getTenantModels } = require('../db/tenantModels');
 
 // Fallback Master Models if tenantDb is not set
@@ -288,8 +288,8 @@ const generateMARRecordsForOrder = async (order, models, targetDate = new Date()
     }
 };
 
-// Helper: safely resolve admissionId and/or patientId from param
-const resolveAdmissionAndPatient = async (paramId, Admission) => {
+// Helper: safely resolve admissionId and/or patientId from param (hospital-scoped when provided)
+const resolveAdmissionAndPatient = async (paramId, Admission, hospitalId = null) => {
     if (!paramId) return { admissionId: null, patientId: null };
     const str = String(paramId).trim();
     if (str.startsWith('order-pat-')) {
@@ -299,7 +299,7 @@ const resolveAdmissionAndPatient = async (paramId, Admission) => {
     if (mongoose.Types.ObjectId.isValid(str)) {
         if (Admission) {
             try {
-                const adm = await Admission.findById(str).lean();
+                const adm = await Admission.findOne({ _id: str, ...(hospitalId ? { hospitalId } : {}) }).lean();
                 if (adm) {
                     return { admissionId: adm._id, patientId: adm.patientId };
                 }
@@ -322,7 +322,7 @@ const ensureMARForAdmission = async (admissionId, hospitalId, models) => {
         let validAdmissionId = null;
 
         if (admissionId) {
-            const resolved = await resolveAdmissionAndPatient(admissionId, Admission);
+            const resolved = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
             validAdmissionId = resolved.admissionId;
             patientRefId = resolved.patientId;
         }
@@ -359,7 +359,7 @@ const ensureMARForAdmission = async (admissionId, hospitalId, models) => {
 // ============================================================================
 
 // POST /api/ipd-clinical/orders — Create Inpatient Clinical Order (Doctor only)
-router.post('/orders', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.post('/orders', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         if (!hospitalId) return res.status(403).json({ success: false, message: 'Hospital context required' });
@@ -391,18 +391,19 @@ router.post('/orders', verifyToken, resolveTenant, requireDoctorAccess, async (r
         let patientUser = null;
 
         if (mongoose.Types.ObjectId.isValid(patientId)) {
-            patientUser = await MasterUser.findOne({ _id: patientId, $or: [{ hospitalId }, { hospitalId: null }] });
+            patientUser = await MasterUser.findOne({ _id: patientId, hospitalId });
             if (!patientUser && req.tenantDb) {
                 try {
-                    patientUser = await req.tenantDb.collection('patients').findOne({ _id: new mongoose.Types.ObjectId(patientId) });
+                    patientUser = await req.tenantDb.collection('patients').findOne({ _id: new mongoose.Types.ObjectId(patientId), hospitalId });
                 } catch {}
             }
             if (patientUser) resolvedPatientId = patientUser._id;
         }
 
         if (!resolvedPatientId) {
-            // Search by patient identifier / MRN / UID / phone
+            // Search by patient identifier / MRN / UID / phone within this hospital
             patientUser = await MasterUser.findOne({
+                hospitalId,
                 $or: [
                     { patientId: String(patientId) },
                     { patientUid: String(patientId) },
@@ -413,6 +414,7 @@ router.post('/orders', verifyToken, resolveTenant, requireDoctorAccess, async (r
             if (!patientUser && req.tenantDb) {
                 try {
                     patientUser = await req.tenantDb.collection('patients').findOne({
+                        hospitalId,
                         $or: [
                             { patientId: String(patientId) },
                             { patientUid: String(patientId) },
@@ -432,7 +434,7 @@ router.post('/orders', verifyToken, resolveTenant, requireDoctorAccess, async (r
         // Determine ordering doctor upfront (use authenticated user if doctor, or override if admin)
         let orderingDoctorId = req.user._id || req.user.userId;
         if (overrideDoctorId && mongoose.Types.ObjectId.isValid(overrideDoctorId)) {
-            const docUser = await (User || MasterUser).findOne({ _id: overrideDoctorId, $or: [{ hospitalId }, { hospitalId: null }] });
+            const docUser = await (User || MasterUser).findOne({ _id: overrideDoctorId, hospitalId });
             if (docUser) orderingDoctorId = docUser._id;
         }
 
@@ -541,13 +543,13 @@ router.post('/orders', verifyToken, resolveTenant, requireDoctorAccess, async (r
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/orders — Get all orders for an admission
-router.get('/admissions/:admissionId/orders', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/orders', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
 
         const { InpatientOrder, Admission, User } = getModels(req);
-        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission);
+        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
 
         if (!validAdmId && !validPtId && !mongoose.Types.ObjectId.isValid(admissionId)) {
             return res.status(400).json({ success: false, message: 'Invalid admissionId format' });
@@ -582,7 +584,7 @@ router.get('/admissions/:admissionId/orders', verifyToken, resolveTenant, requir
 });
 
 // GET /api/ipd-clinical/patients/:patientId/orders — Get all inpatient orders for a patient
-router.get('/patients/:patientId/orders', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/patients/:patientId/orders', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { patientId } = req.params;
@@ -628,7 +630,7 @@ router.get('/patients/:patientId/orders', verifyToken, resolveTenant, requireNur
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/orders/active — Get only active orders
-router.get('/admissions/:admissionId/orders/active', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/orders/active', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -656,7 +658,7 @@ router.get('/admissions/:admissionId/orders/active', verifyToken, resolveTenant,
 });
 
 // PATCH /api/ipd-clinical/orders/:orderId — Update or cancel order (Doctor/Admin only)
-router.patch('/orders/:orderId', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.patch('/orders/:orderId', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { orderId } = req.params;
@@ -706,7 +708,7 @@ router.patch('/orders/:orderId', verifyToken, resolveTenant, requireDoctorAccess
 // ============================================================================
 
 // POST /api/ipd-clinical/mar — Schedule/Create a MAR record (with duplicate slot guard)
-router.post('/mar', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.post('/mar', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { orderId, admissionId, scheduledTime, scheduledDateKey, scheduledSlot, notes } = req.body;
@@ -774,14 +776,14 @@ router.post('/mar', verifyToken, resolveTenant, requireNurseOrDoctorAccess, asyn
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/mar — Get MAR records for an admission
-router.get('/admissions/:admissionId/mar', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/mar', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
         const { status, date } = req.query;
 
         const { MARRecord, InpatientOrder, Admission, User } = getModels(req);
-        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission);
+        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
 
         if (!validAdmId && !validPtId && !mongoose.Types.ObjectId.isValid(admissionId)) {
             return res.status(400).json({ success: false, message: 'Invalid admissionId format' });
@@ -813,7 +815,7 @@ router.get('/admissions/:admissionId/mar', verifyToken, resolveTenant, requireNu
 
         for (let m of marRecords) {
             if (m.orderId) {
-                const ord = await InpatientOrder.findById(m.orderId).select('medicineName dosageValue dosageUnit route frequency instructions status doctorId startDate endDate duration').lean();
+                const ord = await InpatientOrder.findOne({ _id: m.orderId, hospitalId }).select('medicineName dosageValue dosageUnit route frequency instructions status doctorId startDate endDate duration').lean();
                 if (ord) {
                     enrichOrderVirtuals(ord);
                     if (ord.doctorId) {
@@ -834,13 +836,13 @@ router.get('/admissions/:admissionId/mar', verifyToken, resolveTenant, requireNu
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/mar/due — Get due/pending MAR records
-router.get('/admissions/:admissionId/mar/due', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/mar/due', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
 
         const { MARRecord, InpatientOrder, Admission, User } = getModels(req);
-        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission);
+        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
 
         if (!validAdmId && !validPtId && !mongoose.Types.ObjectId.isValid(admissionId)) {
             return res.status(400).json({ success: false, message: 'Invalid admissionId format' });
@@ -860,7 +862,7 @@ router.get('/admissions/:admissionId/mar/due', verifyToken, resolveTenant, requi
 
         for (let m of marRecords) {
             if (m.orderId) {
-                const ord = await InpatientOrder.findById(m.orderId).select('medicineName dosageValue dosageUnit route frequency instructions status doctorId startDate endDate duration').lean();
+                const ord = await InpatientOrder.findOne({ _id: m.orderId, hospitalId }).select('medicineName dosageValue dosageUnit route frequency instructions status doctorId startDate endDate duration').lean();
                 if (ord) {
                     enrichOrderVirtuals(ord);
                     if (ord.doctorId) {
@@ -882,7 +884,7 @@ router.get('/admissions/:admissionId/mar/due', verifyToken, resolveTenant, requi
 
 // PATCH /api/ipd-clinical/mar/:marId — Record medication administration (Given/Held/Refused/Missed/Not Given)
 // Enforces nursing authorization and immutable audit trail if correcting a completed administration.
-router.patch('/mar/:marId', verifyToken, resolveTenant, requireNursingAdministerAccess, async (req, res) => {
+router.patch('/mar/:marId', verifyToken, requireTenant, requireNursingAdministerAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { marId } = req.params;
@@ -1033,7 +1035,7 @@ router.patch('/mar/:marId', verifyToken, resolveTenant, requireNursingAdminister
 // ============================================================================
 
 // POST /api/ipd-clinical/admissions/:admissionId/vitals — Record vitals (Nurse only)
-router.post('/admissions/:admissionId/vitals', verifyToken, resolveTenant, requireNurseOnlyVitalsAccess, async (req, res) => {
+router.post('/admissions/:admissionId/vitals', verifyToken, requireTenant, requireNurseOnlyVitalsAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -1150,13 +1152,13 @@ router.post('/admissions/:admissionId/vitals', verifyToken, resolveTenant, requi
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/vitals — Get vitals history
-router.get('/admissions/:admissionId/vitals', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/vitals', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
 
         const { IPDVitals, Admission, User } = getModels(req);
-        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission);
+        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
 
         if (!validAdmId && !validPtId && !mongoose.Types.ObjectId.isValid(admissionId)) {
             return res.status(400).json({ success: false, message: 'Invalid admissionId format' });
@@ -1197,7 +1199,7 @@ router.get('/admissions/:admissionId/vitals', verifyToken, resolveTenant, requir
 });
 
 // PATCH /api/ipd-clinical/admissions/:admissionId/vitals/:vitalsId — Edit remark/observation on an existing vitals row (Nurse only)
-router.patch('/admissions/:admissionId/vitals/:vitalsId', verifyToken, resolveTenant, requireNurseOnlyVitalsAccess, async (req, res) => {
+router.patch('/admissions/:admissionId/vitals/:vitalsId', verifyToken, requireTenant, requireNurseOnlyVitalsAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, vitalsId } = req.params;
@@ -1208,7 +1210,7 @@ router.patch('/admissions/:admissionId/vitals/:vitalsId', verifyToken, resolveTe
         }
 
         const { IPDVitals, Admission } = getModels(req);
-        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission);
+        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
 
         const vitalsDoc = await IPDVitals.findOne({ _id: vitalsId, hospitalId });
         if (!vitalsDoc) {
@@ -1260,13 +1262,13 @@ router.patch('/admissions/:admissionId/vitals/:vitalsId', verifyToken, resolveTe
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/vitals/latest — Get latest single vitals snapshot
-router.get('/admissions/:admissionId/vitals/latest', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/vitals/latest', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
 
         const { IPDVitals, Admission, User } = getModels(req);
-        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission);
+        const { admissionId: validAdmId, patientId: validPtId } = await resolveAdmissionAndPatient(admissionId, Admission, hospitalId);
 
         if (!validAdmId && !validPtId && !mongoose.Types.ObjectId.isValid(admissionId)) {
             return res.status(400).json({ success: false, message: 'Invalid admissionId format' });
@@ -1295,7 +1297,7 @@ router.get('/admissions/:admissionId/vitals/latest', verifyToken, resolveTenant,
 });
 
 // POST /api/ipd-clinical/admissions/:admissionId/discharge-order — Doctor Clinical Discharge Order
-router.post('/admissions/:admissionId/discharge-order', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/discharge-order', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -1380,7 +1382,7 @@ router.post('/admissions/:admissionId/discharge-order', verifyToken, resolveTena
 // ============================================================================
 
 // POST /api/ipd-clinical/admissions/:admissionId/orders/:orderId/acknowledge — Nurse acknowledges order
-router.post('/admissions/:admissionId/orders/:orderId/acknowledge', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/orders/:orderId/acknowledge', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, orderId } = req.params;
@@ -1447,7 +1449,7 @@ router.post('/admissions/:admissionId/orders/:orderId/acknowledge', verifyToken,
 });
 
 // POST /api/ipd-clinical/admissions/:admissionId/orders/:orderId/clarification — Nurse requests clarification
-router.post('/admissions/:admissionId/orders/:orderId/clarification', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/orders/:orderId/clarification', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, orderId } = req.params;
@@ -1521,7 +1523,7 @@ router.post('/admissions/:admissionId/orders/:orderId/clarification', verifyToke
 });
 
 // POST /api/ipd-clinical/admissions/:admissionId/orders/:orderId/clarification-response — Doctor responds
-router.post('/admissions/:admissionId/orders/:orderId/clarification-response', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/orders/:orderId/clarification-response', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, orderId } = req.params;
@@ -1598,7 +1600,7 @@ router.post('/admissions/:admissionId/orders/:orderId/clarification-response', v
 });
 
 // GET /api/ipd-clinical/clarifications/inbox — Inbox for doctors/nurses to view all active & pending clarifications
-router.get('/clarifications/inbox', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/clarifications/inbox', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { status = 'OPEN', admissionId } = req.query;
@@ -1667,7 +1669,7 @@ router.get('/clarifications/inbox', verifyToken, resolveTenant, requireNurseOrDo
 // ============================================================================
 
 // POST /api/ipd-clinical/admissions/:admissionId/discharge-summary — Doctor creates/updates Discharge Summary
-router.post('/admissions/:admissionId/discharge-summary', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/discharge-summary', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -1801,7 +1803,7 @@ router.post('/admissions/:admissionId/discharge-summary', verifyToken, resolveTe
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/discharge-summary — Fetch structured discharge summary + complete patient clinical summary
-router.get('/admissions/:admissionId/discharge-summary', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/discharge-summary', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -1912,7 +1914,7 @@ const deriveCommunicationSenderRole = (req, requestedRole) => {
 };
 
 // GET /api/ipd-clinical/admissions/:admissionId/clinical-notes
-router.get('/admissions/:admissionId/clinical-notes', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/clinical-notes', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2187,11 +2189,11 @@ const saveInpatientClinicalNoteHandler = async (req, res) => {
     }
 };
 
-router.post('/admissions/:admissionId/clinical-notes', verifyToken, resolveTenant, requireNurseOrDoctorAccess, saveInpatientClinicalNoteHandler);
-router.put('/admissions/:admissionId/clinical-notes', verifyToken, resolveTenant, requireNurseOrDoctorAccess, saveInpatientClinicalNoteHandler);
+router.post('/admissions/:admissionId/clinical-notes', verifyToken, requireTenant, requireNurseOrDoctorAccess, saveInpatientClinicalNoteHandler);
+router.put('/admissions/:admissionId/clinical-notes', verifyToken, requireTenant, requireNurseOrDoctorAccess, saveInpatientClinicalNoteHandler);
 
 // GET /api/ipd-clinical/admissions/:admissionId/handwriting
-router.get('/admissions/:admissionId/handwriting', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/handwriting', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2209,7 +2211,7 @@ router.get('/admissions/:admissionId/handwriting', verifyToken, resolveTenant, r
 });
 
 // PUT /api/ipd-clinical/admissions/:admissionId/handwriting
-router.put('/admissions/:admissionId/handwriting', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.put('/admissions/:admissionId/handwriting', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2252,7 +2254,7 @@ router.put('/admissions/:admissionId/handwriting', verifyToken, resolveTenant, r
 });
 
 // GET /api/ipd-clinical/admissions/:admissionId/communication — Patient & Nurse interaction notes timeline
-router.get('/admissions/:admissionId/communication', verifyToken, resolveTenant, requirePatientOrClinicalAccess, async (req, res) => {
+router.get('/admissions/:admissionId/communication', verifyToken, requireTenant, requirePatientOrClinicalAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2286,7 +2288,7 @@ router.get('/admissions/:admissionId/communication', verifyToken, resolveTenant,
 });
 
 // POST /api/ipd-clinical/admissions/:admissionId/communication — Add communication entry
-router.post('/admissions/:admissionId/communication', verifyToken, resolveTenant, requirePatientOrClinicalAccess, async (req, res) => {
+router.post('/admissions/:admissionId/communication', verifyToken, requireTenant, requirePatientOrClinicalAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2435,8 +2437,8 @@ const editPatientNurseNoteHandler = async (req, res) => {
     }
 };
 
-router.patch('/admissions/:admissionId/communication/:noteId', verifyToken, resolveTenant, requirePatientOrClinicalAccess, editPatientNurseNoteHandler);
-router.put('/admissions/:admissionId/communication/:noteId', verifyToken, resolveTenant, requirePatientOrClinicalAccess, editPatientNurseNoteHandler);
+router.patch('/admissions/:admissionId/communication/:noteId', verifyToken, requireTenant, requirePatientOrClinicalAccess, editPatientNurseNoteHandler);
+router.put('/admissions/:admissionId/communication/:noteId', verifyToken, requireTenant, requirePatientOrClinicalAccess, editPatientNurseNoteHandler);
 
 // ============================================================================
 // SECTION I: IPD PROGRESS NOTES (1-Page Reference + Chronological Edit Audit)
@@ -2467,7 +2469,7 @@ const buildUserMapAcrossStores = async (TenantUser, idList, selectStr) => {
 };
 
 // GET /api/ipd-clinical/admissions/:admissionId/progress-notes
-router.get('/admissions/:admissionId/progress-notes', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/progress-notes', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2517,7 +2519,7 @@ router.get('/admissions/:admissionId/progress-notes', verifyToken, resolveTenant
 });
 
 // POST /api/ipd-clinical/admissions/:admissionId/progress-notes
-router.post('/admissions/:admissionId/progress-notes', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/progress-notes', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2693,8 +2695,8 @@ const handleUpdateProgressNote = async (req, res) => {
     }
 };
 
-router.patch('/admissions/:admissionId/progress-notes/:noteId', verifyToken, resolveTenant, requireNurseOrDoctorAccess, handleUpdateProgressNote);
-router.put('/admissions/:admissionId/progress-notes/:noteId', verifyToken, resolveTenant, requireNurseOrDoctorAccess, handleUpdateProgressNote);
+router.patch('/admissions/:admissionId/progress-notes/:noteId', verifyToken, requireTenant, requireNurseOrDoctorAccess, handleUpdateProgressNote);
+router.put('/admissions/:admissionId/progress-notes/:noteId', verifyToken, requireTenant, requireNurseOrDoctorAccess, handleUpdateProgressNote);
 
 // ============================================================================
 // SECTION J: 2-PAGE IPD DRUG CHART (ALLERGY, STAT, IV FLUIDS & MAR GRID)
@@ -2841,7 +2843,7 @@ const fetchDrugChartBundle = async (req, hospitalId, admission) => {
 };
 
 // GET /api/ipd-clinical/admissions/:admissionId/drug-chart
-router.get('/admissions/:admissionId/drug-chart', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/drug-chart', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -2864,7 +2866,7 @@ router.get('/admissions/:admissionId/drug-chart', verifyToken, resolveTenant, re
 });
 
 // PUT /api/ipd-clinical/admissions/:admissionId/drug-chart — Inline Drug Chart Save (Allergies, STAT, IV & Regular Orders)
-router.put('/admissions/:admissionId/drug-chart', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.put('/admissions/:admissionId/drug-chart', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -3104,7 +3106,7 @@ router.put('/admissions/:admissionId/drug-chart', verifyToken, resolveTenant, re
 });
 
 // DELETE /api/ipd-clinical/admissions/:admissionId/drug-chart/stat-doses/:entryId
-router.delete('/admissions/:admissionId/drug-chart/stat-doses/:entryId', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.delete('/admissions/:admissionId/drug-chart/stat-doses/:entryId', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, entryId } = req.params;
@@ -3125,7 +3127,7 @@ router.delete('/admissions/:admissionId/drug-chart/stat-doses/:entryId', verifyT
 });
 
 // DELETE /api/ipd-clinical/admissions/:admissionId/drug-chart/iv-fluids/:entryId
-router.delete('/admissions/:admissionId/drug-chart/iv-fluids/:entryId', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.delete('/admissions/:admissionId/drug-chart/iv-fluids/:entryId', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, entryId } = req.params;
@@ -3146,7 +3148,7 @@ router.delete('/admissions/:admissionId/drug-chart/iv-fluids/:entryId', verifyTo
 });
 
 // PUT /api/ipd-clinical/admissions/:admissionId/drug-chart/allergies
-router.put('/admissions/:admissionId/drug-chart/allergies', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.put('/admissions/:admissionId/drug-chart/allergies', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -3223,7 +3225,7 @@ router.put('/admissions/:admissionId/drug-chart/allergies', verifyToken, resolve
 
 // POST /api/ipd-clinical/admissions/:admissionId/drug-chart/stat-doses — Doctor/Admin prescribes a STAT order
 // Safety rule: never auto-mark as Given upon prescription!
-router.post('/admissions/:admissionId/drug-chart/stat-doses', verifyToken, resolveTenant, requireDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/drug-chart/stat-doses', verifyToken, requireTenant, requireDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -3326,7 +3328,7 @@ router.post('/admissions/:admissionId/drug-chart/stat-doses', verifyToken, resol
 });
 
 // PATCH /api/ipd-clinical/admissions/:admissionId/drug-chart/stat-doses/:entryId
-router.patch('/admissions/:admissionId/drug-chart/stat-doses/:entryId', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.patch('/admissions/:admissionId/drug-chart/stat-doses/:entryId', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, entryId } = req.params;
@@ -3459,7 +3461,7 @@ router.patch('/admissions/:admissionId/drug-chart/stat-doses/:entryId', verifyTo
 });
 
 // POST /api/ipd-clinical/admissions/:admissionId/drug-chart/iv-fluids
-router.post('/admissions/:admissionId/drug-chart/iv-fluids', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.post('/admissions/:admissionId/drug-chart/iv-fluids', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -3556,7 +3558,7 @@ router.post('/admissions/:admissionId/drug-chart/iv-fluids', verifyToken, resolv
 });
 
 // PATCH /api/ipd-clinical/admissions/:admissionId/drug-chart/iv-fluids/:entryId
-router.patch('/admissions/:admissionId/drug-chart/iv-fluids/:entryId', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.patch('/admissions/:admissionId/drug-chart/iv-fluids/:entryId', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, entryId } = req.params;
@@ -3662,7 +3664,7 @@ router.patch('/admissions/:admissionId/drug-chart/iv-fluids/:entryId', verifyTok
 // POST /api/ipd-clinical/admissions/:admissionId/drug-chart/mar-administer
 // Interactive Medication Administration Grid cell action (Page 2 of Drug Chart)
 // Strictly nursing-only, duplicate-protected, separates prescribed vs actual dose, and never auto-marks Given.
-router.post('/admissions/:admissionId/drug-chart/mar-administer', verifyToken, resolveTenant, requireNursingAdministerAccess, async (req, res) => {
+router.post('/admissions/:admissionId/drug-chart/mar-administer', verifyToken, requireTenant, requireNursingAdministerAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;
@@ -3841,7 +3843,7 @@ router.post('/admissions/:admissionId/drug-chart/mar-administer', verifyToken, r
 
 // PATCH /api/ipd-clinical/admissions/:admissionId/drug-chart/mar/:marId/correct
 // Authorized Correction Workflow for completed Medication Administration Grid entries
-router.patch('/admissions/:admissionId/drug-chart/mar/:marId/correct', verifyToken, resolveTenant, requireNursingAdministerAccess, async (req, res) => {
+router.patch('/admissions/:admissionId/drug-chart/mar/:marId/correct', verifyToken, requireTenant, requireNursingAdministerAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId, marId } = req.params;
@@ -3957,7 +3959,7 @@ router.patch('/admissions/:admissionId/drug-chart/mar/:marId/correct', verifyTok
 // ============================================================================
 
 // GET /api/ipd-clinical/admissions/:admissionId/icu-chart
-router.get('/admissions/:admissionId/icu-chart', verifyToken, resolveTenant, requireNurseOrDoctorAccess, async (req, res) => {
+router.get('/admissions/:admissionId/icu-chart', verifyToken, requireTenant, requireNurseOrDoctorAccess, async (req, res) => {
     try {
         const hospitalId = req.hospitalId || req.user.hospitalId;
         const { admissionId } = req.params;

@@ -3,7 +3,7 @@ const router = express.Router();
 const mongoose = require('mongoose');
 const multer = require('multer');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const validateFileType = require('../utils/validateFileType');
 const { sanitizeFilename } = validateFileType;
 const imagekit = require('../utils/imagekit');
@@ -272,7 +272,7 @@ async function upsertPatientPolicy({ hospitalId, patientId, policyPayload, actor
 }
 
 router.use(verifyToken);
-router.use(resolveTenant);
+router.use(requireTenant);
 
 // 1. POST /api/patient-policies/upload-card — Upload Insurance / Health Card Document (Image or PDF <= 10MB)
 router.post('/upload-card', (req, res, next) => {

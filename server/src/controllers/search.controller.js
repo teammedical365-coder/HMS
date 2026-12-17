@@ -1,8 +1,10 @@
 const mongoose = require('mongoose');
-const User = require('../models/user.model');
+const MasterUser = require('../models/user.model');
 const Doctor = require('../models/doctor.model');
 const Hospital = require('../models/hospital.model');
-const Appointment = require('../models/appointment.model');
+const MasterAppointment = require('../models/appointment.model');
+const { getTenantModels } = require('../db/tenantModels');
+const { isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 
 exports.globalSearch = async (req, res) => {
     try {
@@ -18,14 +20,21 @@ exports.globalSearch = async (req, res) => {
             roleStr = String(req.user.role).toLowerCase();
         }
         const role = roleStr;
-        
-        const hospitalId = req.user.hospitalId;
+
+        const isCentralRole = isPlatformAdminUser(req.user);
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        if (!isCentralRole && !hospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital tenant context is required for search.' });
+        }
+
+        const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+        const User = tenantModels?.User || MasterUser;
+        const Appointment = tenantModels?.Appointment || MasterAppointment;
         const userId = req.user.id || req.user._id;
 
         const permissions = req.user._roleData?.permissions || [];
         const hasPerm = (p) => permissions.includes('*') || permissions.includes(p);
 
-        const isCentralRole = role === 'centraladmin' || role === 'superadmin';
         // Admin can manage everything in their hospital
         const isHospitalAdmin = role === 'hospitaladmin' || hasPerm('admin_manage_roles');
         // Doctors have diagnosis access
@@ -41,7 +50,8 @@ exports.globalSearch = async (req, res) => {
         // Finance
         const isFinance = hasPerm('finance_view') || hasPerm('billing_manage') || hasPerm('billing_view');
 
-        const searchRegex = new RegExp(q, 'i');
+        const escapedQ = String(q).replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+        const searchRegex = new RegExp(escapedQ, 'i');
         const results = [];
 
         // Base hospital filter
@@ -80,7 +90,10 @@ exports.globalSearch = async (req, res) => {
                 ]
             };
 
-            const patients = await User.find(patientSearchQuery).limit(10).select('_id name uhid patientId phone email');
+            let patients = await User.find(patientSearchQuery).limit(10).select('_id name uhid patientId phone email');
+            if (patients.length === 0 && User !== MasterUser) {
+                patients = await MasterUser.find(patientSearchQuery).limit(10).select('_id name uhid patientId phone email');
+            }
             patients.forEach(p => {
                 const mrn = p.uhid || p.patientId || p.phone;
                 let route = `/admin/users`;
@@ -132,7 +145,10 @@ exports.globalSearch = async (req, res) => {
                 ]
             };
 
-            const staff = await User.find(staffSearchQuery).limit(5).select('_id name role email phone');
+            let staff = await User.find(staffSearchQuery).limit(5).select('_id name role email phone');
+            if (staff.length === 0 && User !== MasterUser) {
+                staff = await MasterUser.find(staffSearchQuery).limit(5).select('_id name role email phone');
+            }
             staff.forEach(s => results.push({
                 type: 'Staff',
                 id: s._id,
@@ -157,7 +173,7 @@ exports.globalSearch = async (req, res) => {
             
             // Doctors ONLY see their own appointments, unless they also have appointment_view_all or hospitaladmin
             if (isDoctor && !isHospitalAdmin && !hasPerm('appointment_view_all')) {
-                const docRec = await Doctor.findOne({ userId: userId }).select('_id');
+                const docRec = await Doctor.findOne({ userId: userId, ...hospitalFilter }).select('_id');
                 if (docRec) {
                     appointmentSearchQuery.doctorId = docRec._id;
                 } else {
@@ -166,11 +182,18 @@ exports.globalSearch = async (req, res) => {
                 }
             }
 
-            const appointments = await Appointment.find(appointmentSearchQuery)
+            let appointments = await Appointment.find(appointmentSearchQuery)
                 .populate('patientId', 'name uhid')
                 .populate('doctorId', 'name')
                 .limit(5)
                 .select('_id appointmentId appointmentDate status patientId doctorId');
+            if (appointments.length === 0 && Appointment !== MasterAppointment) {
+                appointments = await MasterAppointment.find(appointmentSearchQuery)
+                    .populate('patientId', 'name uhid')
+                    .populate('doctorId', 'name')
+                    .limit(5)
+                    .select('_id appointmentId appointmentDate status patientId doctorId');
+            }
 
             appointments.forEach(a => {
                 const pName = a.patientId?.name || 'Unknown Patient';

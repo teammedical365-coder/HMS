@@ -6,10 +6,14 @@ const DoctorMaster = require('../models/doctor.model');
 const UserMaster = require('../models/user.model');
 const AppointmentMaster = require('../models/appointment.model');
 const { getTenantModels } = require('../db/tenantModels');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 
 const getReferralModel = (req) => {
-    if (req.tenantDb) return getTenantModels(req.tenantDb).Referral || ReferralMaster;
+    if (req.tenantDb) {
+        const { Referral } = getTenantModels(req.tenantDb);
+        if (!Referral) throw new Error('Tenant Referral model unavailable');
+        return Referral;
+    }
     return ReferralMaster;
 };
 
@@ -19,15 +23,17 @@ async function populateReferralData(referrals, req) {
     const isArray = Array.isArray(referrals);
     const list = isArray ? referrals : [referrals];
 
-    const SurgeryPlanModel = req?.tenantDb ? (getTenantModels(req.tenantDb).SurgeryPlan || require('../models/surgeryPlan.model')) : require('../models/surgeryPlan.model');
+    const SurgeryPlanModel = req?.tenantDb ? getTenantModels(req.tenantDb).SurgeryPlan : require('../models/surgeryPlan.model');
 
     const populated = await Promise.all(list.map(async (doc) => {
         const item = doc.toObject ? doc.toObject() : { ...doc };
+        const effHospId = item.hospitalId || req?.hospitalId || req?.user?.hospitalId || null;
+        const hospScope = effHospId ? { hospitalId: effHospId } : {};
 
         // 1. Populate patientId
         if (item.patientId) {
             const rawP = typeof item.patientId === 'object' && item.patientId._id ? item.patientId._id : item.patientId;
-            const p = await UserMaster.findById(rawP).select('name email phone patientId mrn age gender').lean();
+            const p = await UserMaster.findOne({ _id: rawP, ...hospScope }).select('name email phone patientId mrn age gender').lean();
             if (p) {
                 item.patientId = p;
             } else if (typeof item.patientId === 'object' && !item.patientId.name) {
@@ -52,12 +58,12 @@ async function populateReferralData(referrals, req) {
         // 3. Populate referredToDoctorId
         if (item.referredToDoctorId) {
             const rawDoc = typeof item.referredToDoctorId === 'object' && item.referredToDoctorId._id ? item.referredToDoctorId._id : item.referredToDoctorId;
-            let d = await UserMaster.findById(rawDoc).select('name email phone specialization firstName lastName').lean();
+            let d = await UserMaster.findOne({ _id: rawDoc, ...hospScope }).select('name email phone specialization firstName lastName').lean();
             if (!d) {
-                d = await DoctorMaster.findById(rawDoc).select('name email phone specialization firstName lastName').lean();
+                d = await DoctorMaster.findOne({ _id: rawDoc, ...hospScope }).select('name email phone specialization firstName lastName').lean();
             }
             if (!d) {
-                d = await DoctorMaster.findOne({ userId: rawDoc }).select('name email phone specialization firstName lastName').lean();
+                d = await DoctorMaster.findOne({ userId: rawDoc, ...hospScope }).select('name email phone specialization firstName lastName').lean();
             }
             if (d) item.referredToDoctorId = d;
         }
@@ -65,14 +71,14 @@ async function populateReferralData(referrals, req) {
         // 4. Populate appointmentId if present
         if (item.appointmentId) {
             const rawAppt = typeof item.appointmentId === 'object' && item.appointmentId._id ? item.appointmentId._id : item.appointmentId;
-            const appt = await AppointmentMaster.findById(rawAppt).lean();
+            const appt = await AppointmentMaster.findOne({ _id: rawAppt, ...hospScope }).lean();
             if (appt) item.appointmentId = appt;
         }
 
         // 5. Populate surgeryPlanId if present
         if (item.surgeryPlanId) {
             const rawSp = typeof item.surgeryPlanId === 'object' && item.surgeryPlanId._id ? item.surgeryPlanId._id : item.surgeryPlanId;
-            const sp = await SurgeryPlanModel.findById(rawSp).lean();
+            const sp = await SurgeryPlanModel.findOne({ _id: rawSp, ...hospScope }).lean();
             if (sp) item.surgeryPlanId = sp;
         }
 
@@ -89,7 +95,7 @@ const verifyDoctorAccess = async (req, res, next) => {
             const roleName = (req.user._roleData?.name || String(req.user.role || '')).toLowerCase().replace(/\s+/g, '');
             const allowed = ['doctor', 'clinicdoctor', 'hospitaladmin', 'centraladmin', 'superadmin', 'admin'];
             if (allowed.includes(roleName)) {
-                await resolveTenant(req, res, next);
+                await requireTenant(req, res, next);
             } else {
                 res.status(403).json({ success: false, message: 'Doctor access required' });
             }
@@ -114,10 +120,10 @@ router.post('/', verifyDoctorAccess, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot refer to yourself. Use "Create Surgery Plan" instead.' });
         }
 
-        // Check referred doctor
+        // Check referred doctor (strictly scoped to same hospital)
         const referredDoctor = await DoctorMaster.findOne({ userId: referredToDoctorId, hospitalId }) ||
                                await DoctorMaster.findOne({ _id: referredToDoctorId, hospitalId }) ||
-                               await UserMaster.findById(referredToDoctorId);
+                               await UserMaster.findOne({ _id: referredToDoctorId, hospitalId });
 
         if (!referredDoctor) {
             return res.status(400).json({ success: false, message: 'Referred doctor not found in this hospital' });

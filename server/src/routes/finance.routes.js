@@ -2,10 +2,12 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { requireHospitalScope, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 
-const Appointment = require('../models/appointment.model');
-const LabReport = require('../models/labReport.model');
-const PharmacyOrder = require('../models/pharmacyOrder.model');
+const MasterAppointment = require('../models/appointment.model');
+const MasterLabReport = require('../models/labReport.model');
+const MasterPharmacyOrder = require('../models/pharmacyOrder.model');
 const Inventory = require('../models/inventory.model');
 
 // Middleware to check if user has access to finance data
@@ -24,32 +26,20 @@ const verifyFinanceAccess = async (req, res, next) => {
 };
 
 // GET Financial Dashboard Analytics
-router.get('/dashboard', verifyFinanceAccess, async (req, res) => {
+router.get('/dashboard', verifyFinanceAccess, requireHospitalScope(true), async (req, res) => {
     try {
-        const { startDate, endDate, hospitalId } = req.query;
+        const { startDate, endDate } = req.query;
+        const targetHospitalId = req.hospitalId ? String(req.hospitalId) : null;
+        const isPlatformAdmin = isPlatformAdminUser(req.user);
 
-        // Determine target hospital ID
-        let targetHospitalId = hospitalId;
-        const role = req.user.role ? req.user.role.toLowerCase() : '';
-
-        // If user is not superadmin/centraladmin, scope strictly to their hospital
-        if (role !== 'superadmin' && role !== 'centraladmin') {
-            if (req.user.hospitalId) {
-                targetHospitalId = req.user.hospitalId.toString();
-            } else {
-                // If they are not an admin and have NO hospitalId, they should see ZERO data
-                // They should NOT fall back to seeing global data.
-                return res.json({
-                    success: true,
-                    data: {
-                        totalRevenue: 0, totalProfit: 0,
-                        consultations: { count: 0, revenue: 0 },
-                        labTests: { count: 0, revenue: 0 },
-                        medicines: { count: 0, revenue: 0, cost: 0, profit: 0 }
-                    }
-                });
-            }
+        if (!isPlatformAdmin && !targetHospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context is required for finance data' });
         }
+
+        const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+        const Appointment = tenantModels?.Appointment || MasterAppointment;
+        const LabReport = tenantModels?.LabReport || MasterLabReport;
+        const PharmacyOrder = tenantModels?.PharmacyOrder || MasterPharmacyOrder;
 
         // Date filters
         let dateFilter = {};
@@ -66,34 +56,51 @@ router.get('/dashboard', verifyFinanceAccess, async (req, res) => {
             if (endDate) appointmentDateFilter.appointmentDate.$lte = new Date(endDate);
         }
 
-        // HARD ISOLATION: Direct hospitalId filter — no doctor lookup needed
-        let hospitalFilter = {};
-        if (targetHospitalId) {
-            hospitalFilter = { hospitalId: targetHospitalId };
-        }
+        const hospitalFilter = targetHospitalId ? { hospitalId: targetHospitalId } : {};
 
         // 1. Consultations Revenue
-        const consultations = await Appointment.find({
+        let consultations = await Appointment.find({
             paymentStatus: { $in: ['paid', 'Paid', 'PAID'] },
             ...appointmentDateFilter,
             ...hospitalFilter
         });
+        if (consultations.length === 0 && Appointment !== MasterAppointment) {
+            consultations = await MasterAppointment.find({
+                paymentStatus: { $in: ['paid', 'Paid', 'PAID'] },
+                ...appointmentDateFilter,
+                ...hospitalFilter
+            });
+        }
         const totalConsultationRevenue = consultations.reduce((acc, curr) => acc + (curr.amount || 0), 0);
 
         // 2. Lab Tests Revenue
-        const labReports = await LabReport.find({
+        let labReports = await LabReport.find({
             paymentStatus: { $in: ['PAID', 'paid', 'Paid'] },
             ...dateFilter,
             ...hospitalFilter
         });
+        if (labReports.length === 0 && LabReport !== MasterLabReport) {
+            labReports = await MasterLabReport.find({
+                paymentStatus: { $in: ['PAID', 'paid', 'Paid'] },
+                ...dateFilter,
+                ...hospitalFilter
+            });
+        }
         const totalLabRevenue = labReports.reduce((acc, curr) => acc + (curr.amount || 0), 0);
 
         // 3. Medicines Revenue & Cost
-        const pharmacyOrders = await PharmacyOrder.find({
+        let pharmacyOrders = await PharmacyOrder.find({
             paymentStatus: { $in: ['Paid', 'paid', 'PAID'] },
             ...dateFilter,
             ...hospitalFilter
         });
+        if (pharmacyOrders.length === 0 && PharmacyOrder !== MasterPharmacyOrder) {
+            pharmacyOrders = await MasterPharmacyOrder.find({
+                paymentStatus: { $in: ['Paid', 'paid', 'PAID'] },
+                ...dateFilter,
+                ...hospitalFilter
+            });
+        }
 
         let totalMedicineRevenue = 0;
         let totalMedicineCost = 0;
@@ -104,9 +111,13 @@ router.get('/dashboard', verifyFinanceAccess, async (req, res) => {
                 totalMedicineRevenue += order.totalAmount || 0;
                 totalMedicineCost += order.totalCost || 0;
             } else {
-                // If the order has items but no saved amount/cost, estimate it now using Inventory
+                const orderHospId = order.hospitalId || targetHospitalId;
                 for (const item of order.items) {
-                    const invItem = await Inventory.findOne({ name: new RegExp('^' + item.medicineName + '$', 'i') });
+                    const escaped = String(item.medicineName || '').replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+                    const invItem = await Inventory.findOne({
+                        ...(orderHospId ? { hospitalId: orderHospId } : {}),
+                        name: new RegExp('^' + escaped + '$', 'i')
+                    });
                     if (invItem) {
                         const qty = 1; // Simplistic approximation if quantity isn't cleanly stored
                         totalMedicineRevenue += (invItem.sellingPrice || 0) * qty;

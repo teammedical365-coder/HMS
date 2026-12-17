@@ -22,6 +22,11 @@ const ClinicPatient = require('../models/clinicPatient.model');
 const Appointment   = require('../models/appointment.model');
 const { JWT_SECRET } = require('../config/jwt');
 
+const clinicId = () => {
+    if (!process.env.CLINIC_ID || !mongoose.Types.ObjectId.isValid(process.env.CLINIC_ID)) return null;
+    return new mongoose.Types.ObjectId(process.env.CLINIC_ID);
+};
+
 // ─── Patient JWT verification (same as cloud side — shared secret) ─────────────
 const verifyPatientToken = (req, res, next) => {
     const authHeader = req.headers.authorization;
@@ -33,16 +38,18 @@ const verifyPatientToken = (req, res, next) => {
         if (decoded.sub !== 'patient') {
             return res.status(403).json({ success: false, message: 'Not a patient token' });
         }
+        const localCid = clinicId();
+        if (!localCid) {
+            return res.status(503).json({ success: false, message: 'Local clinic tenant not configured' });
+        }
+        if (!decoded.clinicId || String(decoded.clinicId) !== String(localCid)) {
+            return res.status(403).json({ success: false, message: 'Access denied: clinic token mismatch' });
+        }
         req.patient = decoded;
         next();
     } catch {
         res.status(401).json({ success: false, message: 'Session expired' });
     }
-};
-
-const clinicId = () => {
-    if (!process.env.CLINIC_ID) return null;
-    return new mongoose.Types.ObjectId(process.env.CLINIC_ID);
 };
 
 // ─── GET /me — patient profile ────────────────────────────────────────────────
@@ -85,6 +92,7 @@ router.get('/queue', verifyPatientToken, async (req, res) => {
 
         // Find patient's token today
         const myAppt = await Appointment.findOne({
+            hospitalId:      clinicId(),
             clinicPatientId: patient._id,
             appointmentDate: { $gte: today, $lt: tomorrow },
             status: { $in: ['pending', 'confirmed'] },
@@ -135,6 +143,7 @@ router.get('/prescriptions', verifyPatientToken, async (req, res) => {
         if (!patient) return res.json({ success: true, prescriptions: [] });
 
         const appts = await Appointment.find({
+            hospitalId:      clinicId(),
             clinicPatientId: patient._id,
             status:          'completed',
             diagnosis:       { $exists: true, $ne: '' },
@@ -171,6 +180,7 @@ router.get('/bills', verifyPatientToken, async (req, res) => {
         if (!patient) return res.json({ success: true, bills: [] });
 
         const appts = await Appointment.find({
+            hospitalId:      clinicId(),
             clinicPatientId: patient._id,
             paymentStatus:   'Paid',
         })
@@ -216,6 +226,7 @@ router.post('/book', verifyPatientToken, async (req, res) => {
         const tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1);
 
         const existing = await Appointment.findOne({
+            hospitalId:      clinicId(),
             clinicPatientId: patient._id,
             appointmentDate: { $gte: today, $lt: tomorrow },
             status:          { $in: ['pending', 'confirmed'] },

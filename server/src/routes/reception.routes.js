@@ -4,7 +4,7 @@ const Appointment = require('../models/appointment.model');
 const User = require('../models/user.model');
 const Doctor = require('../models/doctor.model'); // Required to fetch doctor details
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { resolveTenant, requireTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const MasterAdmission = require('../models/admission.model');
 const { getTenantModels } = require('../db/tenantModels');
 const { sendAppointmentConfirmationEmail } = require('../services/email.service');
@@ -467,12 +467,21 @@ router.get('/patients', verifyToken, verifyReception, async (req, res) => {
 });
 
 // 3. UPDATE INTAKE
-router.put('/intake/:userId', verifyToken, verifyReception, async (req, res) => {
+router.put('/intake/:userId', verifyToken, verifyReception, resolveTenant, async (req, res) => {
     try {
         const mongoose = require('mongoose');
         const { userId } = req.params;
         if (!userId || !mongoose.Types.ObjectId.isValid(userId) || String(userId).length !== 24) {
             return res.status(400).json({ success: false, message: 'Invalid patient identifier.' });
+        }
+
+        const callerRole = typeof req.user.role === 'string' ? req.user.role.toLowerCase() : '';
+        const callerDynRole = typeof req.user._roleData?.name === 'string' ? req.user._roleData.name.toLowerCase() : '';
+        const isPlatformAdmin = isPlatformAdminUser(req.user) || ['superadmin', 'centraladmin'].includes(callerRole) || ['superadmin', 'centraladmin'].includes(callerDynRole);
+        const effHospitalId = req.hospitalId || req.user.hospitalId || null;
+
+        if (!isPlatformAdmin && !effHospitalId) {
+            return res.status(403).json({ success: false, message: 'Hospital context required.' });
         }
 
         const existingUser = await User.findById(userId)
@@ -482,11 +491,7 @@ router.put('/intake/:userId', verifyToken, verifyReception, async (req, res) => 
             return res.status(404).json({ success: false, message: 'Patient not found' });
         }
 
-        const callerRole = typeof req.user.role === 'string' ? req.user.role.toLowerCase() : '';
-        const callerDynRole = typeof req.user._roleData?.name === 'string' ? req.user._roleData.name.toLowerCase() : '';
-        const isPlatformAdmin = ['superadmin', 'centraladmin'].includes(callerRole) || ['superadmin', 'centraladmin'].includes(callerDynRole);
-
-        if (!isPlatformAdmin && req.user.hospitalId && existingUser.hospitalId && String(existingUser.hospitalId) !== String(req.user.hospitalId)) {
+        if (!isPlatformAdmin && effHospitalId && existingUser.hospitalId && String(existingUser.hospitalId) !== String(effHospitalId)) {
             return res.status(403).json({ success: false, message: 'Access denied: Patient belongs to another hospital.' });
         }
 
@@ -789,7 +794,7 @@ router.get('/appointments', verifyToken, verifyReception, resolveTenant, async (
 });
 
 // 5. RESCHEDULE & CANCEL
-router.patch('/appointments/:id/reschedule', verifyToken, verifyReception, async (req, res) => {
+router.patch('/appointments/:id/reschedule', verifyToken, verifyReception, requireTenant, async (req, res) => {
     const { id } = req.params; const { date, time } = req.body;
     const reschQuery = { _id: id };
     if (req.user.hospitalId) reschQuery.hospitalId = req.user.hospitalId;
@@ -825,7 +830,7 @@ router.patch('/appointments/:id/reschedule', verifyToken, verifyReception, async
     await appt.save();
     res.json({ success: true });
 });
-router.patch('/appointments/:id/cancel', verifyToken, verifyReception, async (req, res) => {
+router.patch('/appointments/:id/cancel', verifyToken, verifyReception, requireTenant, async (req, res) => {
     const cancelQuery = { _id: req.params.id };
     if (req.user.hospitalId) cancelQuery.hospitalId = req.user.hospitalId;
     const appt = await Appointment.findOne(cancelQuery);
@@ -848,21 +853,20 @@ router.patch('/appointments/:id/cancel', verifyToken, verifyReception, async (re
     res.json({ success: true });
 });
 // 6. FOLLOW-UP VALIDITY
-router.get('/patients/:patientId/followup-status', verifyToken, async (req, res) => {
+router.get('/patients/:patientId/followup-status', verifyToken, verifyReception, requireTenant, async (req, res) => {
     try {
         const { patientId } = req.params;
         const { department, auto, date } = req.query;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const mongoose = require('mongoose');
-        let patientQuery = {};
+        let patientQuery = { hospitalId };
         if (mongoose.Types.ObjectId.isValid(patientId) && String(patientId).length === 24) {
-            patientQuery = { _id: patientId };
+            patientQuery._id = patientId;
         } else {
-            patientQuery = { $or: [{ patientId: patientId }, { mrn: patientId }] };
+            patientQuery.$or = [{ patientId: patientId }, { mrn: patientId }];
         }
         const patient = await User.findOne(patientQuery);
         if (!patient) return res.status(404).json({ success: false, message: 'Patient not found' });
-        const hospitalId = req.user.hospitalId || patient.hospitalId;
-        if (!hospitalId) return res.status(400).json({ success: false, message: 'No hospital linked' });
 
         const Hospital = require('../models/hospital.model');
         const hospital = await Hospital.findById(hospitalId).select('departmentFees departmentValidity appointmentFee');
@@ -872,6 +876,7 @@ router.get('/patients/:patientId/followup-status', verifyToken, async (req, res)
 
         if (auto === 'true') {
             const lastAppt = await Appointment.findOne({
+                hospitalId,
                 userId: patient._id,
                 status: { $ne: 'cancelled' },
                 $or: [{ amount: { $gt: 0 } }, { visitType: 'New Consultation' }]
@@ -887,6 +892,7 @@ router.get('/patients/:patientId/followup-status', verifyToken, async (req, res)
             const deptFee = hospital.departmentFees?.get(selectedDept) ?? hospital.appointmentFee ?? 500;
 
             const lastApptForDept = await Appointment.findOne({
+                hospitalId,
                 userId: patient._id,
                 department: selectedDept,
                 status: { $ne: 'cancelled' },
@@ -983,7 +989,7 @@ router.get('/patients/:patientId/followup-status', verifyToken, async (req, res)
 });
 
 // 7. BOOK APPOINTMENT (NEW: Assign Doctor)
-router.post('/book-appointment', verifyToken, verifyReception, async (req, res) => {
+router.post('/book-appointment', verifyToken, verifyReception, resolveTenant, async (req, res) => {
     try {
         const { 
             patientId, 
@@ -1024,10 +1030,15 @@ router.post('/book-appointment', verifyToken, verifyReception, async (req, res) 
 
         const mongoose = require('mongoose');
         const isObjectId = mongoose.Types.ObjectId.isValid(patientId) && patientId.length === 24;
-        const patient = await User.findOne(isObjectId ? { _id: patientId } : { patientId: patientId });
+        const callerHospitalId = req.hospitalId || req.user.hospitalId;
+        const hospFilter = callerHospitalId ? { hospitalId: callerHospitalId } : {};
+        const patient = await User.findOne({
+            ...(isObjectId ? { _id: patientId } : { patientId: patientId }),
+            ...hospFilter
+        });
         if (!patient) return res.status(404).json({ success: false, message: 'Patient not found' });
 
-        const doctor = await Doctor.findById(doctorId);
+        const doctor = await Doctor.findOne({ _id: doctorId, ...hospFilter });
         if (!doctor) return res.status(404).json({ success: false, message: 'Doctor not found' });
 
         // Validate doctor's day availability
@@ -1042,7 +1053,7 @@ router.post('/book-appointment', verifyToken, verifyReception, async (req, res) 
             return res.status(400).json({ success: false, message: `Doctor ${doctor.name} is not available on ${capitalizedDay}s` });
         }
 
-        const hospitalId = req.user.hospitalId || patient.hospitalId || doctor.hospitalId;
+        const hospitalId = callerHospitalId || patient.hospitalId || doctor.hospitalId;
 
         // Ensure doctorUserId is always linked when booking so the assigned doctor sees the appointment
         let resolvedDoctorUserId = doctor.userId || null;
@@ -1323,7 +1334,7 @@ router.post('/book-appointment', verifyToken, verifyReception, async (req, res) 
 });
 
 // 7b. CONFIRM PAYMENT for an existing appointment
-router.patch('/appointments/:id/confirm-payment', verifyToken, verifyReception, async (req, res) => {
+router.patch('/appointments/:id/confirm-payment', verifyToken, verifyReception, requireTenant, async (req, res) => {
     try {
         const { paymentMethod, amount, transactionId, upiId, cardDetails, bankReference, proofUrl, splitPayments = [] } = req.body;
         const findQuery = { _id: req.params.id };
@@ -1387,9 +1398,10 @@ router.patch('/appointments/:id/confirm-payment', verifyToken, verifyReception, 
 });
 
 // 7. PATIENT CHECK-IN (Reception to Doctor/Clinic Workflow)
-router.post('/check-in', verifyToken, verifyReception, async (req, res) => {
+router.post('/check-in', verifyToken, verifyReception, requireTenant, async (req, res) => {
     try {
         const { patientId, appointmentId } = req.body;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
 
         if (!patientId) {
             return res.status(400).json({ success: false, message: 'Patient ID is required' });
@@ -1399,8 +1411,15 @@ router.post('/check-in', verifyToken, verifyReception, async (req, res) => {
         const Notification = require('../models/notification.model');
         const io = req.app.get('io');
 
+        // Verify patient belongs to hospital
+        const patientExists = await User.findOne({ _id: patientId, hospitalId }).select('_id').lean();
+        if (!patientExists) {
+            return res.status(404).json({ success: false, message: 'Patient not found in your hospital' });
+        }
+
         // Create clinical visit for today
         const visit = new ClinicalVisit({
+            hospitalId,
             patientId,
             appointmentId: appointmentId || null,
             status: 'check_in'
@@ -1409,7 +1428,11 @@ router.post('/check-in', verifyToken, verifyReception, async (req, res) => {
 
         if (appointmentId) {
             // Update appointment status and sync any prescribed lab tests to LMS Sample Collection
-            const checkedInAppt = await Appointment.findByIdAndUpdate(appointmentId, { status: 'completed' }, { new: true });
+            const checkedInAppt = await Appointment.findOneAndUpdate(
+                { _id: appointmentId, hospitalId },
+                { status: 'completed' },
+                { new: true }
+            );
             if (checkedInAppt && Array.isArray(checkedInAppt.labTests) && checkedInAppt.labTests.length > 0) {
                 try {
                     const { syncPrescribedTestsToLmsOrder } = require('../services/lmsOrderSync.service');
@@ -1444,7 +1467,7 @@ router.post('/check-in', verifyToken, verifyReception, async (req, res) => {
 });
 
 // 8. TRANSACTIONS
-router.get('/transactions', verifyToken, verifyReception, async (req, res) => {
+router.get('/transactions', verifyToken, verifyReception, requireTenant, async (req, res) => {
     try {
         let queryFilter = { amount: { $gt: 0 } };
         if (req.user.hospitalId) {

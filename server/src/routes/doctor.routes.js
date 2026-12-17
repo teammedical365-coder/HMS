@@ -11,6 +11,8 @@ const Inventory = require('../models/inventory.model');
 const PharmacyOrder = require('../models/pharmacyOrder.model');
 const Notification = require('../models/notification.model');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 const validateFileType = require('../utils/validateFileType');
 const imagekit = require('../utils/imagekit');
 const ClinicPatient = require('../models/clinicPatient.model');
@@ -36,15 +38,23 @@ const upload = multer({
 });
 
 // --- HELPER ---
-const getDoctorQuery = async (userId, hospitalId) => {
-    try {
-        let doctorProfile = await Doctor.findOne({
-            userId,
-            ...(hospitalId ? { hospitalId } : {})
-        }) || await Doctor.findOne({ userId });
+const requireClinicalStaff = (req, res, next) => {
+    requireTenant(req, res, () => {
+        const roleStr = (req.user?._roleData?.name || req.user?.role || '').toString().toLowerCase();
+        if (roleStr === 'patient') {
+            return res.status(403).json({ success: false, message: 'Access denied: Clinical staff authorization required.' });
+        }
+        next();
+    });
+};
 
-        if (!doctorProfile && hospitalId) {
-            const docUser = await User.findById(userId).select('email').lean();
+const getDoctorQuery = async (userId, hospitalId) => {
+    if (!hospitalId) return { _id: null };
+    try {
+        let doctorProfile = await Doctor.findOne({ userId, hospitalId });
+
+        if (!doctorProfile) {
+            const docUser = await User.findOne({ _id: userId, hospitalId }).select('email').lean();
             if (docUser?.email) {
                 doctorProfile = await Doctor.findOne({
                     hospitalId,
@@ -53,19 +63,13 @@ const getDoctorQuery = async (userId, hospitalId) => {
             }
         }
 
-        const query = { $or: [{ doctorUserId: userId }] };
+        const query = { $or: [{ doctorUserId: userId }], hospitalId };
         if (doctorProfile) {
             query.$or.push({ doctorId: doctorProfile._id });
         }
-        // HARD ISOLATION: always scope to hospital
-        if (hospitalId) {
-            query.hospitalId = hospitalId;
-        }
         return query;
     } catch (error) {
-        const q = { doctorUserId: userId };
-        if (hospitalId) q.hospitalId = hospitalId;
-        return q;
+        return { doctorUserId: userId, hospitalId };
     }
 };
 
@@ -129,19 +133,28 @@ router.get('/', async (req, res) => {
 });
 
 // 1. GET Unique Patients (Optimized Lean Projection)
-router.get('/patients', verifyToken, async (req, res) => {
+router.get('/patients', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         if (req.query.search || req.query.query || req.query.q || req.query.page || req.query.limit || req.query.all === 'true') {
             return doctorOpdCtrl.searchPatients(req, res);
         }
         const doctorUserId = req.user.id || req.user.userId;
-        const query = await getDoctorQuery(doctorUserId, req.user.hospitalId);
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const query = await getDoctorQuery(doctorUserId, hospitalId);
+        const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
 
-        const appointments = await Appointment.find(query)
+        let appointments = await Appointment.find(query)
             .select('userId patientId appointmentDate')
             .populate('userId', 'name email phone patientId fertilityProfile')
             .sort({ appointmentDate: -1 })
             .lean();
+        if (appointments.length === 0 && tenantModels?.Appointment) {
+            appointments = await tenantModels.Appointment.find(query)
+                .select('userId patientId appointmentDate')
+                .populate('userId', 'name email phone patientId fertilityProfile')
+                .sort({ appointmentDate: -1 })
+                .lean();
+        }
 
         const uniquePatients = {};
         for (let i = 0; i < appointments.length; i++) {
@@ -167,10 +180,10 @@ router.get('/patients', verifyToken, async (req, res) => {
 });
 
 // 1b. GET Full Patient Profile (comprehensive data)
-router.get('/patients/:patientId/full-profile', verifyToken, async (req, res) => {
+router.get('/patients/:patientId/full-profile', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         const { patientId } = req.params;
-        const hid = req.user.hospitalId;
+        const hid = req.hospitalId || req.user.hospitalId;
 
         const mongoose = require('mongoose');
         const isObjectId = mongoose.Types.ObjectId.isValid(patientId) && patientId.length === 24;
@@ -251,11 +264,11 @@ router.get('/patients/:patientId/full-profile', verifyToken, async (req, res) =>
 });
 
 // 2. NEW: Update Patient Profile (Intake Data) — enforces Nurse-Only Vitals recording
-router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
+router.put('/patients/:patientId/profile', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         const { patientId } = req.params;
         const rawUpdates = req.body || {};
-        const hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const actor = getClinicalActorContext(req.user);
 
         if (!actor.isClinicalProfileEditor) {
@@ -482,11 +495,12 @@ router.put('/patients/:patientId/profile', verifyToken, async (req, res) => {
 });
 
 // 3. START SESSION
-router.post('/session/start', verifyToken, async (req, res) => {
+router.post('/session/start', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         let { patientId } = req.body;
         const doctorUserId = req.user.id || req.user.userId;
-        const doctor = await Doctor.findOne({ userId: doctorUserId });
+        const sessionHospitalId = req.hospitalId || req.user.hospitalId;
+        const doctor = await Doctor.findOne({ userId: doctorUserId, hospitalId: sessionHospitalId });
 
         if (!doctor) return res.status(404).json({ message: 'Doctor profile not found' });
 
@@ -494,14 +508,13 @@ router.post('/session/start', verifyToken, async (req, res) => {
         if (patientId && !mongoose.Types.ObjectId.isValid(patientId)) {
             const MasterUser = require('../models/user.model');
             const ptUser = await MasterUser.findOne({
+                hospitalId: sessionHospitalId,
                 $or: [{ patientId }, { mrn: patientId }, { customId: patientId }]
             }).select('_id').lean();
             if (ptUser) {
                 patientId = ptUser._id;
             }
         }
-
-        const sessionHospitalId = req.user.hospitalId || doctor.hospitalId;
         const quotaResult = await appointmentQuotaService.reserveAppointmentSlot({
             hospitalId: sessionHospitalId,
             doctorId: doctor._id,
@@ -545,20 +558,28 @@ router.post('/session/start', verifyToken, async (req, res) => {
 });
 
 // 4. GET Appointment Details
-router.get('/appointments/:id', verifyToken, async (req, res) => {
+router.get('/appointments/:id', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
-        const apptQuery = { _id: req.params.id };
-        if (req.user.hospitalId) apptQuery.hospitalId = req.user.hospitalId;
-        const appointment = await Appointment.findOne(apptQuery)
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const apptQuery = { _id: req.params.id, hospitalId };
+        const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+        let appointment = await Appointment.findOne(apptQuery)
             .populate('userId')
             .populate('clinicPatientId')
             .populate('labId', 'name')
             .lean();
+        if (!appointment && tenantModels?.Appointment) {
+            appointment = await tenantModels.Appointment.findOne(apptQuery)
+                .populate('userId')
+                .populate('clinicPatientId')
+                .populate('labId', 'name')
+                .lean();
+        }
 
         if (!appointment) return res.status(404).json({ success: false, message: 'Not found or unauthorized' });
 
         // Fetch doctor's specific departments, fallback to hospital departments
-        const doctorUser = await User.findById(req.user.id || req.user.userId).populate('hospitalId');
+        const doctorUser = await User.findOne({ _id: req.user.id || req.user.userId, hospitalId }).populate('hospitalId');
         let departments = [];
         if (doctorUser && doctorUser.departments && doctorUser.departments.length > 0) {
             departments = doctorUser.departments;
@@ -597,13 +618,13 @@ router.get('/appointments/:id', verifyToken, async (req, res) => {
 });
 
 // 5. GET Appointments List (for this doctor)
-router.get('/appointments', verifyToken, async (req, res) => {
+router.get('/appointments', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         if (req.query.date || req.query.patientId || req.query.status || req.query.page || req.query.limit) {
             return doctorOpdCtrl.listDoctorAppointments(req, res);
         }
         const doctorUserId = req.user.id || req.user.userId;
-        const query = await getDoctorQuery(doctorUserId, req.user.hospitalId);
+        const query = await getDoctorQuery(doctorUserId, req.hospitalId || req.user.hospitalId);
 
         // Safe pagination / bounded limits to prevent Node OOM on large datasets
         const page = Math.max(1, parseInt(req.query.page) || 1);
@@ -632,22 +653,19 @@ router.get('/appointments', verifyToken, async (req, res) => {
 // 5b. GET ALL Appointments (for nurse/staff - all doctors)
 // DEPARTMENT ISOLATION: If the requesting user has departments assigned,
 // only show appointments where the doctor belongs to one of those departments.
-router.get('/all-appointments', verifyToken, async (req, res) => {
+router.get('/all-appointments', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
-        let query = {};
-        if (req.user.hospitalId) {
-            query.hospitalId = req.user.hospitalId;
-        }
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        let query = { hospitalId };
 
         // Check if the requesting user has department restrictions
-        const requestingUser = await User.findById(req.user.id || req.user.userId).lean();
+        const requestingUser = await User.findOne({ _id: req.user.id || req.user.userId, hospitalId }).lean();
         const userDepts = requestingUser?.departments || [];
 
         let departmentDoctorIds = null;
         if (userDepts.length > 0) {
             // Find all doctors in those departments within this hospital
-            const deptFilter = { departments: { $in: userDepts } };
-            if (req.user.hospitalId) deptFilter.hospitalId = req.user.hospitalId;
+            const deptFilter = { departments: { $in: userDepts }, hospitalId };
             const deptDoctors = await Doctor.find(deptFilter).select('_id userId').lean();
             departmentDoctorIds = {
                 docIds: deptDoctors.map(d => d._id),
@@ -690,7 +708,7 @@ router.get('/all-appointments', verifyToken, async (req, res) => {
 
 
 // 6. UPDATE Session (Notes & Prescriptions)
-router.patch('/appointments/:id/prescription', verifyToken, upload.single('prescriptionFile'), async (req, res) => {
+router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff, upload.single('prescriptionFile'), async (req, res) => {
     try {
         const actor = getClinicalActorContext(req.user);
         if (!req.user?.hospitalId && !actor.isSuperAdmin) {
@@ -815,7 +833,7 @@ router.patch('/appointments/:id/prescription', verifyToken, upload.single('presc
                 let pName = 'Patient';
                 if (appointment.clinicPatientId) {
                     const ClinicPatient = require('../models/clinicPatient.model');
-                    const cp = await ClinicPatient.findById(appointment.clinicPatientId);
+                    const cp = await ClinicPatient.findOne({ _id: appointment.clinicPatientId, clinicId: req.hospitalId || req.user.hospitalId || appointment.hospitalId });
                     if (cp) {
                         pId = cp.patientUid;
                         pName = cp.name;
@@ -823,7 +841,7 @@ router.patch('/appointments/:id/prescription', verifyToken, upload.single('presc
                 } else {
                     if (!pId || !appointment.userId || !appointment.userId.name) {
                         if (appointment.userId) {
-                            const pUser = await User.findById(appointment.userId);
+                            const pUser = await User.findOne({ _id: appointment.userId, hospitalId: req.hospitalId || req.user.hospitalId || appointment.hospitalId });
                             if (pUser) {
                                 pId = pUser.patientId;
                                 pName = pUser.name;
@@ -982,15 +1000,16 @@ router.patch('/appointments/:id/prescription', verifyToken, upload.single('presc
 });
 
 // 7. GET Patient History
-router.get('/patients/:patientId/history', verifyToken, async (req, res) => {
+router.get('/patients/:patientId/history', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const histQuery = {
+            hospitalId,
             $or: [
                 { userId: req.params.patientId },
                 { clinicPatientId: req.params.patientId }
             ]
         };
-        if (req.user.hospitalId) histQuery.hospitalId = req.user.hospitalId;
 
         const department = req.query.department;
         if (department && department !== 'Unassigned') {
@@ -1017,17 +1036,17 @@ router.get('/patients/:patientId/history', verifyToken, async (req, res) => {
 });
 
 // Utils
-router.get('/labs-list', verifyToken, async (req, res) => {
-    const labQuery = {};
-    if (req.user.hospitalId) labQuery.hospitalId = req.user.hospitalId;
+router.get('/labs-list', verifyToken, requireClinicalStaff, async (req, res) => {
+    const labQuery = { hospitalId: req.hospitalId || req.user.hospitalId };
     const labs = await Lab.find(labQuery).select('name _id');
     res.json({ success: true, labs });
 });
-router.get('/medicines-list', verifyToken, async (req, res) => {
+router.get('/medicines-list', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         let medicines = [];
         const Hospital = require('../models/hospital.model');
-        const h = await Hospital.findById(req.user.hospitalId).select('clinicType').lean();
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const h = await Hospital.findById(hospitalId).select('clinicType').lean();
 
         const mapInventory = (m) => ({
             _id: m._id,
@@ -1178,8 +1197,9 @@ router.get('/:doctorId/booked-slots', async (req, res) => {
                 status: { $ne: 'cancelled' }
             };
 
-            if (hospitalIdFilter) {
-                query.hospitalId = hospitalIdFilter;
+            const effectiveHospFilter = hospitalIdFilter || doctor.hospitalId;
+            if (effectiveHospFilter) {
+                query.hospitalId = effectiveHospFilter;
             }
 
             const appointments = await Appointment.find(query);
@@ -1208,11 +1228,11 @@ router.get('/:doctorId/booked-slots', async (req, res) => {
 
 // ─── Clinic Patient Reports — GET /api/doctor/clinic-patients/:clinicPatientId/reports
 // Allows doctors to view uploaded reports for a clinic patient
-router.get('/clinic-patients/:clinicPatientId/reports', verifyToken, async (req, res) => {
+router.get('/clinic-patients/:clinicPatientId/reports', verifyToken, requireClinicalStaff, async (req, res) => {
     try {
         const patient = await ClinicPatient.findOne({
             _id: req.params.clinicPatientId,
-            clinicId: req.user.hospitalId,
+            clinicId: req.hospitalId || req.user.hospitalId,
         }).select('name patientUid reports').lean();
         if (!patient) return res.status(404).json({ success: false, message: 'Patient not found' });
         res.json({ success: true, reports: patient.reports || [], patientName: patient.name, patientUid: patient.patientUid });
@@ -1227,42 +1247,42 @@ router.get('/clinic-patients/:clinicPatientId/reports', verifyToken, async (req,
 // ============================================================================
 
 // Module 1: Patient Monitoring
-router.post('/patients/register', verifyToken, doctorOpdCtrl.registerPatient);
-router.get('/patients/search', verifyToken, doctorOpdCtrl.searchPatients);
-router.get('/patients/:patientId/overview', verifyToken, doctorOpdCtrl.getPatientOverview);
+router.post('/patients/register', verifyToken, requireClinicalStaff, doctorOpdCtrl.registerPatient);
+router.get('/patients/search', verifyToken, requireClinicalStaff, doctorOpdCtrl.searchPatients);
+router.get('/patients/:patientId/overview', verifyToken, requireClinicalStaff, doctorOpdCtrl.getPatientOverview);
 
 // Module 2: Doctor Patient Tray
-router.get('/tray/today', verifyToken, doctorOpdCtrl.getTodayTray);
-router.get('/tray', verifyToken, doctorOpdCtrl.getTodayTray);
-router.patch('/tray/:appointmentId/start', verifyToken, doctorOpdCtrl.startConsultation);
-router.patch('/tray/:appointmentId/complete', verifyToken, doctorOpdCtrl.completeConsultation);
-router.patch('/tray/:appointmentId/status', verifyToken, doctorOpdCtrl.updateConsultationStatus);
+router.get('/tray/today', verifyToken, requireClinicalStaff, doctorOpdCtrl.getTodayTray);
+router.get('/tray', verifyToken, requireClinicalStaff, doctorOpdCtrl.getTodayTray);
+router.patch('/tray/:appointmentId/start', verifyToken, requireClinicalStaff, doctorOpdCtrl.startConsultation);
+router.patch('/tray/:appointmentId/complete', verifyToken, requireClinicalStaff, doctorOpdCtrl.completeConsultation);
+router.patch('/tray/:appointmentId/status', verifyToken, requireClinicalStaff, doctorOpdCtrl.updateConsultationStatus);
 
 // Module 3: Appointment Management
-router.post('/appointments', verifyToken, doctorOpdCtrl.createDoctorAppointment);
-router.patch('/appointments/:id/reschedule', verifyToken, doctorOpdCtrl.rescheduleDoctorAppointment);
-router.patch('/appointments/:id/cancel', verifyToken, doctorOpdCtrl.cancelDoctorAppointment);
-router.patch('/appointments/:id/start-consultation', verifyToken, doctorOpdCtrl.startConsultation);
-router.patch('/appointments/:id/complete-consultation', verifyToken, doctorOpdCtrl.completeConsultation);
-router.patch('/appointments/:id/status', verifyToken, doctorOpdCtrl.updateConsultationStatus);
+router.post('/appointments', verifyToken, requireClinicalStaff, doctorOpdCtrl.createDoctorAppointment);
+router.patch('/appointments/:id/reschedule', verifyToken, requireClinicalStaff, doctorOpdCtrl.rescheduleDoctorAppointment);
+router.patch('/appointments/:id/cancel', verifyToken, requireClinicalStaff, doctorOpdCtrl.cancelDoctorAppointment);
+router.patch('/appointments/:id/start-consultation', verifyToken, requireClinicalStaff, doctorOpdCtrl.startConsultation);
+router.patch('/appointments/:id/complete-consultation', verifyToken, requireClinicalStaff, doctorOpdCtrl.completeConsultation);
+router.patch('/appointments/:id/status', verifyToken, requireClinicalStaff, doctorOpdCtrl.updateConsultationStatus);
 
 // Module 4: Money Tracker
-router.post('/money-tracker/record-fee', verifyToken, doctorOpdCtrl.recordPayment);
-router.post('/appointments/:id/record-payment', verifyToken, doctorOpdCtrl.recordPayment);
-router.get('/money-tracker/summary', verifyToken, doctorOpdCtrl.getMoneySummary);
-router.get('/money-tracker/transactions', verifyToken, doctorOpdCtrl.getTransactions);
+router.post('/money-tracker/record-fee', verifyToken, requireClinicalStaff, doctorOpdCtrl.recordPayment);
+router.post('/appointments/:id/record-payment', verifyToken, requireClinicalStaff, doctorOpdCtrl.recordPayment);
+router.get('/money-tracker/summary', verifyToken, requireClinicalStaff, doctorOpdCtrl.getMoneySummary);
+router.get('/money-tracker/transactions', verifyToken, requireClinicalStaff, doctorOpdCtrl.getTransactions);
 
 // Module 5: Revisit Schedule
-router.post('/revisits/schedule', verifyToken, doctorOpdCtrl.saveFollowUpDate);
-router.patch('/appointments/:id/follow-up', verifyToken, doctorOpdCtrl.saveFollowUpDate);
-router.get('/revisits', verifyToken, doctorOpdCtrl.getRevisits);
-router.post('/revisits/:appointmentId/book-appointment', verifyToken, doctorOpdCtrl.bookRevisitAppointment);
+router.post('/revisits/schedule', verifyToken, requireClinicalStaff, doctorOpdCtrl.saveFollowUpDate);
+router.patch('/appointments/:id/follow-up', verifyToken, requireClinicalStaff, doctorOpdCtrl.saveFollowUpDate);
+router.get('/revisits', verifyToken, requireClinicalStaff, doctorOpdCtrl.getRevisits);
+router.post('/revisits/:appointmentId/book-appointment', verifyToken, requireClinicalStaff, doctorOpdCtrl.bookRevisitAppointment);
 
 // Module 6: Prescriptions
-router.post('/prescriptions', verifyToken, doctorOpdCtrl.savePrescription);
-router.get('/prescriptions/patient/:patientId', verifyToken, doctorOpdCtrl.getPatientPrescriptions);
+router.post('/prescriptions', verifyToken, requireClinicalStaff, doctorOpdCtrl.savePrescription);
+router.get('/prescriptions/patient/:patientId', verifyToken, requireClinicalStaff, doctorOpdCtrl.getPatientPrescriptions);
 
 // Module 7: Basic OPD Reports
-router.get('/reports/opd-summary', verifyToken, doctorOpdCtrl.getOpdSummaryReport);
+router.get('/reports/opd-summary', verifyToken, requireClinicalStaff, doctorOpdCtrl.getOpdSummaryReport);
 
 module.exports = router;

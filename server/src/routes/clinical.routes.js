@@ -2,19 +2,43 @@ const express = require('express');
 const router = express.Router();
 const ClinicalVisit = require('../models/clinicalVisit.model');
 const { verifyToken } = require('../middleware/auth.middleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
+const { getTenantModels } = require('../db/tenantModels');
 const auditLog = require('../middleware/audit.middleware');
-const LabReport = require('../models/labReport.model');
-const PharmacyOrder = require('../models/pharmacyOrder.model');
+const MasterLabReport = require('../models/labReport.model');
+const MasterPharmacyOrder = require('../models/pharmacyOrder.model');
 const hipAutoHook = require('../modules/abdmHip/hipAutoHook.service');
 
+const verifyClinicalStaff = (req, res, next) => {
+    const roleName = String(req.user?._roleData?.name || req.user?.role || '').toLowerCase().replace(/\s+/g, '');
+    if (roleName === 'patient') {
+        return res.status(403).json({ success: false, message: 'Clinical staff access required' });
+    }
+    return next();
+};
+
+const getClinicalModels = (req) => {
+    if (req.tenantDb) {
+        const t = getTenantModels(req.tenantDb);
+        return {
+            LabReport: t.LabReport || MasterLabReport,
+            PharmacyOrder: t.PharmacyOrder || MasterPharmacyOrder,
+        };
+    }
+    return { LabReport: MasterLabReport, PharmacyOrder: MasterPharmacyOrder };
+};
+
+router.use(verifyToken, verifyClinicalStaff, requireTenant);
+
 // 1. NURSE: Create Visit & Add Vitals
-router.post('/intake', verifyToken, async (req, res) => {
+router.post('/intake', async (req, res) => {
     try {
+        const hospitalId = req.hospitalId || req.user.hospitalId;
         const { patientId, vitals, intervalHistory, chiefComplaint } = req.body;
 
         const visit = new ClinicalVisit({
             patientId,
-            hospitalId: req.user.hospitalId,   // RLS: scope to hospital
+            hospitalId,   // RLS: scope to hospital
             intake: {
                 filledBy: req.user.id,
                 timestamp: new Date(),
@@ -35,11 +59,10 @@ router.post('/intake', verifyToken, async (req, res) => {
 });
 
 // 2. DOCTOR: Get Patient History (Audited for DPDP & ABDM Milestone 2 Compliance)
-router.get('/history/:patientId', verifyToken, auditLog('VIEW_CLINICAL_HISTORY', (req) => ({ model: 'ClinicalVisit', id: req.params.patientId })), async (req, res) => {
+router.get('/history/:patientId', auditLog('VIEW_CLINICAL_HISTORY', (req) => ({ model: 'ClinicalVisit', id: req.params.patientId })), async (req, res) => {
     try {
-        // RLS: scope by hospitalId so cross-hospital data never leaks
-        const filter = { patientId: req.params.patientId };
-        if (req.user.hospitalId) filter.hospitalId = req.user.hospitalId;
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const filter = { patientId: req.params.patientId, hospitalId };
 
         const history = await ClinicalVisit.find(filter)
             .sort({ visitDate: -1 })
@@ -53,13 +76,14 @@ router.get('/history/:patientId', verifyToken, auditLog('VIEW_CLINICAL_HISTORY',
 });
 
 // 3. DOCTOR: Finalize Diagnosis
-router.post('/diagnose/:visitId', verifyToken, async (req, res) => {
+router.post('/diagnose/:visitId', async (req, res) => {
     try {
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+        const { LabReport, PharmacyOrder } = getClinicalModels(req);
         const { diagnosis, prescription, labTests, notes } = req.body;
 
         // RLS: validate the visit belongs to this hospital before updating
-        const visitFilter = { _id: req.params.visitId };
-        if (req.user.hospitalId) visitFilter.hospitalId = req.user.hospitalId;
+        const visitFilter = { _id: req.params.visitId, hospitalId };
 
         const visit = await ClinicalVisit.findOneAndUpdate(
             visitFilter,
@@ -94,13 +118,11 @@ router.post('/diagnose/:visitId', verifyToken, async (req, res) => {
                         actualName = actualName.toLowerCase().trim();
                         const flexNamePattern = actualName.replace(/\s+/g, '\\s*');
                         
-                        const invQuery = { name: { $regex: new RegExp(`^${flexNamePattern}$`, 'i') } };
-                        if (req.user.hospitalId || visit.hospitalId) invQuery.hospitalId = req.user.hospitalId || visit.hospitalId;
+                        const invQuery = { hospitalId, name: { $regex: new RegExp(`^${flexNamePattern}$`, 'i') } };
                         
                         let invItem = await Inventory.findOne(invQuery);
                         if (!invItem) {
-                            const fallbackQuery = { name: { $regex: new RegExp(flexNamePattern, 'i') } };
-                            if (req.user.hospitalId || visit.hospitalId) fallbackQuery.hospitalId = req.user.hospitalId || visit.hospitalId;
+                            const fallbackQuery = { hospitalId, name: { $regex: new RegExp(flexNamePattern, 'i') } };
                             invItem = await Inventory.findOne(fallbackQuery);
                         }
                         
@@ -140,7 +162,7 @@ router.post('/diagnose/:visitId', verifyToken, async (req, res) => {
                     patientId: visit.patientId.toString()
                 });
                 await notif.save();
-                if (io) io.to('pharmacy').emit('new_notification', notif);
+                if (io) io.to(`hospital_${hospitalId}`).emit('new_notification', notif);
             } catch (pharmacyErr) {
                 console.error('Pharmacy order creation failed (non-blocking):', pharmacyErr.message);
             }

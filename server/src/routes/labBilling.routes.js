@@ -3,6 +3,7 @@ const router = express.Router();
 const mongoose = require('mongoose');
 
 const { verifyToken } = require('../middleware/auth.middleware');
+const { resolveTenant, isPlatformAdminUser } = require('../middleware/tenantMiddleware');
 const User = require('../models/user.model');
 const Hospital = require('../models/hospital.model');
 const LabOrder = require('../models/labOrder.model');
@@ -44,8 +45,16 @@ const verifyBillingAccess = (req, res, next) => {
         return res.status(403).json({ success: false, message: 'Access denied: Laboratory billing permissions required' });
     }
 
-    req.hospitalId = req.user.hospitalId || req.headers['x-hospital-id'] || null;
-    next();
+    return resolveTenant(req, res, () => {
+        const isCentral = isPlatformAdminUser(user);
+        req.hospitalId = isCentral
+            ? (req.hospitalId || user.hospitalId || req.headers['x-hospital-id'] || null)
+            : (req.hospitalId || user.hospitalId || null);
+        if (!req.hospitalId && !isCentral) {
+            return res.status(403).json({ success: false, message: 'Hospital tenant context required' });
+        }
+        next();
+    });
 };
 
 // Check if user is authorized to approve discounts > limit
@@ -615,7 +624,7 @@ router.post('/payments', verifyToken, verifyBillingAccess, async (req, res) => {
         if (idempotencyKey) {
             const duplicate = await LabPayment.findOne({ hospitalId, idempotencyKey });
             if (duplicate) {
-                const currentInv = await LabInvoice.findById(duplicate.invoiceId);
+                const currentInv = await LabInvoice.findOne({ _id: duplicate.invoiceId, ...(hospitalId ? { hospitalId } : {}) });
                 return res.json({
                     success: true,
                     message: 'Payment already processed (idempotency hit)',
@@ -834,7 +843,7 @@ router.get('/payments/:id/receipt', verifyToken, verifyBillingAccess, async (req
             return res.status(404).json({ success: false, message: 'Payment transaction not found' });
         }
 
-        const invoice = await LabInvoice.findById(payment.invoiceId).select('invoiceNumber items pricing paymentStatus').lean();
+        const invoice = await LabInvoice.findOne({ _id: payment.invoiceId, ...(hospitalId ? { hospitalId } : {}) }).select('invoiceNumber items pricing paymentStatus').lean();
 
         res.json({
             success: true,

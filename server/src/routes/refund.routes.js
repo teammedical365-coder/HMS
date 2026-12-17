@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const { verifyToken } = require('../middleware/auth.middleware');
-const { resolveTenant } = require('../middleware/tenantMiddleware');
+const { requireTenant } = require('../middleware/tenantMiddleware');
 const auditLog = require('../middleware/audit.middleware');
 const RefundRequest = require('../models/refundRequest.model');
 
@@ -53,7 +53,7 @@ const verifyReceptionAccess = (req, res, next) => {
 // ══════════════════════════════════════════════════════════════════════════════
 
 // 1. List all refund requests for this hospital
-router.get('/admin/refunds', verifyToken, verifyAdminAccess, resolveTenant, async (req, res) => {
+router.get('/admin/refunds', verifyToken, verifyAdminAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -92,7 +92,7 @@ router.get('/admin/refunds', verifyToken, verifyAdminAccess, resolveTenant, asyn
 });
 
 // 2. Approve refund
-router.put('/admin/refunds/:id/approve', verifyToken, verifyAdminAccess, resolveTenant,
+router.put('/admin/refunds/:id/approve', verifyToken, verifyAdminAccess, requireTenant,
     auditLog('REFUND_APPROVED', (req) => ({ model: 'RefundRequest', id: req.params.id })),
     async (req, res) => {
         try {
@@ -200,7 +200,7 @@ router.put('/admin/refunds/:id/approve', verifyToken, verifyAdminAccess, resolve
 );
 
 // 3. Reject refund
-router.put('/admin/refunds/:id/reject', verifyToken, verifyAdminAccess, resolveTenant,
+router.put('/admin/refunds/:id/reject', verifyToken, verifyAdminAccess, requireTenant,
     auditLog('REFUND_REJECTED', (req) => ({ model: 'RefundRequest', id: req.params.id })),
     async (req, res) => {
         try {
@@ -263,7 +263,7 @@ router.put('/admin/refunds/:id/reject', verifyToken, verifyAdminAccess, resolveT
 // ══════════════════════════════════════════════════════════════════════════════
 
 // 1. List approved CASH refunds pending handover
-router.get('/reception/refunds', verifyToken, verifyReceptionAccess, resolveTenant, async (req, res) => {
+router.get('/reception/refunds', verifyToken, verifyReceptionAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
@@ -293,7 +293,7 @@ router.get('/reception/refunds', verifyToken, verifyReceptionAccess, resolveTena
 });
 
 // 2. Mark cash as handed over
-router.put('/reception/refunds/:id/hand-over', verifyToken, verifyReceptionAccess, resolveTenant,
+router.put('/reception/refunds/:id/hand-over', verifyToken, verifyReceptionAccess, requireTenant,
     auditLog('REFUND_COMPLETED', (req) => ({ model: 'RefundRequest', id: req.params.id })),
     async (req, res) => {
         try {
@@ -331,9 +331,20 @@ router.put('/reception/refunds/:id/hand-over', verifyToken, verifyReceptionAcces
             if (refund.originalPaymentId) {
                 try {
                     const MasterPaymentTransaction = require('../models/paymentTransaction.model');
-                    await MasterPaymentTransaction.findByIdAndUpdate(refund.originalPaymentId, {
-                        $set: { paymentStatus: 'Refunded' }
-                    });
+                    const hospObjId = new mongoose.Types.ObjectId(hospitalId);
+                    await MasterPaymentTransaction.findOneAndUpdate(
+                        { _id: refund.originalPaymentId, hospitalId: hospObjId },
+                        { $set: { paymentStatus: 'Refunded' } }
+                    );
+                    if (req.tenantDb) {
+                        const TenantPay = getTenantModels(req.tenantDb).PaymentTransaction;
+                        if (TenantPay) {
+                            await TenantPay.findOneAndUpdate(
+                                { _id: refund.originalPaymentId, hospitalId: hospObjId },
+                                { $set: { paymentStatus: 'Refunded' } }
+                            ).catch(() => {});
+                        }
+                    }
                 } catch (pErr) {
                     console.error('Error updating original payment transaction status on cash handover:', pErr);
                 }
@@ -373,7 +384,7 @@ router.put('/reception/refunds/:id/hand-over', verifyToken, verifyReceptionAcces
 );
 
 // 3. Reception refund history
-router.get('/reception/refund-history', verifyToken, verifyReceptionAccess, resolveTenant, async (req, res) => {
+router.get('/reception/refund-history', verifyToken, verifyReceptionAccess, requireTenant, async (req, res) => {
     try {
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
