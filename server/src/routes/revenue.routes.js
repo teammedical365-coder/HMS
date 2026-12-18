@@ -2,6 +2,12 @@ const express = require('express');
 const router = express.Router();
 const Hospital = require('../models/hospital.model');
 const ClinicSubscription = require('../models/clinicSubscription.model');
+const Appointment = require('../models/appointment.model');
+const PaymentTransaction = require('../models/paymentTransaction.model');
+const PharmacyOrder = require('../models/pharmacyOrder.model');
+const LabReport = require('../models/labReport.model');
+const User = require('../models/user.model');
+const ClinicPatient = require('../models/clinicPatient.model');
 const { verifyToken } = require('../middleware/auth.middleware');
 
 const verifyCentralAdmin = async (req, res, next) => {
@@ -25,11 +31,14 @@ router.get('/system', verifyCentralAdmin, async (req, res) => {
         const now = new Date();
         const currentMonth = now.getMonth() + 1;
         const currentYear = now.getFullYear();
+        const queryStartDate = new Date(currentYear, currentMonth - 13, 1);
 
         // All hospitals/clinics
         const hospitals = await Hospital.find({ isActive: true })
             .select('name clinicType revenueModel revenueConfig subscription createdAt')
             .lean();
+
+        const activeHospitalIds = hospitals.map(h => h._id);
 
         // Group by revenue model
         const byModel = { per_patient: [], fixed_monthly: [], per_login: [] };
@@ -39,60 +48,150 @@ router.get('/system', verifyCentralAdmin, async (req, res) => {
             byModel[m].push(h);
         }
 
-        // ── Current month revenue per model ──────────────────────────────────
-
-        // Model B — per_patient: sum ClinicSubscription totalAmount
-        const perPatientIds = byModel.per_patient.map(h => h._id);
-        const currentSubs = await ClinicSubscription.find({
-            clinicId: { $in: perPatientIds },
-            month: currentMonth,
-            year: currentYear,
-        }).lean();
-        const perPatientRevenue = currentSubs.reduce((s, x) => s + (x.totalAmount || 0), 0);
-
-        // Model A — fixed_monthly: sum of monthlyFee for all active entities
-        const fixedMonthlyRevenue = byModel.fixed_monthly.reduce(
-            (s, h) => s + (h.revenueConfig?.monthlyFee || 0), 0
-        );
-
-        // Model C — per_login: future (always 0 for now)
-        const perLoginRevenue = 0;
-
-        const totalCurrentMonth = perPatientRevenue + fixedMonthlyRevenue + perLoginRevenue;
-
-        // ── Single Aggregation for all monthly & quarterly subscriptions ────────
         const startYear = currentYear - 2;
-        const allHistoricalSubs = await ClinicSubscription.aggregate([
-            { $match: { year: { $gte: startYear } } },
-            { $group: {
-                _id: { year: "$year", month: "$month" },
-                totalAmount: { $sum: "$totalAmount" }
-            }}
+
+        // Fetch SaaS subscription records + per-entity operational revenue & patient counts in parallel
+        const [
+            allHistoricalSubs,
+            userPatientCounts,
+            clinicPatientCounts,
+            appointmentRevenueAgg,
+            paymentTxnRevenueAgg,
+            pharmacyRevenueAgg,
+            labRevenueAgg,
+        ] = await Promise.all([
+            ClinicSubscription.aggregate([
+                { $match: { clinicId: { $in: activeHospitalIds }, year: { $gte: startYear } } },
+                { $group: {
+                    _id: { h: '$clinicId', y: '$year', m: '$month' },
+                    totalAmount: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                } },
+            ]).catch(() => []),
+            User.aggregate([
+                { $match: { hospitalId: { $in: activeHospitalIds }, role: 'patient', createdAt: { $gte: queryStartDate } } },
+                { $group: {
+                    _id: { h: '$hospitalId', y: { $year: '$createdAt' }, m: { $month: '$createdAt' } },
+                    count: { $sum: 1 },
+                } },
+            ]).catch(() => []),
+            ClinicPatient.aggregate([
+                { $match: { clinicId: { $in: activeHospitalIds }, createdAt: { $gte: queryStartDate } } },
+                { $group: {
+                    _id: { h: '$clinicId', y: { $year: '$createdAt' }, m: { $month: '$createdAt' } },
+                    count: { $sum: 1 },
+                } },
+            ]).catch(() => []),
+            Appointment.aggregate([
+                { $match: { hospitalId: { $in: activeHospitalIds }, $or: [{ paymentStatus: { $regex: /^paid$/i } }, { amount: { $gt: 0 } }] } },
+                { $addFields: { effDate: { $ifNull: ['$createdAt', '$appointmentDate'] } } },
+                { $match: { effDate: { $gte: queryStartDate } } },
+                { $group: {
+                    _id: { h: '$hospitalId', y: { $year: '$effDate' }, m: { $month: '$effDate' } },
+                    amount: { $sum: { $ifNull: ['$amount', 0] } },
+                } },
+            ]).catch(() => []),
+            PaymentTransaction.aggregate([
+                { $match: { hospitalId: { $in: activeHospitalIds }, paymentStatus: { $regex: /^paid$/i }, createdAt: { $gte: queryStartDate } } },
+                { $group: {
+                    _id: { h: '$hospitalId', y: { $year: '$createdAt' }, m: { $month: '$createdAt' } },
+                    amount: { $sum: { $ifNull: ['$amount', 0] } },
+                } },
+            ]).catch(() => []),
+            PharmacyOrder.aggregate([
+                { $match: { hospitalId: { $in: activeHospitalIds }, paymentStatus: { $regex: /^paid$/i }, createdAt: { $gte: queryStartDate } } },
+                { $group: {
+                    _id: { h: '$hospitalId', y: { $year: '$createdAt' }, m: { $month: '$createdAt' } },
+                    amount: { $sum: { $ifNull: ['$totalAmount', { $ifNull: ['$amount', 0] }] } },
+                } },
+            ]).catch(() => []),
+            LabReport.aggregate([
+                { $match: { hospitalId: { $in: activeHospitalIds }, paymentStatus: { $regex: /^paid$/i }, amount: { $gt: 0 }, createdAt: { $gte: queryStartDate } } },
+                { $group: {
+                    _id: { h: '$hospitalId', y: { $year: '$createdAt' }, m: { $month: '$createdAt' } },
+                    amount: { $sum: { $ifNull: ['$amount', 0] } },
+                } },
+            ]).catch(() => []),
         ]);
 
-        const subMap = new Map();
-        allHistoricalSubs.forEach(item => {
-            subMap.set(`${item._id.year}-${item._id.month}`, item.totalAmount);
-        });
+        const toLookupMap = (rows, field) => {
+            const map = new Map();
+            for (const row of rows || []) {
+                if (!row?._id?.h || !row._id.y || !row._id.m) continue;
+                map.set(`${String(row._id.h)}:${row._id.y}-${row._id.m}`, row[field] || 0);
+            }
+            return map;
+        };
 
-        // ── Last 12 months breakdown (O(1) memory lookup) ─────────────────────
+        const subMap = toLookupMap(allHistoricalSubs, 'totalAmount');
+        const userPatientMap = toLookupMap(userPatientCounts, 'count');
+        const clinicPatientMap = toLookupMap(clinicPatientCounts, 'count');
+        const apptMap = toLookupMap(appointmentRevenueAgg, 'amount');
+        const ptMap = toLookupMap(paymentTxnRevenueAgg, 'amount');
+        const pharmMap = toLookupMap(pharmacyRevenueAgg, 'amount');
+        const labMap = toLookupMap(labRevenueAgg, 'amount');
+
+        const getHospitalMonthRevenue = (hospital, y, m) => {
+            const model = hospital.revenueModel || 'per_patient';
+            const hId = String(hospital._id);
+            const hmKey = `${hId}:${y}-${m}`;
+
+            if (model === 'fixed_monthly') {
+                return hospital.revenueConfig?.monthlyFee || 0;
+            }
+            if (model === 'per_patient') {
+                const subAmt = subMap.get(hmKey) || 0;
+                const rate = hospital.subscription?.ratePerPatient || 0;
+                const newPatients = (userPatientMap.get(hmKey) || 0) + (clinicPatientMap.get(hmKey) || 0);
+                const saasAmt = Math.max(subAmt, newPatients * rate);
+                if (saasAmt > 0) return saasAmt;
+
+                // Fallback to actual collected entity billing when SaaS per-patient fee is not configured yet
+                return (
+                    Math.max(apptMap.get(hmKey) || 0, ptMap.get(hmKey) || 0) +
+                    (pharmMap.get(hmKey) || 0) +
+                    (labMap.get(hmKey) || 0)
+                );
+            }
+            return 0;
+        };
+
+        const computeMonthTotalsByModel = (y, m) => {
+            let perPatient = 0;
+            let fixedMonthly = 0;
+            let perLogin = 0;
+            for (const h of hospitals) {
+                const model = h.revenueModel || 'per_patient';
+                const amt = getHospitalMonthRevenue(h, y, m);
+                if (model === 'per_patient') perPatient += amt;
+                else if (model === 'fixed_monthly') fixedMonthly += amt;
+                else if (model === 'per_login') perLogin += amt;
+            }
+            return { perPatient, fixedMonthly, perLogin, total: perPatient + fixedMonthly + perLogin };
+        };
+
+        // ── Current month revenue per model ──────────────────────────────────
+        const curTotals = computeMonthTotalsByModel(currentYear, currentMonth);
+        const perPatientRevenue = curTotals.perPatient;
+        const fixedMonthlyRevenue = curTotals.fixedMonthly;
+        const perLoginRevenue = curTotals.perLogin;
+        const totalCurrentMonth = curTotals.total;
+
+        // ── Last 12 months breakdown ─────────────────────────────────────────
         const monthlyBreakdown = [];
         for (let i = 11; i >= 0; i--) {
             const d = new Date(currentYear, currentMonth - 1 - i, 1);
             const m = d.getMonth() + 1;
             const y = d.getFullYear();
-
-            const ppAmt = subMap.get(`${y}-${m}`) || 0;
-            const fmAmt = fixedMonthlyRevenue; // same monthly fee each month
+            const totals = computeMonthTotalsByModel(y, m);
 
             monthlyBreakdown.push({
                 month: m,
                 year: y,
                 label: d.toLocaleString('default', { month: 'short' }) + ' ' + String(y).slice(2),
-                perPatient: ppAmt,
-                fixedMonthly: fmAmt,
-                perLogin: 0,
-                total: ppAmt + fmAmt,
+                perPatient: totals.perPatient,
+                fixedMonthly: totals.fixedMonthly,
+                perLogin: totals.perLogin,
+                total: totals.total,
             });
         }
 
@@ -108,7 +207,7 @@ router.get('/system', verifyCentralAdmin, async (req, res) => {
                 const md = new Date(endDate.getFullYear(), endDate.getMonth() - mOff, 1);
                 const mm = md.getMonth() + 1;
                 const yy = md.getFullYear();
-                qTotal += (subMap.get(`${yy}-${mm}`) || 0) + fixedMonthlyRevenue;
+                qTotal += computeMonthTotalsByModel(yy, mm).total;
             }
             quarterlyBreakdown.push({ label: quarterLabel, total: qTotal });
         }
@@ -116,18 +215,15 @@ router.get('/system', verifyCentralAdmin, async (req, res) => {
         // ── Hospital list with computed charges ───────────────────────────────
         const hospitalDetails = hospitals.map(h => {
             const model = h.revenueModel || 'per_patient';
-            let currentCharge = 0;
+            const currentCharge = getHospitalMonthRevenue(h, currentYear, currentMonth);
             let rateLabel = '';
 
             if (model === 'per_patient') {
-                const sub = currentSubs.find(s => String(s.clinicId) === String(h._id));
-                currentCharge = sub?.totalAmount || 0;
-                rateLabel = `₹${h.subscription?.ratePerPatient || 0}/patient`;
+                const rate = h.subscription?.ratePerPatient || 0;
+                rateLabel = rate > 0 ? `₹${rate}/patient` : (currentCharge > 0 ? 'Operational Billing' : '₹0/patient');
             } else if (model === 'fixed_monthly') {
-                currentCharge = h.revenueConfig?.monthlyFee || 0;
                 rateLabel = `₹${h.revenueConfig?.monthlyFee || 0}/month`;
             } else if (model === 'per_login') {
-                currentCharge = 0;
                 rateLabel = `₹${h.revenueConfig?.ratePerLogin || 0}/login`;
             }
 

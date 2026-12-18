@@ -76,6 +76,8 @@ async function handleViewFile(req, res) {
       }
       res.setHeader('Content-Disposition', disposition);
       res.setHeader('Cache-Control', 'private, max-age=60');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       if (fileData.stream && typeof fileData.stream.pipe === 'function') {
         fileData.stream.on('error', (streamErr) => {
           console.error('[Files View] Stream error:', streamErr.message);
@@ -105,6 +107,7 @@ async function handleViewFile(req, res) {
     }
 
     res.setHeader('Cache-Control', 'private, max-age=60');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     return res.redirect(302, presignedUrl);
   } catch (err) {
     const status = err?.$metadata?.httpStatusCode;
@@ -125,7 +128,14 @@ async function handleViewFile(req, res) {
   }
 }
 
-router.get('/view', verifyToken, resolveTenant, handleViewFile);
+function acceptQueryTokenIfMissing(req, res, next) {
+  if (!req.headers.authorization && typeof req.query?.token === 'string' && req.query.token.trim()) {
+    req.headers.authorization = `Bearer ${req.query.token.trim()}`;
+  }
+  next();
+}
+
+router.get('/view', acceptQueryTokenIfMissing, verifyToken, resolveTenant, handleViewFile);
 
 router.handleViewFile = handleViewFile;
 module.exports = router;

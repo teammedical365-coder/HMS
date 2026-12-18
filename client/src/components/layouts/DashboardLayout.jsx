@@ -23,9 +23,10 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
     const uLocal = safeReadStorageJson('user', {});
     const effectiveUser = (user && Object.keys(user).length > 0) ? user : uLocal;
     const role = (effectiveUser?.roleName || effectiveUser?.role || '').toLowerCase();
+    const roleCleanGlobal = ((effectiveUser?.role || effectiveUser?.roleName || effectiveUser?._roleData?.name || '').toLowerCase()).replace(/[\s_-]+/g, '');
     const location = useLocation();
     const navigate = useNavigate();
-    const isCentralAdmin = (role === 'centraladmin' || role === 'superadmin');
+    const isCentralAdmin = (roleCleanGlobal === 'centraladmin' || roleCleanGlobal === 'superadmin');
     const isFreeDoctorOpd = (effectiveUser?.subscriptionPlan === 'free_doctor_opd');
     const canAccessHiuMenu = canAccessM3HiuStaffRoute(effectiveUser);
     
@@ -70,7 +71,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             return labNav;
         }
 
-        if (role === 'centraladmin' || role === 'superadmin') {
+        if (isCentralAdmin) {
             const adminNav = [
                 { label: 'System Overview', path: '/supremeadmin', icon: <FiHome />, prefetchKey: 'ca_dash', prefetchFn: () => import('../../pages/centraladmin/CentralAdminDashboard') },
                 { label: 'Question Library', path: '/admin/question-library', icon: <FiFileText />, prefetchKey: 'ca_ql', prefetchFn: () => import('../../pages/admin/AdminQuestionLibrary') },
@@ -215,7 +216,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             fallbackNav.push({ label: 'ABDM → HIU / Health Information', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
         }
         return fallbackNav;
-    }, [role, location.pathname, user?.clinicType, canAccessHiuMenu]);
+    }, [role, isCentralAdmin, location.pathname, user?.clinicType, user?.subscriptionPlan, user?._roleData?.permissions, canAccessHiuMenu]);
 
     const isPathActive = (itemPath) => {
         const currentPath = location.pathname;
@@ -386,10 +387,11 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
     const dispatch = useAppDispatch();
     const navigate = useNavigate();
     const location = useLocation();
-    const role = (user?.role || '').toLowerCase();
-    const isCentralAdmin = (role === 'centraladmin' || role === 'superadmin');
     const uLocal = safeReadStorageJson('user', {});
-    const isFreeDoctorOpd = (user?.subscriptionPlan === 'free_doctor_opd' || uLocal?.subscriptionPlan === 'free_doctor_opd');
+    const effectiveTopUser = (user && Object.keys(user).length > 0) ? user : uLocal;
+    const roleClean = ((effectiveTopUser?.role || effectiveTopUser?.roleName || effectiveTopUser?._roleData?.name || '').toLowerCase()).replace(/[\s_-]+/g, '');
+    const isCentralAdmin = (roleClean === 'centraladmin' || roleClean === 'superadmin');
+    const isFreeDoctorOpd = (effectiveTopUser?.subscriptionPlan === 'free_doctor_opd' || uLocal?.subscriptionPlan === 'free_doctor_opd');
     const [dropdownOpen, setDropdownOpen] = useState(false);
     const dropdownRef = useRef(null);
 

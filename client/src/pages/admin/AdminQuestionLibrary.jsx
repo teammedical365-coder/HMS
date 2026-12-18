@@ -775,12 +775,16 @@ const AdminQuestionLibrary = () => {
                         <span className="ql-q-number">Q{index + 1}</span>
                     </div>
                     <div className="ql-question-main">
-                        <h4 className="ql-question-text">{getTranslatedClinicalText(item.q, currentLang)}</h4>
+                        <h4 className="ql-question-text">
+                            {item.translations?.[currentLang]?.q ||
+                                (currentLang !== 'en' && item[`q_${currentLang}`]) ||
+                                getTranslatedClinicalText(item.q, currentLang)}
+                        </h4>
                         <div className="ql-question-meta">
                             <span className="ql-question-type-badge">{getTypeLabel(item.type)}</span>
                             {item.parentQ && (
                                 <span className="ql-condition-badge">
-                                    <FaBolt /> {getUIText('onlyShownIf', currentLang).replace('{parentQ}', getTranslatedClinicalText(item.parentQ, currentLang)).replace('{condition}', item.condition)}
+                                    <FaBolt /> {getUIText('onlyShownIf', currentLang).replace('{parentQ}', getTranslatedClinicalText(item.parentQ, currentLang)).replace('{condition}', getTranslatedClinicalText(item.condition, currentLang))}
                                 </span>
                             )}
                         </div>
@@ -1183,7 +1187,9 @@ const AdminQuestionLibrary = () => {
                                         {(currentCategories[cat] || []).map((q, qIdx) => (
                                             <div key={qIdx}>
                                                 <label style={{ display: 'block', fontSize: '12.5px', fontWeight: 600, color: '#334155', marginBottom: '4px' }}>
-                                                    {getTranslatedClinicalText(q.q, currentLang)}
+                                                    {q.translations?.[currentLang]?.q ||
+                                                        (currentLang !== 'en' && q[`q_${currentLang}`]) ||
+                                                        getTranslatedClinicalText(q.q, currentLang)}
                                                 </label>
                                                 {q.type === 'textarea' ? (
                                                     <textarea rows="2" placeholder={getUIText('doctorNotes', currentLang)} style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px' }} />

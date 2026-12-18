@@ -576,11 +576,11 @@ const AIAssistant = () => {
         setReportSuggestions(null);
 
         try {
-            const res = await reportAPI.generateSummary(
+            const res = await reportAPI.generateAISummary(
                 selectedReport.url,
                 selectedReport.mimeType || 'application/pdf',
-                selectedPatient?._id,
-                selectedReport.fileName || selectedReport.name || ''
+                selectedReport.fileName || selectedReport.name || '',
+                selectedPatient?._id
             );
 
             if (res && res.success && res.summary) {
@@ -849,7 +849,7 @@ const AIAssistant = () => {
     );
 
     return (
-        <div className="cca-exact-page-container">
+        <div className={`cca-exact-page-container ${activeTab === 'chat' ? 'is-chat-tab-locked' : ''}`}>
 
             {/* ── Top Header Card with Title & Clean AI Tokens Status Indicator ── */}
             <div className="cca-exact-top-header-card">
@@ -972,8 +972,8 @@ const AIAssistant = () => {
                 </div>
             </div>
 
-            {/* ── Compact Single-Line Selected Patient Summary Strip Directly Below Search+Tabs Row ── */}
-            {selectedPatient && (
+            {/* ── Compact Single-Line Selected Patient Summary Strip (Hidden on Chat Tab) ── */}
+            {selectedPatient && activeTab !== 'chat' && (
                 <div className="cca-patient-single-strip">
                     <div className="cca-pss-left">
                         <div className="cca-exact-avatar-circle" style={{ width: '32px', height: '32px', fontSize: '12px' }}>
@@ -1621,7 +1621,7 @@ const AIAssistant = () => {
 
                             <div
                                 className="cca-chat-history-list"
-                                onWheel={handleScrollBoundaryWheel}
+                                data-lenis-prevent
                             >
                                 {chatSessions.length === 0 ? (
                                     <div className="cca-chat-history-empty">
@@ -1691,7 +1691,7 @@ const AIAssistant = () => {
 
                                 <div
                                     className="cca-exact-chat-stream dedicated"
-                                    onWheel={handleScrollBoundaryWheel}
+                                    data-lenis-prevent
                                 >
                                     {chatMessages.map((msg, i) => (
                                         <AIResponseRenderer

@@ -1069,7 +1069,6 @@ const Admin = () => {
                                             <th className="staff-col-hospital">Hospital</th>
                                             <th className="staff-col-plan">Plan Name</th>
                                             <th className="staff-col-role">Role</th>
-                                            <th className="staff-col-location">Location</th>
                                             <th className="staff-col-email">Email</th>
                                             <th className="staff-col-phone">Phone</th>
                                             <th className="staff-col-actions">Actions</th>
@@ -1127,7 +1126,6 @@ const Admin = () => {
                                             <th className="staff-col-hospital">Hospital</th>
                                             <th className="staff-col-plan">Plan Name</th>
                                             <th className="staff-col-role">Role</th>
-                                            <th className="staff-col-location">Location</th>
                                             <th className="staff-col-email">Email</th>
                                             <th className="staff-col-phone">Phone</th>
                                             <th className="staff-col-actions">Actions</th>
@@ -1170,17 +1168,6 @@ const Admin = () => {
                                                     <td className="staff-col-role">
                                                         <span className="staff-role-tag">
                                                             {(userItem.role || 'No Role').toUpperCase()}
-                                                        </span>
-                                                    </td>
-                                                    <td className="staff-col-location">
-                                                        <span style={{ fontSize: '12px', color: '#334155', fontWeight: 500 }}>
-                                                            {userItem.locationCode || userItem.locationName ? (
-                                                                <span className="staff-role-tag" style={{ background: '#f0fdf4', color: '#166534', border: '1px solid #bbf7d0' }}>
-                                                                    {userItem.locationName || userItem.locationCode}
-                                                                </span>
-                                                            ) : isLabRole(userItem.role) ? (
-                                                                <span style={{ color: '#64748b', fontSize: '11px' }}>Primary Hub</span>
-                                                            ) : '—'}
                                                         </span>
                                                     </td>
                                                     <td className="staff-col-email">{userItem.email}</td>

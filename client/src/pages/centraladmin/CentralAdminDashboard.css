@@ -2048,9 +2048,9 @@
 /* Responsiveness for Create Hospital form & Entire Central Admin Dashboard */
 @media (max-width: 1024px) {
   .centraladmin-page {
-    margin: -20px -20px;
+    margin: 0;
     padding: 16px 20px 40px;
-    width: calc(100% + 40px);
+    width: 100%;
   }
   .cad-create-hospital-grid {
     grid-template-columns: 1fr;
@@ -2062,9 +2062,9 @@
 
 @media (max-width: 768px) {
   .centraladmin-page {
-    margin: -16px -16px;
+    margin: 0;
     padding: 14px 16px 40px;
-    width: calc(100% + 32px);
+    width: 100%;
   }
   
   .cad-header-row {
@@ -2125,9 +2125,9 @@
 
 @media (max-width: 480px) {
   .centraladmin-page {
-    margin: -12px -12px;
+    margin: 0;
     padding: 12px 12px 30px;
-    width: calc(100% + 24px);
+    width: 100%;
   }
 
   .cad-title-group {

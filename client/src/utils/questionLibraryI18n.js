@@ -860,6 +860,27 @@ export const DEPARTMENT_TRANSLATIONS = {
         te: "సాధారణ (General)",
         ur: "عام (General)",
         es: "General"
+    },
+    "IVF & Fertility": {
+        hi: "आईवीएफ एवं प्रजनन (IVF & Fertility)"
+    },
+    "General Surgery": {
+        hi: "सामान्य शल्य चिकित्सा (General Surgery)"
+    },
+    "Urology": {
+        hi: "यूरोलॉजी (मूत्र रोग)"
+    },
+    "Nephrology": {
+        hi: "नेफ्रोलॉजी (गुर्दा रोग)"
+    },
+    "Oncology": {
+        hi: "ऑन्कोलॉजी (कैंसर रोग)"
+    },
+    "Psychiatry": {
+        hi: "मनोरोग चिकित्सा (Psychiatry)"
+    },
+    "Anesthesiology": {
+        hi: "एनेस्थिसियोलॉजी (निश्चेतना विभाग)"
     }
 };
 
@@ -984,6 +1005,63 @@ export const CATEGORY_TRANSLATIONS = {
         te: "దంత & నోటి ఆరోగ్య చరిత్ర",
         ur: "دانتوں اور منہ کی صحت کی تاریخ",
         es: "Historial Dental y de Salud Bucal"
+    },
+    "General Health & Lifestyle": {
+        hi: "सामान्य स्वास्थ्य एवं जीवनशैली"
+    },
+    "Exertion & Functional Capacity": {
+        hi: "परिश्रम एवं कार्यक्षमता"
+    },
+    "Ear, Nose & Throat Assessment": {
+        hi: "कान, नाक एवं गला मूल्यांकन"
+    },
+    "Skin, Hair & Nail Evaluation": {
+        hi: "त्वचा, बाल एवं नाखून मूल्यांकन"
+    },
+    "Eye Health & Vision Examination": {
+        hi: "आंखों का स्वास्थ्य एवं दृष्टि परीक्षण"
+    },
+    "Neurological Assessment": {
+        hi: "न्यूरोलॉजिकल मूल्यांकन"
+    },
+    "Digestive Health Profile": {
+        hi: "पाचन स्वास्थ्य प्रोफ़ाइल"
+    },
+    "Respiratory & Chest Assessment": {
+        hi: "श्वसन एवं छाती मूल्यांकन"
+    },
+    "Oral Health & Dental Assessment": {
+        hi: "मुख स्वास्थ्य एवं दंत मूल्यांकन"
+    },
+    "Fertility & Reproductive Health Evaluation": {
+        hi: "प्रजनन एवं गर्भधारण स्वास्थ्य मूल्यांकन"
+    },
+    "Fertility Intake & Reproductive History": {
+        hi: "प्रजनन सेवन एवं इतिहास"
+    },
+    "Surgical Evaluation & History": {
+        hi: "शल्य चिकित्सा मूल्यांकन एवं इतिहास"
+    },
+    "Pre-Operative Assessment & Surgical History": {
+        hi: "ऑपरेशन पूर्व मूल्यांकन एवं शल्य इतिहास"
+    },
+    "Urinary & Renal Tract Evaluation": {
+        hi: "मूत्र एवं गुर्दा मार्ग मूल्यांकन"
+    },
+    "Urinary & Renal Tract Intake": {
+        hi: "मूत्र एवं गुर्दा मार्ग सेवन"
+    },
+    "Kidney Health Assessment": {
+        hi: "गुर्दा (किडनी) स्वास्थ्य मूल्यांकन"
+    },
+    "Oncology History & Symptoms": {
+        hi: "ऑन्कोलॉजी इतिहास एवं लक्षण"
+    },
+    "Mental Health & Behavioral Screening": {
+        hi: "मानसिक स्वास्थ्य एवं व्यवहार स्क्रीनिंग"
+    },
+    "Anesthesia": {
+        hi: "निश्चेतना (एनेस्थीसिया)"
     }
 };
 
@@ -1317,7 +1395,576 @@ export const CLINICAL_TEXT_DICTIONARY = {
         te: "తరచుగా విరేచనాలు / డయేరియా",
         ur: "بار بار دست / اسہال",
         es: "Heces sueltas frecuentes / Diarrea"
-    }
+    },
+
+    // General Medicine & General
+    "What is your main health concern or problem, and when did it start?": { hi: "आपकी मुख्य स्वास्थ्य समस्या या परेशानी क्या है, और यह कब शुरू हुई?" },
+    "Fever & Chills (<3 days)": { hi: "बुखार एवं ठंड लगना (<3 दिन)" },
+    "Persistent Cough & Throat Irritation": { hi: "लगातार खांसी और गले में खराश" },
+    "Severe Body Aches & Weakness": { hi: "तेज बदन दर्द और कमजोरी" },
+    "Headache & Dizziness": { hi: "सिरदर्द और चक्कर आना" },
+    "Abdominal Pain & Acidity": { hi: "पेट दर्द और एसिडिटी" },
+    "Routine Health Checkup": { hi: "नियमित स्वास्थ्य जांच" },
+    "Have you been hospitalized or had surgery in the past 2-3 years?": { hi: "क्या आप पिछले 2-3 वर्षों में अस्पताल में भर्ती हुए हैं या आपकी कोई सर्जरी हुई है?" },
+    "List all ongoing daily medications, dosages, and health supplements": { hi: "वर्तमान में ली जाने वाली सभी दैनिक दवाएं, खुराक और स्वास्थ्य सप्लीमेंट लिखें" },
+    "No Daily Medications": { hi: "कोई दैनिक दवा नहीं" },
+    "Diabetes Tablets (Metformin, etc.)": { hi: "मधुमेह की गोलियां (मेटफॉर्मिन आदि)" },
+    "Blood Pressure Tablets (Telmisartan, etc.)": { hi: "ब्लड प्रेशर की गोलियां (टेल्मिसार्टन आदि)" },
+    "Thyroid Medicine (Thyronorm, etc.)": { hi: "थायराइड की दवा (थायरोनॉर्म आदि)" },
+    "Multivitamins / Calcium": { hi: "मल्टीविटामिन / कैल्शियम" },
+    "Family history of chronic conditions (Diabetes, High BP, Kidney Disease, Thyroid)?": { hi: "क्या परिवार में पुरानी बीमारियों (मधुमेह, हाई बीपी, किडनी रोग, थायराइड) का इतिहास है?" },
+    "Constitutional symptoms present currently": { hi: "वर्तमान में मौजूद सामान्य लक्षण" },
+    "Fever / Chills": { hi: "बुखार / ठंड लगना" },
+    "Unexplained Weight Loss": { hi: "अकारण वजन कम होना" },
+    "Extreme Fatigue / Weakness": { hi: "अत्यधिक थकान / कमजोरी" },
+    "Loss of Appetite": { hi: "भूख न लगना" },
+    "Disturbed Sleep / Insomnia": { hi: "नींद में गड़बड़ी / अनिद्रा" },
+    "Generalized Body Aches": { hi: "पूरे शरीर में दर्द" },
+    "Any known drug allergies (e.g. Penicillin, Sulfa, Paracetamol, Aspirin)?": { hi: "क्या किसी दवा से ज्ञात एलर्जी है (जैसे पेनिसिलिन, सल्फा, पैरासिटामोल, एस्पिरिन)?" },
+    "No Known Drug Allergies (NKDA)": { hi: "किसी दवा से कोई ज्ञात एलर्जी नहीं (NKDA)" },
+    "Penicillin / Amoxicillin": { hi: "पेनिसिलिन / एमोक्सिसिलिन" },
+    "Sulfa Drugs": { hi: "सल्फा दवाएं" },
+    "Aspirin / NSAIDs": { hi: "एस्पिरिन / दर्द निवारक (NSAIDs)" },
+    "Paracetamol": { hi: "पैरासिटामोल" },
+    "Other Drug Allergy": { hi: "अन्य दवा से एलर्जी" },
+    "Appetite and dietary habits status": { hi: "भूख और खान-पान की आदतों की स्थिति" },
+    "Normal Appetite": { hi: "सामान्य भूख" },
+    "Significantly Reduced": { hi: "काफी कम भूख" },
+    "Increased Hunger (Polyphagia)": { hi: "अत्यधिक भूख लगना" },
+    "Nausea on Eating": { hi: "खाने पर जी मिचलाना" },
+    "Bowel and bladder regularities": { hi: "मल और मूत्र त्याग की नियमितता" },
+    "Normal Regular": { hi: "सामान्य एवं नियमित" },
+    "Constipation": { hi: "कब्ज" },
+    "Frequent Loose Stools": { hi: "बार-बार पतले दस्त" },
+    "Burning on Urination": { hi: "पेशाब में जलन" },
+    "Frequent Night Urination (Nocturia)": { hi: "रात में बार-बार पेशाब आना" },
+
+    // Cardiology extra & options
+    "Today (Sudden Onset)": { hi: "आज (अचानक शुरुआत)" },
+    "Past 2-3 Days": { hi: "पिछले 2-3 दिनों से" },
+    "Past 1-2 Weeks": { hi: "पिछले 1-2 सप्ताह से" },
+    "More than 1 Month": { hi: "1 महीने से अधिक" },
+    "Intermittent / Occasional": { hi: "रुक-रुक कर / कभी-कभी" },
+    "Blood Pressure Tablets (Antihypertensive)": { hi: "ब्लड प्रेशर की गोलियां" },
+    "Blood Thinners (Aspirin / Clopidogrel)": { hi: "खून पतला करने की दवा (एस्पिरिन / क्लोपिडोग्रेल)" },
+    "Cholesterol Lowering (Statins)": { hi: "कोलेस्ट्रॉल कम करने की दवा (स्टैटिन)" },
+    "Diabetes Medications": { hi: "मधुमेह (डायबिटीज) की दवाएं" },
+    "None": { hi: "कोई नहीं" },
+    "Shortness of Breath on Exertion": { hi: "मेहनत या चलने पर सांस फूलना" },
+    "No Chest Pain (Only Palpitations)": { hi: "सीने में दर्द नहीं (केवल घबराहट/धड़कन तेज होना)" },
+    "Do you experience breathlessness climbing 1-2 flights of stairs or walking fast?": { hi: "क्या 1-2 मंजिल सीढ़ियां चढ़ने या तेज चलने पर आपकी सांस फूलती है?" },
+    "Have you noticed any swelling in both feet or ankles in the evening?": { hi: "क्या आपने शाम को दोनों पैरों या टखनों में सूजन महसूस की है?" },
+    "Have you ever felt dizzy, lightheaded, or fainted recently?": { hi: "क्या आपको हाल ही में चक्कर आए हैं, सिर हल्का लगा है या बेहोशी हुई है?" },
+
+    // ENT options
+    "Today (<24 hours)": { hi: "आज (<24 घंटे)" },
+    "2 to 3 Days ago": { hi: "2 से 3 दिन पहले" },
+    "1 to 2 Weeks ago": { hi: "1 से 2 सप्ताह पहले" },
+    "Chronic / Recurring (>1 month)": { hi: "पुरानी / बार-बार होने वाली (>1 महीना)" },
+    "Antibiotics (e.g. Augmentin, Azithromycin)": { hi: "एंटीबायोटिक्स (जैसे ऑगमेंटिन, एज़िथ्रोमाइसिन)" },
+    "Painkillers / Anti-inflammatory": { hi: "दर्द निवारक / सूजन कम करने वाली दवा" },
+    "Antiallergic (Cetirizine / Montelukast)": { hi: "एलर्जी की दवा (सेटिरिज़िन / मोंटेलुकास्ट)" },
+    "Nasal Spray / Ear Drops": { hi: "नेज़ल स्प्रे / कान की बूंदें" },
+    "1 - Very Mild": { hi: "1 - बहुत हल्का" },
+    "3 - Mild": { hi: "3 - हल्का" },
+    "5 - Moderate": { hi: "5 - मध्यम" },
+    "7 - Severe": { hi: "7 - तेज" },
+    "9 - Very Severe": { hi: "9 - बहुत तेज" },
+    "10 - Unbearable": { hi: "10 - असहनीय" },
+
+    // Orthopedics
+    "Recent Injury / Fall / Trauma": { hi: "हाल की चोट / गिरना / आघात" },
+    "Gradual Onset (<1 Month)": { hi: "धीरे-धीरे शुरुआत (<1 महीना)" },
+    "Chronic Pain (3+ Months)": { hi: "पुराना दर्द (3+ महीने)" },
+    "Post-Workout / Heavy Lifting Strain": { hi: "व्यायाम / भारी वजन उठाने से खिंचाव" },
+    "Have you had prior X-rays, MRI scans, or physiotherapy for this condition?": { hi: "क्या आपने इस समस्या के लिए पहले एक्स-रे, एमआरआई स्कैन या फिजियोथेरेपी करवाई है?" },
+    "What pain relief tablets, ointments, or calcium/vitamin D supplements are you taking?": { hi: "आप कौन सी दर्द निवारक गोलियां, मलहम या कैल्शियम/विटामिन डी सप्लीमेंट ले रहे हैं?" },
+    "Pain Relief Gel / Spray": { hi: "दर्द निवारक जेल / स्प्रे" },
+    "NSAID Painkillers (Diclofenac, etc.)": { hi: "दर्द निवारक गोलियां (डाइक्लोफेनाक आदि)" },
+    "Calcium & Vitamin D3 Supplements": { hi: "कैल्शियम और विटामिन D3 सप्लीमेंट" },
+    "Muscle Relaxants": { hi: "मांसपेशियों को आराम देने वाली दवाएं" },
+    "Does any family member suffer from Arthritis, Gout, Spondylitis, or Osteoporosis?": { hi: "क्या परिवार के किसी सदस्य को गठिया (Arthritis), गाउट, स्पॉन्डिलाइटिस या ऑस्टियोपोरोसिस है?" },
+    "Are you able to put weight on the affected limb and walk without support?": { hi: "क्या आप प्रभावित अंग पर वजन डालकर बिना सहारे के चल सकते हैं?" },
+    "Associated symptoms observed": { hi: "देखे गए संबंधित लक्षण" },
+    "Joint Swelling / Warmth": { hi: "जोड़ों में सूजन / गर्माहट" },
+    "Morning Stiffness (>30 mins)": { hi: "सुबह जकड़न (>30 मिनट)" },
+    "Joint Clicking / Locking": { hi: "जोड़ों से आवाज आना / अटकना" },
+    "Numbness / Tingling in Limbs": { hi: "हाथ-पैरों में सुन्नपन / झुनझुनी" },
+    "Restricted Joint Movement": { hi: "जोड़ों की गति में कमी" },
+
+    // Pediatrics
+    "When did the child's fever, cough, vomiting, or symptoms first appear?": { hi: "बच्चे को बुखार, खांसी, उल्टी या अन्य लक्षण सबसे पहले कब दिखाई दिए?" },
+    "1-2 Days ago": { hi: "1-2 दिन पहले" },
+    "3-5 Days ago": { hi: "3-5 दिन पहले" },
+    "More than 1 Week": { hi: "1 सप्ताह से अधिक" },
+    "Has the child visited a clinic or received emergency pediatric care for this episode?": { hi: "क्या इस समस्या के लिए बच्चे को पहले किसी क्लिनिक या इमरजेंसी बाल चिकित्सा केंद्र में दिखाया गया है?" },
+    "What syrups, drops, or fever medicines (with dose & time) were given?": { hi: "बच्चे को कौन से सिरप, ड्रॉप्स या बुखार की दवाएं (खुराक और समय के साथ) दी गई हैं?" },
+    "Paracetamol Syrup (Crocin / Calpol)": { hi: "पैरासिटामोल सिरप (क्रोसिन / कैलपोल)" },
+    "Ibuprofen / Mefenamic Acid Syrup": { hi: "इबुप्रोफेन / मेफेनैमिक एसिड सिरप" },
+    "Cough / Cold Drops": { hi: "खांसी / जुकाम की ड्रॉप्स" },
+    "Antibiotic Syrup": { hi: "एंटीबायोटिक सिरप" },
+    "Is the child's vaccination / immunization schedule completely up-to-date?": { hi: "क्या बच्चे का टीकाकरण (वैक्सीनेशन) शेड्यूल पूरी तरह से अप-टू-डेट है?" },
+    "Feeding, fluid intake, and active urine output status": { hi: "खान-पान, तरल पदार्थ का सेवन और पेशाब की स्थिति" },
+    "Normal Feeding & Playful": { hi: "सामान्य खान-पान और सक्रिय/खेलना" },
+    "Mildly Reduced Oral Intake": { hi: "खान-पान में हल्की कमी" },
+    "Lethargic / Decreased Urine Output": { hi: "सुस्ती / पेशाब में कमी" },
+    "Refusing All Feeds / Vomiting Everything": { hi: "कुछ भी न खाना-पीना / हर चीज की उल्टी करना" },
+    "Family history of childhood asthma, eczema, or food allergies": { hi: "क्या परिवार में बचपन के अस्थमा, एक्जिमा या भोजन से एलर्जी का इतिहास है?" },
+
+    // Gynecology & Obstetrics
+    "What is your menstrual cycle regularity and date of Last Menstrual Period (LMP)?": { hi: "आपके मासिक धर्म चक्र की नियमितता और अंतिम मासिक धर्म (LMP) की तारीख क्या है?" },
+    "Regular Cycle (28-30 Days)": { hi: "नियमित चक्र (28-30 दिन)" },
+    "Irregular / Delayed Periods": { hi: "अनियमित / देरी से मासिक धर्म" },
+    "Missed Period (Possible Pregnancy)": { hi: "मासिक धर्म छूटना (संभावित गर्भावस्था)" },
+    "Post-Menopausal": { hi: "रजोनिवृत्ति के बाद (Post-Menopausal)" },
+    "Obstetric history (Number of Pregnancies, Deliveries, Miscarriages)": { hi: "प्रसूति इतिहास (गर्भधारण, प्रसव और गर्भपात की संख्या)" },
+    "Nulliparous (Never Pregnant)": { hi: "कभी गर्भवती नहीं हुई (Nulliparous)" },
+    "G1P0 (First Pregnancy)": { hi: "पहली गर्भावस्था (G1P0)" },
+    "G2P1 (1 Living Child)": { hi: "1 जीवित संतान (G2P1)" },
+    "Multi-gravida (2+ Deliveries)": { hi: "दो या अधिक प्रसव (Multi-gravida)" },
+    "History of Miscarriage / Abortion": { hi: "गर्भपात (Miscarriage) का इतिहास" },
+    "Are you currently taking hormonal tablets, birth control pills, or thyroid medicines?": { hi: "क्या आप वर्तमान में हार्मोनल गोलियां, गर्भनिरोधक गोलियां या थायराइड की दवा ले रही हैं?" },
+    "Thyroid Tablets (Thyronorm, etc.)": { hi: "थायराइड की गोलियां (थायरोनॉर्म आदि)" },
+    "Birth Control / Contraceptive Pills": { hi: "गर्भनिरोधक गोलियां" },
+    "Progesterone / Hormone Therapy": { hi: "प्रोजेस्टेरोन / हार्मोन थेरेपी" },
+    "Folic Acid / Prenatal Vitamins": { hi: "फोलिक एसिड / प्रसवपूर्व विटामिन" },
+    "Family history of PCOS, endometriosis, ovarian cysts, or breast cancer?": { hi: "क्या परिवार में पीसीओएस (PCOS), एंडोमेट्रियोसिस, ओवेरियन सिस्ट या स्तन कैंसर का इतिहास है?" },
+    "Primary gynecological concerns present": { hi: "वर्तमान मुख्य स्त्री रोग संबंधी समस्याएं" },
+    "Severe Menstrual Cramps (Dysmenorrhea)": { hi: "मासिक धर्म के दौरान तेज ऐंठन/दर्द" },
+    "Heavy Menstrual Bleeding (Menorrhagia)": { hi: "मासिक धर्म में अत्यधिक रक्तस्राव" },
+    "Abnormal White / Foul Discharge": { hi: "असामान्य सफेद या दुर्गंधयुक्त स्राव" },
+    "Lower Abdominal / Pelvic Pain": { hi: "पेट के निचले हिस्से / पेडू में दर्द" },
+    "Difficulty Conceiving (Infertility)": { hi: "गर्भधारण में कठिनाई (बांझपन)" },
+    "Hot Flashes / Mood Changes": { hi: "गर्म झटके (Hot Flashes) / मूड में बदलाव" },
+    "What was the date of your Last Menstrual Period (LMP)?": { hi: "आपके अंतिम मासिक धर्म (LMP) की तारीख क्या थी?" },
+    "Regular (28-30 Days Cycle)": { hi: "नियमित (28-30 दिन का चक्र)" },
+    "Have you consulted a gynecologist or had prior pelvic ultrasound scans?": { hi: "क्या आपने पहले किसी स्त्री रोग विशेषज्ञ से सलाह ली है या पेल्विक अल्ट्रासाउंड करवाया है?" },
+    "Are you currently taking any hormonal pills, thyroid medication, iron, or folic acid?": { hi: "क्या आप वर्तमान में कोई हार्मोनल गोलियां, थायराइड की दवा, आयरन या फोलिक एसिड ले रही हैं?" },
+    "Thyroid Medicine (Thyronorm)": { hi: "थायराइड की दवा (थायरोनॉर्म)" },
+    "Folic Acid / Iron Supplements": { hi: "फोलिक एसिड / आयरन सप्लीमेंट" },
+    "Oral Contraceptive / Hormonal Pills": { hi: "गर्भनिरोधक / हार्मोनल गोलियां" },
+    "PCOD Medications": { hi: "पीसीओडी (PCOD) की दवाएं" },
+    "Is there a family history of PCOD/PCOS, Fibroids, Diabetes, or Gynae issues?": { hi: "क्या परिवार में पीसीओडी/पीसीओएस, फाइब्रॉएड, मधुमेह या स्त्री रोग की समस्याओं का इतिहास है?" },
+    "Primary complaints and symptoms experienced": { hi: "मुख्य शिकायतें और अनुभव किए गए लक्षण" },
+    "Severe Cramps / Pelvic Pain": { hi: "तेज ऐंठन / पेडू में दर्द" },
+    "Heavy Bleeding with Clots": { hi: "थक्कों के साथ अत्यधिक रक्तस्राव" },
+    "Abnormal Vaginal Discharge / Itching": { hi: "असामान्य योनि स्राव / खुजली" },
+    "Morning Sickness / Nausea": { hi: "सुबह की कमजोरी / जी मिचलाना" },
+    "Difficulty in Conceiving": { hi: "गर्भधारण में कठिनाई" },
+    "Obstetric history: Total prior pregnancies (Gravida / Para / Living / Abortion)": { hi: "प्रसूति इतिहास: कुल पूर्व गर्भधारण (ग्रेविडा / पैरा / जीवित / गर्भपात)" },
+    "Nulliparous (First Pregnancy / None)": { hi: "पहली गर्भावस्था / कोई नहीं" },
+    "Gravida 1 (G1)": { hi: "प्रथम गर्भ (G1)" },
+    "Gravida 2 (G2)": { hi: "द्वितीय गर्भ (G2)" },
+    "Gravida 3 or more (Multigravida)": { hi: "3 या अधिक गर्भधारण (Multigravida)" },
+    "Have you pregnant Before": { hi: "क्या आप पहले गर्भवती हुई हैं?" },
+
+    // Dermatology
+    "When did the skin rash, itching, pigmentation, or hair fall start?": { hi: "त्वचा पर दाने, खुजली, दाग-धब्बे या बाल झड़ना कब शुरू हुआ?" },
+    "Acute (<1 Week)": { hi: "अचानक / तीव्र (<1 सप्ताह)" },
+    "1 to 4 Weeks ago": { hi: "1 से 4 सप्ताह पहले" },
+    "Chronic (>3 Months)": { hi: "पुराना (>3 महीने)" },
+    "Seasonal / Recurring": { hi: "मौसमी / बार-बार होने वाला" },
+    "Have you used steroid creams, laser treatments, or medicated lotions?": { hi: "क्या आपने स्टेरॉयड क्रीम, लेज़र ट्रीटमेंट या दवायुक्त लोशन का उपयोग किया है?" },
+    "Current skincare products, sunscreens, or oral medications in use": { hi: "वर्तमान में उपयोग किए जाने वाले स्किनकेयर उत्पाद, सनस्क्रीन या खाने की दवाएं" },
+    "Topical Steroid Creams (Betnovate, etc.)": { hi: "स्टेरॉयड क्रीम (बेटनोवेट आदि)" },
+    "Antifungal Cream / Tablets": { hi: "एंटीफंगल क्रीम / गोलियां" },
+    "Antihistamine / Antiallergy Tablets": { hi: "एंटीहिस्टामाइन / एलर्जी की गोलियां" },
+    "Minoxidil / Hair Serums": { hi: "मिनोक्सिडिल / हेयर सीरम" },
+    "Family history of Psoriasis, Eczema, Vitiligo, or severe Acne?": { hi: "क्या परिवार में सोरायसिस, एक्जिमा, सफेद दाग (Vitiligo) या गंभीर मुंहासों का इतिहास है?" },
+    "Location and character of skin lesions": { hi: "त्वचा के दानों/घावों का स्थान और स्वरूप" },
+    "Face / Forehead Acne": { hi: "चेहरे / माथे पर मुंहासे" },
+    "Scalp Dandruff / Patchy Hair Loss": { hi: "सिर में रूसी / जगह-जगह से बाल झड़ना" },
+    "Body Itchy Red Rashes": { hi: "शरीर पर खुजली वाले लाल दाने" },
+    "Fungal Rings (Groin / Armpits)": { hi: "दाद / फंगल रिंग (जांघों / बगल में)" },
+    "Dark Pigmentation / Melasma": { hi: "काले धब्बे / झाइयां (मेलास्मा)" },
+    "Nail Discoloration / Brittleness": { hi: "नाखूनों का रंग बदलना / टूटना" },
+    "When did the skin rash, itching, boil, or hair loss first appear?": { hi: "त्वचा पर दाने, खुजली, फोड़ा या बाल झड़ना सबसे पहले कब शुरू हुआ?" },
+    "1 to 3 Months ago": { hi: "1 से 3 महीने पहले" },
+    "Long-standing / Chronic": { hi: "लंबे समय से / पुराना" },
+    "Have you applied any steroid creams, home remedies, or taken skin treatments before?": { hi: "क्या आपने पहले कोई स्टेरॉयड क्रीम, घरेलू उपचार या त्वचा का इलाज करवाया है?" },
+    "List all oral medicines, supplements, soaps, oils, or cosmetics started recently": { hi: "हाल ही में शुरू की गई सभी खाने की दवाएं, सप्लीमेंट, साबुन, तेल या कॉस्मेटिक्स लिखें" },
+    "New Soap / Cosmetic / Perfume": { hi: "नया साबुन / कॉस्मेटिक / परफ्यूम" },
+    "Antifungal / Antibacterial Cream": { hi: "एंटीफंगल / एंटीबैक्टीरियल क्रीम" },
+    "Oral Antiallergic Tablets": { hi: "खाने की एलर्जी की गोलियां" },
+    "Hair Oil / Hair Dye": { hi: "बालों का तेल / हेयर डाई" },
+    "Does anyone in your family have Psoriasis, Eczema, Fungal infections, or Vitiligo?": { hi: "क्या आपके परिवार में किसी को सोरायसिस, एक्जिमा, फंगल इन्फेक्शन या सफेद दाग (Vitiligo) है?" },
+    "Characteristics and triggers of the skin condition": { hi: "त्वचा की समस्या की विशेषताएं और कारण" },
+    "Intense Itching (Worse at night)": { hi: "तेज खुजली (रात में अधिक)" },
+    "Burning / Painful Sensation": { hi: "जलन / दर्द महसूस होना" },
+    "Spreading to Other Body Parts": { hi: "शरीर के अन्य हिस्सों में फैलना" },
+    "Flaking / Peeling Skin": { hi: "त्वचा की पपड़ी निकलना / छिलना" },
+    "Pus-filled Lesions / Blisters": { hi: "मवाद वाले दाने / छाले" },
+    "Triggered by Sun / Sweat": { hi: "धूप / पसीने से बढ़ना" },
+    "Any known food, drug, or chemical allergies?": { hi: "क्या भोजन, दवा या रसायन से कोई ज्ञात एलर्जी है?" },
+    "No Known Allergies": { hi: "कोई ज्ञात एलर्जी नहीं" },
+    "Dust / Pollen Allergy": { hi: "धूल / पराग से एलर्जी" },
+    "Food Allergy (Eggs, Milk, Nuts)": { hi: "भोजन से एलर्जी (अंडा, दूध, मेवे)" },
+    "Drug Allergy": { hi: "दवा से एलर्जी" },
+    "Contact Allergy (Detergents, Metals)": { hi: "संपर्क एलर्जी (डिटर्जेंट, धातु)" },
+
+    // Ophthalmology
+    "When did you first notice changes in vision, eye pain, or redness?": { hi: "आपने दृष्टि में बदलाव, आंखों में दर्द या लालिमा को सबसे पहले कब महसूस किया?" },
+    "Today (Sudden Vision Change)": { hi: "आज (दृष्टि में अचानक बदलाव)" },
+    "Past Few Days": { hi: "पिछले कुछ दिनों से" },
+    "Gradual Blurring Over Months": { hi: "महीनों से धीरे-धीरे धुंधलापन" },
+    "Eye Strain After Screen Work": { hi: "स्क्रीन पर काम के बाद आंखों में तनाव" },
+    "Do you wear prescription eyeglasses or contact lenses?": { hi: "क्या आप नंबर वाला चश्मा या कॉन्टैक्ट लेंस लगाते हैं?" },
+    "Yes (Eyeglasses)": { hi: "हाँ (चश्मा)" },
+    "Yes (Contact Lenses)": { hi: "हाँ (कॉन्टैक्ट लेंस)" },
+    "Are you using eye drops (lubricant, glaucoma, or antibiotic drops)?": { hi: "क्या आप आंखों की बूंदें (लुब्रिकेंट, ग्लूकोमा या एंटीबायोटिक ड्रॉप्स) उपयोग कर रहे हैं?" },
+    "Lubricant / Tear Drops": { hi: "लुब्रिकेंट / आई ड्रॉप्स" },
+    "Glaucoma Pressure Drops": { hi: "ग्लूकोमा (काला मोतिया) ड्रॉप्स" },
+    "Antibiotic / Antiallergy Drops": { hi: "एंटीबायोटिक / एलर्जी ड्रॉप्स" },
+    "Family history of Glaucoma, early Cataract, or Macular Degeneration?": { hi: "क्या परिवार में ग्लूकोमा (काला मोतिया), जल्दी मोतियाबिंद या मैक्युलर डिजनरेशन का इतिहास है?" },
+    "Specific visual symptoms experienced": { hi: "दृष्टि से जुड़े विशिष्ट लक्षण" },
+    "Blurred Distance Vision": { hi: "दूर की नजर धुंधली होना" },
+    "Difficulty Reading Fine Print": { hi: "छोटे अक्षर पढ़ने में कठिनाई" },
+    "Eye Pain / Grittiness / Dryness": { hi: "आंखों में दर्द / किरकिरापन / सूखापन" },
+    "Redness / Watery Discharge": { hi: "लालिमा / आंखों से पानी आना" },
+    "Halos Around Lights at Night": { hi: "रात में रोशनी के चारों ओर घेरे दिखना" },
+    "Floaters / Flash of Light": { hi: "आंखों के सामने तैरते धब्बे / चमक दिखना" },
+    "When did you first notice blurriness, redness, irritation, or vision changes?": { hi: "आपने धुंधलापन, लालिमा, जलन या दृष्टि में बदलाव सबसे पहले कब देखा?" },
+    "Sudden (Today)": { hi: "अचानक (आज)" },
+    "Few Days ago": { hi: "कुछ दिन पहले" },
+    "Gradually over Months": { hi: "महीनों में धीरे-धीरे" },
+    "Occasional / Eyestrain related": { hi: "कभी-कभी / आंखों की थकान से जुड़ा" },
+    "Do you currently wear eyeglasses or contact lenses?": { hi: "क्या आप वर्तमान में चश्मा या कॉन्टैक्ट लेंस पहनते हैं?" },
+    "Are you using any eye drops (lubricant, antibiotic, anti-glaucoma, steroid)?": { hi: "क्या आप कोई आई ड्रॉप्स (लुब्रिकेंट, एंटीबायोटिक, एंटी-ग्लूकोमा, स्टेरॉयड) डाल रहे हैं?" },
+    "Lubricating / Tear Drops": { hi: "लुब्रिकेटिंग / टियर ड्रॉप्स" },
+    "Antibiotic / Antiallergic Drops": { hi: "एंटीबायोटिक / एलर्जी ड्रॉप्स" },
+    "Anti-Glaucoma Drops": { hi: "एंटी-ग्लूकोमा ड्रॉप्स" },
+    "Is there a family history of Glaucoma, Cataract, or Diabetic Retinopathy?": { hi: "क्या परिवार में ग्लूकोमा, मोतियाबिंद या डायबिटिक रेटिनोपैथी का इतिहास है?" },
+    "Which eye is affected and what are the primary symptoms?": { hi: "कौन सी आंख प्रभावित है और मुख्य लक्षण क्या हैं?" },
+    "Right Eye Only": { hi: "केवल दाहिनी आंख" },
+    "Left Eye Only": { hi: "केवल बायीं आंख" },
+    "Both Eyes": { hi: "दोनों आंखें" },
+    "Redness & Excessive Watering": { hi: "लालिमा और अत्यधिक पानी आना" },
+    "Foreign Body Sensation / Grittiness": { hi: "आंख में कुछ चुभने या किरकिरेपन का अहसास" },
+    "Night Blindness / Glare Sensitivity": { hi: "रात में कम दिखना / तेज रोशनी से चौंधियाना" },
+    "Floaters / Flashes of Light": { hi: "आंखों के सामने काले धब्बे / चमक" },
+    "Do you have a history of Diabetes or High Blood Pressure?": { hi: "क्या आपको मधुमेह (डायबिटीज) या हाई ब्लड प्रेशर का इतिहास है?" },
+
+    // Neurology
+    "When did the headache, dizziness, numbness, or weakness begin?": { hi: "सिरदर्द, चक्कर आना, सुन्नपन या कमजोरी कब शुरू हुई?" },
+    "Sudden Severe Onset (<24h)": { hi: "अचानक तेज शुरुआत (<24 घंटे)" },
+    "Past Few Days / Weeks": { hi: "पिछले कुछ दिनों / सप्ताह से" },
+    "Chronic Migraine (Months/Years)": { hi: "पुराना माइग्रेन (महीनों/सालों से)" },
+    "Episodic / Triggered by Stress": { hi: "समय-समय पर / तनाव से होने वाला" },
+    "Have you had a brain MRI/CT scan or EEG done previously?": { hi: "क्या आपने पहले मस्तिष्क का MRI/CT स्कैन या EEG करवाया है?" },
+    "Current neurological, antiepileptic, or migraine medications": { hi: "वर्तमान न्यूरोलॉजिकल, मिर्गी-रोधी या माइग्रेन की दवाएं" },
+    "Migraine SOS Tablets": { hi: "माइग्रेन की SOS गोलियां" },
+    "Antiepileptic / Seizure Medicines": { hi: "मिर्गी / दौरे की दवाएं" },
+    "Nerve Pain Tablets (Pregabalin/Gabapentin)": { hi: "नसों के दर्द की गोलियां (प्रीगाबालिन/गैबापेंटिन)" },
+    "Sleeping / Antianxiety Pills": { hi: "नींद / चिंता कम करने की गोलियां" },
+    "Family history of Epilepsy, Stroke, Parkinson's, or Migraines?": { hi: "क्या परिवार में मिर्गी, लकवा (स्ट्रोक), पार्किंसंस या माइग्रेन का इतिहास है?" },
+    "Key neurological symptoms present": { hi: "मौजूद प्रमुख न्यूरोलॉजिकल लक्षण" },
+    "Throbbing One-sided Headache": { hi: "एक तरफ धड़कन जैसा तेज सिरदर्द" },
+    "Numbness / Weakness in Arms/Legs": { hi: "हाथों/पैरों में सुन्नपन / कमजोरी" },
+    "Difficulty in Speech / Facial Droop": { hi: "बोलने में कठिनाई / चेहरे का टेढ़ापन" },
+    "Loss of Balance / Unsteady Gait": { hi: "संतुलन खोना / चलने में लड़खड़ाहट" },
+    "Tremors / Involuntary Shaking": { hi: "कंपकंपी / अपने आप हाथ-पैर हिलना" },
+    "Memory Loss / Confusion": { hi: "याददाश्त में कमी / भ्रम" },
+    "When did the headaches, dizziness, tremors, or weakness first begin?": { hi: "सिरदर्द, चक्कर, कंपकंपी या कमजोरी सबसे पहले कब शुरू हुई?" },
+    "Past 24 Hours": { hi: "पिछले 24 घंटे" },
+    "1-2 Weeks": { hi: "1-2 सप्ताह" },
+    "1-3 Months": { hi: "1-3 महीने" },
+    "Chronic Recurring": { hi: "पुराना एवं बार-बार होने वाला" },
+    "Have you ever had an MRI/CT Brain scan, EEG, or consultation with a neurologist?": { hi: "क्या आपने पहले कभी ब्रेन MRI/CT स्कैन, EEG या किसी न्यूरोलॉजिस्ट से परामर्श किया है?" },
+    "Are you currently taking any anti-seizure, nerve pain, or migraine medicines?": { hi: "क्या आप वर्तमान में मिर्गी, नसों के दर्द या माइग्रेन की कोई दवा ले रहे हैं?" },
+    "Migraine Relief Medication": { hi: "माइग्रेन से राहत की दवा" },
+    "Anti-Seizure / Antiepileptic Drugs": { hi: "मिर्गी / दौरे की दवाएं" },
+    "Nerve Pain (Pregabalin / Gabapentin)": { hi: "नसों का दर्द (प्रीगाबालिन / गैबापेंटिन)" },
+    "Sleeping / Anxiety Tablets": { hi: "नींद / घबराहट की गोलियां" },
+    "Is there a family history of Stroke, Epilepsy, Parkinson's, or chronic migraines?": { hi: "क्या परिवार में स्ट्रोक (लकवा), मिर्गी, पार्किंसंस या पुराने माइग्रेन का इतिहास है?" },
+    "Symptoms experienced during or between episodes": { hi: "दौरे के दौरान या बीच में महसूस होने वाले लक्षण" },
+    "One-sided Throbbing Headache": { hi: "एक तरफ धड़कन जैसा सिरदर्द" },
+    "Numbness / Tingling in Arms/Legs": { hi: "हाथों/पैरों में सुन्नपन / झुनझुनी" },
+    "Fainting / Loss of Consciousness": { hi: "बेहोशी / होश खो देना" },
+    "Hand Tremors / Muscle Jerks": { hi: "हाथों में कंपकंपी / मांसपेशियों में झटके" },
+    "Slurred Speech / Difficulty Speaking": { hi: "लड़खड़ाती आवाज / बोलने में कठिनाई" },
+    "Balance / Walking Difficulty": { hi: "संतुलन / चलने में कठिनाई" },
+    "Severity and impact on daily activities": { hi: "गंभीरता और दैनिक गतिविधियों पर प्रभाव" },
+    "Mild - Does not affect daily work": { hi: "हल्का - दैनिक कार्यों को प्रभावित नहीं करता" },
+    "Moderate - Disables temporarily during episodes": { hi: "मध्यम - लक्षणों के समय अस्थायी रूप से काम रुकता है" },
+    "Severe - Unable to perform normal work / bedridden": { hi: "गंभीर - सामान्य काम करने में असमर्थ / बिस्तर पर" },
+    "Chronic / Recurrent for Years": { hi: "सालों से पुराना / बार-बार होने वाला" },
+
+    // Gastroenterology
+    "When did the abdominal pain, acidity, bloating, or digestive issues start?": { hi: "पेट दर्द, एसिडिटी, पेट फूलना या पाचन की समस्या कब शुरू हुई?" },
+    "Today / Acute Episode": { hi: "आज / अचानक समस्या" },
+    "Past 2-3 Weeks": { hi: "पिछले 2-3 सप्ताह" },
+    "Chronic / Intermittent (>3 Months)": { hi: "पुरानी / रुक-रुक कर (>3 महीने)" },
+    "Triggered by Spicy / Fatty Foods": { hi: "मसालेदार / तला-भुना खाने से बढ़ने वाली" },
+    "Have you undergone an Upper GI Endoscopy or Colonoscopy previously?": { hi: "क्या आपने पहले अपर जीआई एंडोस्कोपी या कोलोनोस्कोपी करवाई है?" },
+    "What antacids, PPIs (Pantoprazole), or laxatives are you taking?": { hi: "आप कौन से एंटासिड, पीपीआई (पैंटोप्राजोल) या पेट साफ करने की दवा ले रहे हैं?" },
+    "Antacid Gel / Chewables": { hi: "एंटासिड जेल / चबाने वाली गोलियां" },
+    "PPI Tablets (Pantoprazole, Rabeprazole)": { hi: "पीपीआई गोलियां (पैंटोप्राजोल, रैबेप्राजोल)" },
+    "Laxatives / Fiber Supplements": { hi: "लैक्सेटिव / फाइबर सप्लीमेंट" },
+    "Probiotics": { hi: "प्रोबायोटिक्स" },
+    "Family history of Gallstones, Peptic Ulcer, Liver Disease, or Colon Cancer?": { hi: "क्या परिवार में पित्ताशय की पथरी, पेप्टिक अल्सर, लिवर रोग या कोलोन कैंसर का इतिहास है?" },
+    "Gastrointestinal symptoms noted": { hi: "देखे गए पेट व पाचन संबंधी लक्षण" },
+    "Upper Abdominal Burning (Acidity/GERD)": { hi: "ऊपरी पेट में जलन (एसिडिटी/GERD)" },
+    "Severe Lower Abdominal Cramps": { hi: "निचले पेट में तेज मरोड़/दर्द" },
+    "Bloating & Excessive Gas": { hi: "पेट फूलना और अत्यधिक गैस" },
+    "Constipation (<3 bowel movements/week)": { hi: "कब्ज (सप्ताह में <3 बार शौच)" },
+    "Diarrhea / Loose Watery Stools": { hi: "दस्त / पानी जैसे पतले शौच" },
+    "Nausea / Vomiting": { hi: "जी मिचलाना / उल्टी" },
+    "Antacids / PPI (Pantoprazole, Omeprazole)": { hi: "एंटासिड / पीपीआई (पैंटोप्राजोल, ओमेप्राजोल)" },
+    "Laxatives / Stool Softeners": { hi: "लैक्सेटिव / मल को नरम करने की दवा" },
+    "Antibiotics / Probiotics": { hi: "एंटीबायोटिक्स / प्रोबायोटिक्स" },
+    "Digestive Enzymes": { hi: "पाचन एंजाइम" },
+    "Post-Meal Nausea / Vomiting": { hi: "भोजन के बाद जी मिचलाना / उल्टी" },
+    "Black Stool / Blood in Stool": { hi: "काला मल / मल में खून आना" },
+    "Increases after eating spicy/oily food": { hi: "मसालेदार/तैलीय भोजन के बाद बढ़ता है" },
+    "Relieved after eating food/milk": { hi: "भोजन/दूध पीने के बाद राहत मिलती है" },
+    "Severe on empty stomach": { hi: "खाली पेट पर तेज दर्द" },
+    "No fixed relation to meals": { hi: "भोजन से कोई निश्चित संबंध नहीं" },
+
+    // Pulmonology
+    "When did the cough, wheezing, or breathing difficulty begin?": { hi: "खांसी, घरघराहट या सांस लेने में कठिनाई कब शुरू हुई?" },
+    "Acute (<3 Days)": { hi: "अचानक / तीव्र (<3 दिन)" },
+    "Chronic Cough (>4 Weeks)": { hi: "पुरानी खांसी (>4 सप्ताह)" },
+    "Nighttime / Cold Weather Asthma": { hi: "रात में या ठंड के मौसम में दमा/अस्थमा" },
+    "Have you had a Chest X-ray, Spirometry (PFT), or CT Chest done?": { hi: "क्या आपने छाती का एक्स-रे, स्पाइरोमेट्री (PFT) या सीटी चेस्ट करवाया है?" },
+    "Are you using inhalers (Rotacaps, Metered Dose Inhalers), nebulizers, or cough syrups?": { hi: "क्या आप इनहेलर (रोटाकैप्स, पंप), नेबुलाइज़र या खांसी के सिरप का उपयोग कर रहे हैं?" },
+    "Inhaler (Asthalin / Budecort / Foracort)": { hi: "इनहेलर (अस्थालिन / ब्यूडेकॉर्ट / फोराकॉर्ट)" },
+    "Nebulizer Treatments": { hi: "नेबुलाइज़र उपचार" },
+    "Cough Syrups / Mucolytics": { hi: "खांसी के सिरप / बलगम निकालने की दवा" },
+    "Antibiotics": { hi: "एंटीबायोटिक्स" },
+    "Smoking history and daily exposure": { hi: "धूम्रपान का इतिहास और दैनिक संपर्क" },
+    "Non-smoker": { hi: "धूम्रपान नहीं करते" },
+    "Former Smoker (Quit)": { hi: "पूर्व धूम्रपान करने वाले (छोड़ दिया)" },
+    "Active Cigarette / Bidi Smoker": { hi: "सक्रिय सिगरेट / बीड़ी पीने वाले" },
+    "High Dust / Pollution / Biomass Fuel Exposure": { hi: "अधिक धूल / प्रदूषण / धुएं के संपर्क में" },
+    "Primary respiratory complaints": { hi: "मुख्य श्वसन संबंधी शिकायतें" },
+    "Dry Persistent Cough": { hi: "सूखी लगातार खांसी" },
+    "Productive Cough with Phlegm/Sputum": { hi: "बलगम के साथ खांसी" },
+    "Wheezing / Whistling Chest Sound": { hi: "सांस लेते समय सीटी जैसी आवाज/घरघराहट" },
+    "Shortness of Breath on Slight Exertion": { hi: "थोड़ी सी मेहनत में सांस फूलना" },
+    "Chest Tightness / Suffocation Feeling": { hi: "सीने में जकड़न / दम घुटने का अहसास" },
+    "Since how many days/months have you had the cough, breathlessness, or wheezing?": { hi: "आपको कितने दिनों/महीनों से खांसी, सांस फूलना या घरघराहट की समस्या है?" },
+    "<1 Week (Acute)": { hi: "<1 सप्ताह (तीव्र)" },
+    "1 to 3 Weeks (Subacute)": { hi: "1 से 3 सप्ताह" },
+    "More than 3 Weeks (Chronic)": { hi: "3 सप्ताह से अधिक (पुरानी)" },
+    "Seasonal / Winter Worsening": { hi: "मौसमी / सर्दियों में बढ़ने वाली" },
+    "Have you had a Chest X-ray, HRCT Chest, or Pulmonary Function Test (PFT/Spirometry)?": { hi: "क्या आपने चेस्ट एक्स-रे, HRCT चेस्ट या पल्मोनरी फंक्शन टेस्ट (PFT/स्पाइरोमेट्री) कराया है?" },
+    "Do you use an inhaler (Rotahaler/Metered dose), nebulizer, or steroid syrups?": { hi: "क्या आप इनहेलर (रोटाहेलर/पंप), नेबुलाइज़र या स्टेरॉयड सिरप का उपयोग करते हैं?" },
+    "Rescue Inhaler (Salbutamol / Asthalin)": { hi: "राहत इनहेलर (सालबुटामोल / अस्थालिन)" },
+    "Maintenance Inhaler (Steroid + LABA)": { hi: "नियमित इनहेलर (स्टेरॉयड + LABA)" },
+    "Oral Asthmatic Tablets": { hi: "दमा/अस्थमा की खाने वाली गोलियां" },
+    "Home Nebulization": { hi: "घर पर नेबुलाइज़ेशन" },
+    "Is there a family history of Asthma, Chronic Bronchitis, TB, or Dust Allergy?": { hi: "क्या परिवार में अस्थमा, क्रोनिक ब्रोंकाइटिस, टीबी या धूल से एलर्जी का इतिहास है?" },
+    "Nature of cough and sputum production": { hi: "खांसी और बलगम की प्रकृति" },
+    "Wet Cough with Clear White Sputum": { hi: "साफ सफेद बलगम के साथ गीली खांसी" },
+    "Thick Yellow/Green Sputum": { hi: "गाढ़ा पीला/हरा बलगम" },
+    "Cough with Blood Streaks (Hemoptysis)": { hi: "खून के धब्बों के साथ खांसी" },
+    "Night-time Wheezing / Breathlessness": { hi: "रात में घरघराहट / सांस फूलना" },
+    "Tobacco / Smoking history and environmental exposure": { hi: "तंबाकू / धूम्रपान इतिहास और पर्यावरणीय संपर्क" },
+    "Non-Smoker (No exposure)": { hi: "धूम्रपान नहीं (कोई संपर्क नहीं)" },
+    "Active Smoker (>5 cigarettes/day)": { hi: "सक्रिय धूम्रपान (>5 सिगरेट/दिन)" },
+    "Heavy Dust / Chemical Factory Exposure": { hi: "अधिक धूल / केमिकल फैक्ट्री के संपर्क में" },
+
+    // Dentistry
+    "When did the toothache, sensitivity, swelling, or gum bleeding start?": { hi: "दांत दर्द, झनझनाहट, सूजन या मसूड़ों से खून आना कब शुरू हुआ?" },
+    "Sudden Severe Tooth Pain (<24h)": { hi: "अचानक तेज दांत दर्द (<24 घंटे)" },
+    "Long-standing Sensitivity (>1 Month)": { hi: "लंबे समय से झनझनाहट (>1 महीना)" },
+    "Routine Dental Cleaning Checkup": { hi: "नियमित दंत सफाई जांच" },
+    "When was your last dental check-up, cleaning (scaling), or tooth filling done?": { hi: "आपकी आखिरी दंत जांच, सफाई (स्केलिंग) या दांत की भराई कब हुई थी?" },
+    "Within Last 6 Months": { hi: "पिछले 6 महीनों के भीतर" },
+    "1 to 2 Years ago": { hi: "1 से 2 साल पहले" },
+    "More than 3 Years ago": { hi: "3 साल से अधिक पहले" },
+    "Never had dental treatment": { hi: "पहले कभी दंत उपचार नहीं कराया" },
+    "Are you taking pain relievers, antibiotics, or blood-thinning medications?": { hi: "क्या आप दर्द निवारक, एंटीबायोटिक्स या खून पतला करने वाली दवाएं ले रहे हैं?" },
+    "Pain Relief Tablets (Ibuprofen/Ketorol)": { hi: "दर्द निवारक गोलियां (इबुप्रोफेन/केटोरोल)" },
+    "Dental Antibiotics": { hi: "दांतों के एंटीबायोटिक्स" },
+    "Blood Thinners (Aspirin)": { hi: "खून पतला करने की दवा (एस्पिरिन)" },
+    "Is there a family history of early tooth loss, gum problems, or jaw disorders?": { hi: "क्या परिवार में कम उम्र में दांत गिरने, मसूड़ों की समस्या या जबड़े के विकार का इतिहास है?" },
+    "Primary dental and oral complaints": { hi: "मुख्य दंत एवं मुख संबंधी शिकायतें" },
+    "Sharp Pain on Biting / Chewing": { hi: "काटने / चबाने पर तेज दर्द" },
+    "Hot & Cold Sensitivity": { hi: "गर्म और ठंडा लगने (झनझनाहट) की समस्या" },
+    "Bleeding / Swollen / Receding Gums": { hi: "मसूड़ों से खून आना / सूजन / मसूड़े खिसकना" },
+    "Bad Breath (Halitosis)": { hi: "मुंह से बदबू आना" },
+    "Mobile / Loose Tooth": { hi: "हिलता हुआ / ढीला दांत" },
+    "Jaw Joint (TMJ) Pain / Clicking": { hi: "जबड़े के जोड़ (TMJ) में दर्द / कटकटाने की आवाज" },
+    "Past 24-48 Hours": { hi: "पिछले 24-48 घंटे" },
+    "Past 1-3 Months": { hi: "पिछले 1-3 महीने" },
+    "Longstanding Sensitivity": { hi: "लंबे समय से झनझनाहट" },
+    "6 to 12 Months ago": { hi: "6 से 12 महीने पहले" },
+    "More than 1 Year ago": { hi: "1 साल से अधिक पहले" },
+    "Never visited a dentist": { hi: "कभी दंत चिकित्सक के पास नहीं गए" },
+    "Dental Painkillers (Ketorol, Combiflam)": { hi: "दांत दर्द की गोलियां (केटोरोल, कॉम्बिफ्लेम)" },
+    "Antibiotics (Amoxicillin, Metronidazole)": { hi: "एंटीबायोटिक्स (एमोक्सिसिलिन, मेट्रोनिडाजोल)" },
+    "Oral hygiene and habits": { hi: "मुख स्वच्छता और आदतें" },
+    "Brushing Once Daily": { hi: "दिन में एक बार ब्रश करना" },
+    "Brushing Twice Daily": { hi: "दिन में दो बार ब्रश करना" },
+    "Night Teeth Grinding (Bruxism)": { hi: "रात में दांत पीसना" },
+    "Tobacco / Gutkha / Pan Masala Habit": { hi: "तंबाकू / गुटखा / पान मसाला की आदत" },
+
+    // IVF & Fertility
+    "Duration of trying to conceive naturally (in years/months)": { hi: "प्राकृतिक रूप से गर्भधारण के प्रयास की अवधि (वर्षों/महीनों में)" },
+    "Less than 1 Year": { hi: "1 वर्ष से कम" },
+    "1 to 2 Years": { hi: "1 से 2 वर्ष" },
+    "2 to 5 Years": { hi: "2 से 5 वर्ष" },
+    "More than 5 Years": { hi: "5 वर्ष से अधिक" },
+    "Have you undergone previous fertility treatments (IUI, IVF, Laparoscopy, HSG)?": { hi: "क्या आपने पहले कोई प्रजनन उपचार (IUI, IVF, लैप्रोस्कोपी, HSG) करवाया है?" },
+    "None (First Fertility Consultation)": { hi: "कोई नहीं (पहला प्रजनन परामर्श)" },
+    "Previous Ovulation Induction": { hi: "पूर्व ओव्यूलेशन इंडक्शन उपचार" },
+    "Previous IUI (1-3 Cycles)": { hi: "पूर्व IUI (1-3 चक्र)" },
+    "Previous IVF / ICSI Cycles": { hi: "पूर्व IVF / ICSI चक्र" },
+    "Diagnostic Laparoscopy / Hysteroscopy Done": { hi: "डायग्नोस्टिक लैप्रोस्कोपी / हिस्टेरोस्कोपी हो चुकी है" },
+    "Current fertility medications or supplements being taken": { hi: "वर्तमान में ली जाने वाली प्रजनन दवाएं या सप्लीमेंट्स" },
+    "CoQ10 / Antioxidants": { hi: "CoQ10 / एंटीऑक्सीडेंट्स" },
+    "Metformin (for PCOS)": { hi: "मेटफॉर्मिन (PCOS के लिए)" },
+    "Thyroid / Prolactin Medicines": { hi: "थायराइड / प्रोलैक्टिन की दवाएं" },
+    "Male partner semen analysis status": { hi: "पुरुष साथी के वीर्य (Semen) विश्लेषण की स्थिति" },
+    "Normal Parameters": { hi: "सामान्य रिपोर्ट (Normal Parameters)" },
+    "Low Sperm Count (Oligospermia)": { hi: "कम शुक्राणु संख्या (Oligospermia)" },
+    "Low Motility (Asthenospermia)": { hi: "कम गतिशीलता (Asthenospermia)" },
+    "Abnormal Morphology (Teratospermia)": { hi: "असामान्य आकार (Teratospermia)" },
+    "Not Tested Yet": { hi: "अभी तक जांच नहीं हुई" },
+    "Previous diagnostic findings": { hi: "पिछली जांच के निष्कर्ष" },
+    "PCOS / PCOD": { hi: "पीसीओएस / पीसीओडी (PCOS / PCOD)" },
+    "Endometriosis": { hi: "एंडोमेट्रियोसिस" },
+    "Blocked Fallopian Tube(s)": { hi: "बंद फैलोपियन ट्यूब" },
+    "Diminished Ovarian Reserve (Low AMH)": { hi: "कम ओवेरियन रिजर्व (कम AMH)" },
+    "Unexplained Infertility": { hi: "अस्पष्ट बांझपन (Unexplained Infertility)" },
+    "Recurrent Implantation Failure / Miscarriages": { hi: "बार-बार इम्प्लांटेशन विफलता / गर्भपात" },
+    "How many years/months have you and your partner been trying to conceive?": { hi: "आप और आपके साथी कितने वर्षों/महीनों से गर्भधारण करने का प्रयास कर रहे हैं?" },
+    "3 to 5 Years": { hi: "3 से 5 वर्ष" },
+    "Have you undergone previous ovulation induction, IUI, or IVF cycles?": { hi: "क्या आपने पहले ओव्यूलेशन इंडक्शन, IUI या IVF चक्र करवाए हैं?" },
+    "Are hormone test reports available (AMH, FSH, LH, Estradiol, TSH, Prolactin)?": { hi: "क्या हार्मोन जांच रिपोर्ट (AMH, FSH, LH, एस्ट्राडियोल, TSH, प्रोलैक्टिन) उपलब्ध हैं?" },
+    "AMH (Ovarian Reserve) Report Available": { hi: "AMH (ओवेरियन रिजर्व) रिपोर्ट उपलब्ध" },
+    "Thyroid (TSH) & Prolactin Reports": { hi: "थायराइड (TSH) और प्रोलैक्टिन रिपोर्ट" },
+    "FSH / LH Day 2-3 Hormone Profile": { hi: "FSH / LH दिन 2-3 हार्मोन प्रोफ़ाइल" },
+    "Semen Analysis Report Available": { hi: "वीर्य विश्लेषण रिपोर्ट उपलब्ध" },
+    "None / Not Tested Yet": { hi: "कोई नहीं / अभी जांच नहीं हुई" },
+    "Has a semen analysis test been conducted for the male partner?": { hi: "क्या पुरुष साथी की वीर्य जांच (Semen Analysis) करवाई गई है?" },
+    "Known medical or reproductive conditions": { hi: "ज्ञात चिकित्सीय या प्रजनन संबंधी स्थितियां" },
+    "PCOD / PCOS": { hi: "पीसीओडी / पीसीओएस (PCOD / PCOS)" },
+    "Blocked / Damaged Fallopian Tubes": { hi: "बंद / क्षतिग्रस्त फैलोपियन ट्यूब" },
+    "Low Ovarian Reserve (Low AMH)": { hi: "कम ओवेरियन रिजर्व (कम AMH)" },
+    "Male Factor (Low Sperm Count/Motility)": { hi: "पुरुष कारक (कम शुक्राणु संख्या/गतिशीलता)" },
+    "Prior surgeries or laparoscopy/hysteroscopy history": { hi: "पिछली सर्जरी या लैप्रोस्कोपी/हिस्टेरोस्कोपी का इतिहास" },
+    "Diagnostic Laparoscopy Done": { hi: "डायग्नोस्टिक लैप्रोस्कोपी हुई है" },
+    "Hysteroscopy Done": { hi: "हिस्टेरोस्कोपी हुई है" },
+    "C-Section / Pelvic Surgery Done": { hi: "सी-सेक्शन / पेल्विक सर्जरी हुई है" },
+    "No Prior Pelvic Surgeries": { hi: "पहले कोई पेल्विक सर्जरी नहीं" },
+
+    // General Surgery
+    "Location and duration of the surgical lump, swelling, hernia, or pain": { hi: "गांठ, सूजन, हर्निया या दर्द का स्थान और अवधि" },
+    "Groin / Inguinal Swelling": { hi: "जांघ / कमर के निचले हिस्से में सूजन" },
+    "Abdominal Wall / Umbilical Lump": { hi: "पेट / नाभि के पास गांठ" },
+    "Anal Pain / Bleeding / Piles": { hi: "गुदा में दर्द / खून आना / बवासीर (Piles)" },
+    "Breast Lump / Tenderness": { hi: "स्तन में गांठ / दर्द" },
+    "Skin Cyst / Lipoma": { hi: "त्वचा की गांठ / सिस्ट / लाइपोमा" },
+    "Acute Abdominal Pain (Suspected Appendix/Gallbladder)": { hi: "तेज पेट दर्द (संदिग्ध अपेंडिक्स/पित्ताशय)" },
+    "Have you undergone any previous major or minor surgeries?": { hi: "क्या आपकी पहले कोई बड़ी या छोटी सर्जरी हुई है?" },
+    "Are you taking blood-thinners (Aspirin, Clopidogrel, Warfarin) or steroids?": { hi: "क्या आप खून पतला करने वाली दवाएं (एस्पिरिन, क्लोपिडोग्रेल, वारफारिन) या स्टेरॉयड ले रहे हैं?" },
+    "Steroids / Immunosuppressants": { hi: "स्टेरॉयड / इम्यूनोसप्रेसेंट्स" },
+    "Diabetes Medicines / Insulin": { hi: "मधुमेह की दवाएं / इंसुलिन" },
+    "Any personal or family history of adverse reactions to general anesthesia?": { hi: "क्या आपको या परिवार में किसी को जनरल एनेस्थीसिया से कोई प्रतिकूल प्रतिक्रिया हुई है?" },
+    "Pain Increases on Coughing / Standing": { hi: "खांसने / खड़े होने पर दर्द बढ़ता है" },
+    "Nausea / Vomiting Episodes": { hi: "जी मिचलाना / उल्टी के दौरे" },
+    "Fever with Chills": { hi: "ठंड लगकर बुखार आना" },
+    "Bleeding with Bowel Movement": { hi: "शौच के साथ खून आना" },
+    "Lump is Hard / Fixed": { hi: "गांठ सख्त / एक जगह स्थिर है" },
+    "What surgical condition or planned procedure has been advised by your surgeon?": { hi: "आपके सर्जन ने किस शल्य चिकित्सा समस्या या प्रक्रिया की सलाह दी है?" },
+    "Gallbladder Stones (Cholecystectomy)": { hi: "पित्ताशय की पथरी (कोलेसिस्टेक्टॉमी)" },
+    "Hernia (Inguinal / Umbilical)": { hi: "हर्निया (जांघ / नाभि)" },
+    "Appendix (Appendectomy)": { hi: "अपेंडिक्स (अपेंडेक्टॉमी)" },
+    "Piles / Fissure / Fistula": { hi: "बवासीर / फिशर / भगंदर (फिस्टुला)" },
+    "Lipoma / Sebaceous Cyst": { hi: "लाइपोमा / त्वचा की गांठ (सिस्ट)" },
+    "Other Planned Surgery": { hi: "अन्य निर्धारित सर्जरी" },
+    "Have you had previous surgeries or experienced anesthesia-related complications?": { hi: "क्या आपकी पहले सर्जरी हुई है या एनेस्थीसिया संबंधी कोई जटिलता हुई है?" },
+    "Fasting status: When was your last solid food or water intake (NPO hours)?": { hi: "उपवास (फास्टिंग) की स्थिति: आपने आखिरी बार ठोस भोजन या पानी कब लिया था (NPO घंटे)?" },
+    "Fasting > 6-8 Hours (NPO Ready)": { hi: "6-8 घंटे से अधिक खाली पेट (NPO तैयार)" },
+    "Had Water within 2-4 Hours": { hi: "2-4 घंटे के भीतर पानी पिया है" },
+    "Had Solid Food within 4 Hours": { hi: "4 घंटे के भीतर ठोस भोजन किया है" },
+    "Not Fasting Today": { hi: "आज खाली पेट नहीं हैं" },
+    "Are you taking any blood thinner medicines (Aspirin, Clopidogrel, Warfarin)?": { hi: "क्या आप कोई खून पतला करने वाली दवा (एस्पिरिन, क्लोपिडोग्रेल, वारफारिन) ले रहे हैं?" },
+    "Pre-operative fitness clearances available": { hi: "ऑपरेशन पूर्व फिटनेस जांच उपलब्ध" },
+    "Complete Blood Count (CBC)": { hi: "सीबीसी (Complete Blood Count)" },
+    "Blood Group & Cross Match": { hi: "ब्लड ग्रुप और क्रॉस मैच" },
+    "Coagulation Profile (PT/INR)": { hi: "रक्त के थक्के की जांच (PT/INR)" },
+    "Viral Markers (HIV, HBsAg, HCV)": { hi: "वायरल मार्कर्स (HIV, HBsAg, HCV)" },
+    "Chest X-Ray & ECG": { hi: "चेस्ट एक्स-रे और ईसीजी" },
+    "Physician / Cardiology PAC Clearance": { hi: "फिजिशियन / कार्डियोलॉजी PAC फिटनेस मंजूरी" },
+
+    // Urology
+    "When did the urinary burning, frequency, flank pain, or stream difficulty start?": { hi: "पेशाब में जलन, बार-बार आना, कमर दर्द या धार में कठिनाई कब शुरू हुई?" },
+    "Acute Flank / Kidney Pain (<24h)": { hi: "अचानक कमर / किडनी में दर्द (<24 घंटे)" },
+    "Chronic / Slow Stream (>3 Months)": { hi: "पुराना / पेशाब की धीमी धार (>3 महीने)" },
+    "Recurring Urinary Tract Infections": { hi: "बार-बार होने वाला मूत्र मार्ग संक्रमण (UTI)" },
+    "Do you have a personal or family history of Kidney / Bladder Stones?": { hi: "क्या आपको या परिवार में किसी को किडनी / मूत्राशय की पथरी का इतिहास है?" },
+    "Are you taking prostate medications (Tamsulosin, Finasteride) or antibiotics?": { hi: "क्या आप प्रोस्टेट की दवाएं (टैमसुलोसिन, फिनैस्टराइड) या एंटीबायोटिक्स ले रहे हैं?" },
+    "Prostate Tablets (Tamsulosin / Silodosin)": { hi: "प्रोस्टेट की गोलियां (टैमसुलोसिन / सिलोडोसिन)" },
+    "Alkalizing Urine Syrups": { hi: "पेशाब की जलन कम करने वाला सिरप" },
+    "UTI Antibiotics": { hi: "मूत्र संक्रमण (UTI) के एंटीबायोटिक्स" },
+    "Urinary symptoms and flow characteristics": { hi: "पेशाब के लक्षण और प्रवाह की विशेषताएं" },
+    "Burning Sensation on Urination (Dysuria)": { hi: "पेशाब करते समय जलन महसूस होना" },
+    "Frequent Urination (Day and Night)": { hi: "बार-बार पेशाब आना (दिन और रात)" },
+    "Weak / Hesitant / Interrupted Urine Stream": { hi: "पेशाब की कमजोर / रुक-रुक कर आने वाली धार" },
+    "Sensation of Incomplete Bladder Emptying": { hi: "पेशाब के बाद भी थैली पूरी खाली न लगने का अहसास" },
+    "Blood in Urine (Hematuria)": { hi: "पेशाब में खून आना" },
+    "Sudden Urgent Need to Urinate": { hi: "अचानक तेज पेशाब लगने की आवश्यकता" },
+    "When did the urinary pain, burning sensation, or difficulty begin?": { hi: "पेशाब में दर्द, जलन या कठिनाई कब शुरू हुई?" },
+    "Past 1 Month": { hi: "पिछले 1 महीने से" },
+    "Have you had prior kidney stone episodes, lithotripsy, or urinary surgeries?": { hi: "क्या आपको पहले किडनी की पथरी, लिथोट्रिप्सी या मूत्र संबंधी सर्जरी हुई है?" },
+    "Primary urinary complaints experienced": { hi: "मुख्य मूत्र संबंधी शिकायतें" },
+    "Burning on Urination (Dysuria)": { hi: "पेशाब में जलन (डिस्यूरिया)" },
+    "Frequent Urination (Day & Night)": { hi: "बार-बार पेशाब आना (दिन व रात)" },
+    "Sudden Urgency to Urinate": { hi: "अचानक पेशाब का तेज दबाव" },
+    "Weak Urinary Stream / Hesitancy": { hi: "पेशाब की धीमी धार / रुकावट" },
+    "Flank / Lower Back Pain": { hi: "कमर के किनारे / निचली पीठ में दर्द" },
+    "Average daily fluid intake (liters/day)": { hi: "दैनिक औसत तरल पदार्थ का सेवन (लीटर/दिन)" },
+    "Less than 1 Liter": { hi: "1 लीटर से कम" },
+    "1 to 2 Liters": { hi: "1 से 2 लीटर" },
+    "2 to 3 Liters": { hi: "2 से 3 लीटर" },
+    "More than 3 Liters": { hi: "3 लीटर से अधिक" },
+
+    // Nephrology
+    "Have you been diagnosed with Chronic Kidney Disease (CKD) or high Serum Creatinine?": { hi: "क्या आपको क्रोनिक किडनी डिजीज (CKD) या उच्च सीरम क्रिएटिनिन की समस्या बताई गई है?" },
+    "Do you experience swelling (edema) in feet, legs, or puffy eyelids in the morning?": { hi: "क्या आपको पैरों, टांगों में सूजन या सुबह आंखों की पलकों पर सूजन महसूस होती है?" },
+    "Daily urine output volume and appearance": { hi: "दैनिक पेशाब की मात्रा और स्वरूप" },
+    "Normal Output (~1.5-2L/day)": { hi: "सामान्य मात्रा (~1.5-2 लीटर/दिन)" },
+    "Reduced Urine Output (Oliguria)": { hi: "पेशाब की कम मात्रा" },
+    "Foamy / Frothy Urine (Proteinuria)": { hi: "झागदार पेशाब (प्रोटीनूरिया)" },
+    "Dark / Cola-colored Urine": { hi: "गहरा / कोला के रंग का पेशाब" },
+    "History of Longstanding Diabetes (>5 yrs) or High Blood Pressure?": { hi: "क्या लंबे समय से मधुमेह (>5 वर्ष) या हाई ब्लड प्रेशर का इतिहास है?" },
+
+    // Oncology
+    "Primary reason for oncology evaluation": { hi: "ऑन्कोलॉजी (कैंसर रोग) जांच का मुख्य कारण" },
+    "Suspicious Lump / Growth": { hi: "संदिग्ध गांठ / उभार" },
+    "Unexplained Significant Weight Loss & Loss of Appetite": { hi: "अकारण अत्यधिक वजन कम होना और भूख न लगना" },
+    "Persistent Unexplained Fever / Night Sweats": { hi: "लगातार अज्ञात बुखार / रात में पसीना आना" },
+    "Abnormal Biopsy / Histopathology Report": { hi: "असामान्य बायोप्सी / हिस्टोपैथोलॉजी रिपोर्ट" },
+    "Routine Cancer Screening / Follow-up": { hi: "नियमित कैंसर स्क्रीनिंग / फॉलो-अप" },
+    "Have you had prior biopsy, FNAC, PET-CT scan, or cancer treatment?": { hi: "क्या आपने पहले बायोप्सी, FNAC, PET-CT स्कैन या कैंसर का इलाज करवाया है?" },
+    "Family history of cancer (Breast, Colon, Lung, Prostate, Ovarian)?": { hi: "क्या परिवार में कैंसर (स्तन, कोलोन, फेफड़े, प्रोस्टेट, अंडाशय) का इतिहास है?" },
+
+    // Psychiatry
+    "Primary psychological concerns experienced": { hi: "मुख्य मानसिक स्वास्थ्य संबंधी समस्याएं" },
+    "Persistent Low Mood / Sadness": { hi: "लगातार उदासी / मन भारी रहना" },
+    "Severe Anxiety / Panic Attacks": { hi: "गंभीर चिंता / घबराहट के दौरे" },
+    "Sleep Disturbances / Insomnia": { hi: "नींद की समस्या / अनिद्रा" },
+    "Excessive Worry / Overthinking": { hi: "अत्यधिक चिंता / बहुत अधिक सोचना" },
+    "Loss of Interest in Daily Activities": { hi: "दैनिक कार्यों में रुचि खत्म होना" },
+    "Obsessive Thoughts / Compulsions": { hi: "बार-बार आने वाले विचार / बाध्यताएं" },
+    "Duration of emotional or sleep difficulties": { hi: "भावनात्मक या नींद की कठिनाइयों की अवधि" },
+    "Past 2-4 Weeks": { hi: "पिछले 2-4 सप्ताह" },
+    "1 to 6 Months": { hi: "1 से 6 महीने" },
+    "More than 1 Year": { hi: "1 वर्ष से अधिक" },
+    "Lifelong / Recurring": { hi: "जीवनभर / बार-बार होने वाला" },
+    "Are you taking any psychiatric, antidepressant, or sleeping medications?": { hi: "क्या आप कोई मनोरोग, एंटीडिप्रेसेंट या नींद की दवा ले रहे हैं?" },
+    "Antidepressants (SSRI/SNRI)": { hi: "एंटीडिप्रेसेंट दवाएं (SSRI/SNRI)" },
+    "Anxiolytics / Calming Tablets": { hi: "घबराहट / तनाव कम करने की गोलियां" },
+    "Sleep Medications": { hi: "नींद की दवाएं" },
+    "Family history of depression, anxiety, bipolar disorder, or addiction?": { hi: "क्या परिवार में अवसाद (डिप्रेशन), चिंता, बाइपोलर डिसऑर्डर या नशे की लत का इतिहास है?" },
+
+    // Anesthesiology & common
+    "GIve Anesthesia": { hi: "एनेस्थीसिया (निश्चेतना) दें" },
+    "Yes": { hi: "हाँ" },
+    "No": { hi: "नहीं" }
 };
 
 /**
@@ -1331,12 +1978,26 @@ export function getUIText(key, lang = 'en') {
     return UI_TRANSLATIONS.en[key] || key;
 }
 
+const normalizeLookupKey = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+const buildNormalizedMap = (dict) => {
+    const map = new Map();
+    for (const [k, v] of Object.entries(dict)) {
+        map.set(normalizeLookupKey(k), v);
+    }
+    return map;
+};
+
+const NORM_DEPT_MAP = buildNormalizedMap(DEPARTMENT_TRANSLATIONS);
+const NORM_CAT_MAP = buildNormalizedMap(CATEGORY_TRANSLATIONS);
+const NORM_CLINICAL_MAP = buildNormalizedMap(CLINICAL_TEXT_DICTIONARY);
+
 /**
  * Translates department name for display
  */
 export function getTranslatedDepartment(deptName, lang = 'en') {
     if (!deptName || lang === 'en') return deptName;
-    const item = DEPARTMENT_TRANSLATIONS[deptName];
+    const item = DEPARTMENT_TRANSLATIONS[deptName] || NORM_DEPT_MAP.get(normalizeLookupKey(deptName));
     if (item && item[lang]) {
         return item[lang];
     }
@@ -1348,7 +2009,7 @@ export function getTranslatedDepartment(deptName, lang = 'en') {
  */
 export function getTranslatedCategory(catName, lang = 'en') {
     if (!catName || lang === 'en') return catName;
-    const item = CATEGORY_TRANSLATIONS[catName];
+    const item = CATEGORY_TRANSLATIONS[catName] || NORM_CAT_MAP.get(normalizeLookupKey(catName));
     if (item && item[lang]) {
         return item[lang];
     }
@@ -1360,8 +2021,8 @@ export function getTranslatedCategory(catName, lang = 'en') {
  */
 export function getTranslatedClinicalText(text, lang = 'en') {
     if (!text || lang === 'en') return text;
-    const trimmed = text.trim();
-    const item = CLINICAL_TEXT_DICTIONARY[trimmed];
+    const trimmed = String(text).trim();
+    const item = CLINICAL_TEXT_DICTIONARY[trimmed] || NORM_CLINICAL_MAP.get(normalizeLookupKey(trimmed));
     if (item && item[lang]) {
         return item[lang];
     }

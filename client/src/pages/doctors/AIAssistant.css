@@ -2948,3 +2948,77 @@
         max-height: none;
     }
 }
+
+
+/* ── Chat Tab Locked 100% Viewport Layout (Patient Strip Hidden on Chat Tab) ── */
+.cca-exact-page-container.is-chat-tab-locked {
+    height: calc(100vh - var(--topbar-height, 64px) - 20px);
+    max-height: calc(100vh - var(--topbar-height, 64px) - 20px);
+    overflow: hidden !important;
+    display: flex;
+    flex-direction: column;
+    padding: 0 !important;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-exact-top-header-card,
+.cca-exact-page-container.is-chat-tab-locked .cca-controls-top-row {
+    flex-shrink: 0;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-workspace-tab-content {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden !important;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-workspace-shell {
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-history-sidebar {
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-btn-new-chat,
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-sidebar-label {
+    flex-shrink: 0;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-history-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-card.cca-chat-dedicated {
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-header,
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-quick-chips,
+.cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-input-box {
+    flex-shrink: 0;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-stream.dedicated {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
-import { assistantAPI } from '../../utils/api';
+import { assistantAPI, baseURL } from '../../utils/api';
 import toast from 'react-hot-toast';
 import './DoctorAssistantPreparation.css';
 import './DoctorAssistantDashboard.css';
@@ -347,51 +347,64 @@ const DoctorAssistantPreparation = () => {
 
     const questionCategories = Object.keys(effectiveDepartmentQuestions || {});
 
+    const resolveDocumentUrl = useCallback((rawUrl) => {
+        if (!rawUrl || typeof rawUrl !== 'string') return '#';
+        const trimmed = rawUrl.trim();
+        if (!trimmed) return '#';
+
+        // Strip trailing slashes and any /api suffix to obtain backend origin for relative file paths
+        const apiOrigin = String(baseURL || '')
+            .trim()
+            .replace(/\/+$/, '')
+            .replace(/\/api$/i, '');
+
+        let resolved;
+        if (/^https?:\/\//i.test(trimmed)) {
+            resolved = trimmed;
+        } else {
+            const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+            resolved = apiOrigin ? `${apiOrigin}${normalizedPath}` : normalizedPath;
+        }
+
+        // Protected backend file routes need ?token= when opened in a new browser tab via <a>
+        if (/\/api\/(files\/view|patients\/reports)\b/i.test(resolved)) {
+            const authToken =
+                localStorage.getItem('token') ||
+                localStorage.getItem('superadmin_token') ||
+                localStorage.getItem('patientToken');
+            if (authToken) {
+                try {
+                    const parsed = new URL(resolved, window.location.origin);
+                    if (!parsed.searchParams.has('token')) {
+                        parsed.searchParams.set('token', authToken);
+                    }
+                    return parsed.toString();
+                } catch {
+                    const sep = resolved.includes('?') ? '&' : '?';
+                    return `${resolved}${sep}token=${encodeURIComponent(authToken)}`;
+                }
+            }
+        }
+
+        return resolved;
+    }, []);
+
     return (
         <div className={`dap-container ${effectiveReadOnly ? 'dap-readonly-scope' : ''}`}>
             {effectiveReadOnly && (
                 <style>{`.dap-readonly-scope .dap-form-panel input, .dap-readonly-scope .dap-form-panel textarea, .dap-readonly-scope .dap-form-panel select, .dap-readonly-scope .dap-form-panel button, .dap-readonly-scope .dap-footer-actions button { pointer-events: none; opacity: 0.72; }`}</style>
             )}
-            {/* Top Navigation & Patient Header */}
-            <div style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                    <button
-                        className="da-btn da-btn-secondary"
-                        onClick={() => navigate('/assistant/queue')}
-                    >
-                        <FiArrowLeft /> Preparation Queue
-                    </button>
-                    <button
-                        className="da-btn da-btn-secondary"
-                        onClick={() => navigate('/assistant/dashboard')}
-                    >
-                        Dashboard
-                    </button>
-                </div>
-
-                {effectiveReadOnly && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '6px 14px', borderRadius: '8px', fontSize: '0.84rem', color: '#1e40af', fontWeight: 600 }}>
-                        <FiEye />
-                        <span>{isCompleted ? 'Consultation Completed — Read-Only Summary' : 'Viewing Saved Preparation (Read-Only)'}</span>
-                        {!isCompleted && (
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setIsViewOnly(false);
-                                    setSearchParams({});
-                                }}
-                                style={{ marginLeft: '6px', padding: '4px 10px', background: '#2563eb', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                            >
-                                <FiEdit2 size={12} /> Edit Prep
-                            </button>
-                        )}
-                    </div>
-                )}
-            </div>
-
-            {/* Patient Header Card */}
+            {/* Compact Top Patient Header Banner */}
             <div className="dap-patient-header">
                 <div className="dap-patient-info">
+                    <button
+                        type="button"
+                        className="dap-back-btn"
+                        onClick={() => navigate('/assistant/queue')}
+                        title="Back to Preparation Queue"
+                    >
+                        <FiArrowLeft /> Back
+                    </button>
                     <div className="dap-patient-avatar">
                         {patient.name ? patient.name.charAt(0).toUpperCase() : 'P'}
                     </div>
@@ -406,11 +419,29 @@ const DoctorAssistantPreparation = () => {
                     </div>
                 </div>
 
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
+                <div className="dap-patient-right">
+                    {effectiveReadOnly && (
+                        <div className="dap-readonly-pill">
+                            <FiEye />
+                            <span>{isCompleted ? 'Consultation Completed — Read-Only' : 'Read-Only'}</span>
+                            {!isCompleted && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setIsViewOnly(false);
+                                        setSearchParams({});
+                                    }}
+                                    className="dap-edit-prep-btn"
+                                >
+                                    <FiEdit2 size={12} /> Edit Prep
+                                </button>
+                            )}
+                        </div>
+                    )}
                     <div className="dap-doctor-tag">
                         👨‍⚕️ {doctor.name || appointment?.doctorName || 'Doctor'} • {department}
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                         <span className="da-patient-uhid">
                             Appt: {appointment?.appointmentTime || 'Today'}
                         </span>
@@ -902,7 +933,7 @@ const DoctorAssistantPreparation = () => {
                                         </div>
                                     </div>
                                     <a
-                                        href={rep.url}
+                                        href={resolveDocumentUrl(rep.url || rep.fileUrl)}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="da-action-btn view"

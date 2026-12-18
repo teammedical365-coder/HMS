@@ -37,9 +37,10 @@ const SystemRevenueDashboard = () => {
     const navigate = useNavigate();
     
     // Instant cache read for 0ms initial load
+    const REVENUE_CACHE_KEY = 'cached_system_revenue_data_v2';
     const [data, setData] = useState(() => {
         try {
-            const cached = sessionStorage.getItem('cached_system_revenue_data');
+            const cached = sessionStorage.getItem(REVENUE_CACHE_KEY);
             return cached ? JSON.parse(cached) : null;
         } catch {
             return null;
@@ -48,7 +49,7 @@ const SystemRevenueDashboard = () => {
 
     const [loading, setLoading] = useState(() => {
         try {
-            return !sessionStorage.getItem('cached_system_revenue_data');
+            return !sessionStorage.getItem(REVENUE_CACHE_KEY);
         } catch {
             return true;
         }
@@ -76,7 +77,7 @@ const SystemRevenueDashboard = () => {
             if (res?.success) {
                 setData(res);
                 try {
-                    sessionStorage.setItem('cached_system_revenue_data', JSON.stringify(res));
+                    sessionStorage.setItem(REVENUE_CACHE_KEY, JSON.stringify(res));
                 } catch (e) {
                     console.error('Failed to cache revenue data:', e);
                 }

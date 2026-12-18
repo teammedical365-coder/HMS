@@ -935,6 +935,10 @@ export const reportAPI = {
         const response = await apiClient.post('/api/reports/summary', { fileUrl, mimeType, fileName, patientId });
         return response.data;
     },
+    generateSummary: async (fileUrl, mimeType, patientId = null, fileName = '') => {
+        const response = await apiClient.post('/api/reports/summary', { fileUrl, mimeType, fileName, patientId });
+        return response.data;
+    },
     analyzeMedia: async (fileUrl, mimeType, question, fileName) => {
         const response = await apiClient.post('/api/reports/analyze', { fileUrl, mimeType, question, fileName });
         return response.data;
