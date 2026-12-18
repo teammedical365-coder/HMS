@@ -4,7 +4,7 @@ import toast from 'react-hot-toast';
 import { confirmToast } from '../../utils/confirmToast';
 import { useAppDispatch, useAuth } from '../../store/hooks';
 import { updateUser as updateUserAction } from '../../store/slices/authSlice';
-import { adminAPI, uploadAPI, hospitalAPI, aiWalletAPI, labAPI } from '../../utils/api';
+import { adminAPI, uploadAPI, hospitalAPI, aiWalletAPI, hospitalAiTokensAPI, labAPI } from '../../utils/api';
 import BedManagement from './BedManagement';
 import OTRoomManagement from './OTRoomManagement';
 import OTDashboard from './OTDashboard';
@@ -309,13 +309,18 @@ const HospitalAdminDashboard = () => {
     const [savingLabTest, setSavingLabTest] = useState(false);
     const [labTestForm, setLabTestForm] = useState({ name: '', code: '', description: '', price: '', category: 'General' });
 
-    // --- AI Wallet & Doctor Tracking State ---
+    // --- AI Tokens & Doctor Tracking State ---
     const [aiWallet, setAiWallet] = useState(null);
     const [aiTransactions, setAiTransactions] = useState([]);
     const [aiDoctorBreakdown, setAiDoctorBreakdown] = useState([]);
+    const [platformSupportContact, setPlatformSupportContact] = useState({ phone: '7255990532', email: 'support@medical365.in' });
     const [loadingAIStats, setLoadingAIStats] = useState(false);
     const [aiSearchQuery, setAiSearchQuery] = useState('');
     const [showAIDoctorModal, setShowAIDoctorModal] = useState(false);
+    const [showBuyTokensSupportModal, setShowBuyTokensSupportModal] = useState(false);
+    const [doctorLogsModalDoctor, setDoctorLogsModalDoctor] = useState(null);
+    const [doctorDetailLogs, setDoctorDetailLogs] = useState([]);
+    const [loadingDoctorDetailLogs, setLoadingDoctorDetailLogs] = useState(false);
     const [visibleLogCount, setVisibleLogCount] = useState(10);
 
     const handleLogsScroll = (e) => {
@@ -331,30 +336,46 @@ const HospitalAdminDashboard = () => {
         }
     };
 
-    const formatAICredits = (val) => {
-        if (val === undefined || val === null || isNaN(val)) return '0.00';
-        return Number(val).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const formatAITokens = (val) => {
+        if (val === undefined || val === null || isNaN(val)) return '0';
+        return Math.max(0, Math.round(Number(val))).toLocaleString('en-IN');
     };
 
     const fetchAIDoctorTracking = async () => {
         try {
             setLoadingAIStats(true);
-            const [walletRes, transRes] = await Promise.all([
-                aiWalletAPI.getWallet(),
-                aiWalletAPI.getTransactions(1, 50)
-            ]);
-            if (walletRes && walletRes.success && walletRes.wallet) {
-                setAiWallet(walletRes.wallet);
-            }
-            if (transRes && transRes.success) {
-                setAiTransactions(transRes.transactions || []);
-                setAiDoctorBreakdown(transRes.doctorBreakdown || []);
+            const summaryRes = await hospitalAiTokensAPI.getSummary();
+            if (summaryRes && summaryRes.success) {
+                setAiWallet(summaryRes.wallet || summaryRes.tokens || null);
+                setAiDoctorBreakdown(summaryRes.doctors || []);
+                setAiTransactions(summaryRes.recentLogs || []);
+                if (summaryRes.supportContact) {
+                    setPlatformSupportContact(summaryRes.supportContact);
+                }
                 setVisibleLogCount(10);
             }
         } catch (err) {
             console.error('Failed to fetch AI Doctor Tracking:', err);
         } finally {
             setLoadingAIStats(false);
+        }
+    };
+
+    const handleOpenDoctorDetails = async (doctor) => {
+        if (!doctor) return;
+        setDoctorLogsModalDoctor(doctor);
+        setDoctorDetailLogs([]);
+        if (!doctor.doctorId && !doctor.userId) return;
+        setLoadingDoctorDetailLogs(true);
+        try {
+            const res = await hospitalAiTokensAPI.getDoctorLogs(doctor.doctorId || doctor.userId, 1, 50);
+            if (res && res.success) {
+                setDoctorDetailLogs(res.logs || []);
+            }
+        } catch (err) {
+            console.error('Failed to load doctor usage logs:', err);
+        } finally {
+            setLoadingDoctorDetailLogs(false);
         }
     };
 
@@ -1006,9 +1027,13 @@ const HospitalAdminDashboard = () => {
 
     const renderAIIntelligenceContent = (isModal = false) => {
         const filteredBreakdown = (aiDoctorBreakdown || []).filter(d =>
-            (d.userName || '').toLowerCase().includes(aiSearchQuery.toLowerCase())
+            (d.doctorName || d.userName || '').toLowerCase().includes(aiSearchQuery.toLowerCase())
         );
         const visibleTransactions = aiTransactions.slice(0, visibleLogCount);
+        const totalTokens = Number(aiWallet?.totalTokens ?? aiWallet?.total ?? aiWallet?.budgetAmount ?? 100000);
+        const remainingTokens = Number(aiWallet?.remainingTokens ?? aiWallet?.remaining ?? aiWallet?.remainingAmount ?? 100000);
+        const usedTokens = Number(aiWallet?.usedTokens ?? aiWallet?.used ?? aiWallet?.usedAmount ?? 0);
+        const isTokenActive = aiWallet ? (aiWallet.isActive !== false && aiWallet.status !== 'SUSPENDED') : true;
 
         return (
             <div className={`ha-ai-intelligence-container ${isModal ? 'ha-ai-modal-mode' : ''}`}>
@@ -1020,18 +1045,34 @@ const HospitalAdminDashboard = () => {
                         </div>
                         <div>
                             <div className="ha-ai-header-title-row">
-                                <h2 className="ha-ai-main-title">AI Intelligence & Doctor Credit Tracking</h2>
-                                <span className={`ha-ai-status-pill ${aiWallet?.status === 'ACTIVE' || aiWallet?.status === 'active' ? 'active' : 'inactive'}`}>
+                                <h2 className="ha-ai-main-title">AI Tokens & Doctor Usage Tracking</h2>
+                                <span className={`ha-ai-status-pill ${isTokenActive && remainingTokens > 0 ? 'active' : 'inactive'}`}>
                                     <span className="ha-ai-status-dot" />
-                                    {aiWallet?.status || 'ACTIVE'}
+                                    {!isTokenActive ? 'DEACTIVATED' : remainingTokens <= 0 ? 'EXHAUSTED' : (aiWallet?.status || 'ACTIVE')}
                                 </span>
                             </div>
                             <p className="ha-ai-header-desc">
-                                Live tracking of doctor-wise AI credit consumption, diagnostic analysis requests, and remaining hospital allocation.
+                                Live tracking of doctor-wise AI token consumption, diagnostic analysis requests, and remaining hospital quota out of {formatAITokens(totalTokens)} Tokens.
                             </p>
                         </div>
                     </div>
-                    <div className="ha-ai-header-actions">
+                    <div className="ha-ai-header-actions" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                        <button
+                            type="button"
+                            onClick={() => setShowBuyTokensSupportModal(true)}
+                            style={{
+                                padding: '9px 15px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: 'linear-gradient(135deg, #4f46e5, #6366f1)',
+                                color: '#fff',
+                                fontWeight: 600,
+                                fontSize: '13px',
+                                cursor: 'pointer'
+                            }}
+                        >
+                            Buy More Tokens / Contact Us
+                        </button>
                         <button
                             type="button"
                             onClick={fetchAIDoctorTracking}
@@ -1056,55 +1097,57 @@ const HospitalAdminDashboard = () => {
 
                 {/* 4 Summary Metric Cards */}
                 <div className="ha-ai-metrics-grid">
-                    {/* 1. Remaining AI Balance */}
+                    {/* 1. Remaining AI Tokens */}
                     <div className="ha-ai-metric-card card-remaining">
                         <div className="ha-ai-metric-header">
-                            <span className="ha-ai-metric-label">Remaining AI Balance</span>
+                            <span className="ha-ai-metric-label">Remaining AI Tokens</span>
                             <span className="ha-ai-metric-badge">Available</span>
                         </div>
                         <div className="ha-ai-metric-val-row">
                             <h3 className="ha-ai-metric-number">
-                                {formatAICredits(aiWallet?.remainingAmount !== undefined ? aiWallet.remainingAmount : 2000)}
+                                {formatAITokens(remainingTokens)}
                             </h3>
-                            <span className="ha-ai-metric-unit">Credits</span>
+                            <span className="ha-ai-metric-unit">Tokens</span>
                         </div>
                         <div className="ha-ai-metric-footer">
-                            <span className="ha-ai-metric-pill-green">● Active & Ready</span>
+                            <span className="ha-ai-metric-pill-green">
+                                ● {!isTokenActive ? 'Deactivated by Admin' : `Out of ${formatAITokens(totalTokens)}`}
+                            </span>
                         </div>
                     </div>
 
-                    {/* 2. Hospital AI Budget */}
+                    {/* 2. Hospital AI Token Quota */}
                     <div className="ha-ai-metric-card card-budget">
                         <div className="ha-ai-metric-header">
-                            <span className="ha-ai-metric-label">Hospital AI Budget</span>
+                            <span className="ha-ai-metric-label">Hospital AI Token Quota</span>
                             <span className="ha-ai-metric-badge">Allocation</span>
                         </div>
                         <div className="ha-ai-metric-val-row">
                             <h3 className="ha-ai-metric-number">
-                                {formatAICredits(aiWallet?.budgetAmount || 2000)}
+                                {formatAITokens(totalTokens)}
                             </h3>
-                            <span className="ha-ai-metric-unit">Credits</span>
+                            <span className="ha-ai-metric-unit">Tokens</span>
                         </div>
                         <div className="ha-ai-metric-footer">
                             <span className="ha-ai-metric-subtext">Total Quota Allocated</span>
                         </div>
                     </div>
 
-                    {/* 3. Total Credits Used */}
+                    {/* 3. Total Tokens Used */}
                     <div className="ha-ai-metric-card card-used">
                         <div className="ha-ai-metric-header">
-                            <span className="ha-ai-metric-label">Total Credits Used</span>
+                            <span className="ha-ai-metric-label">Total Tokens Used</span>
                             <span className="ha-ai-metric-badge">Consumed</span>
                         </div>
                         <div className="ha-ai-metric-val-row">
                             <h3 className="ha-ai-metric-number">
-                                {formatAICredits(aiWallet?.usedAmount || 0)}
+                                {formatAITokens(usedTokens)}
                             </h3>
-                            <span className="ha-ai-metric-unit">Credits</span>
+                            <span className="ha-ai-metric-unit">Tokens</span>
                         </div>
                         <div className="ha-ai-metric-footer">
                             <span className="ha-ai-metric-pill-orange">
-                                {aiWallet && aiWallet.budgetAmount ? `${((Number(aiWallet.usedAmount) / Number(aiWallet.budgetAmount)) * 100).toFixed(1)}% of Budget` : '0% used'}
+                                {totalTokens > 0 ? `${((usedTokens / totalTokens) * 100).toFixed(1)}% of Quota` : '0% used'}
                             </span>
                         </div>
                     </div>
@@ -1131,8 +1174,8 @@ const HospitalAdminDashboard = () => {
                 <div className="ha-ai-section-card">
                     <div className="ha-ai-section-header">
                         <div>
-                            <h3 className="ha-ai-section-title">👨‍⚕️ Doctor-Wise AI Usage Breakdown</h3>
-                            <p className="ha-ai-section-subtitle">Track which doctor is using how many AI credits and calls.</p>
+                            <h3 className="ha-ai-section-title">👨‍⚕️ Doctor-Wise AI Token Breakdown</h3>
+                            <p className="ha-ai-section-subtitle">Track how many AI tokens each doctor has consumed and inspect detailed logs.</p>
                         </div>
                         <div className="ha-ai-search-wrap">
                             <span className="ha-ai-search-icon">🔍</span>
@@ -1164,7 +1207,7 @@ const HospitalAdminDashboard = () => {
                         <div className="ha-ai-empty-box">
                             <span className="ha-ai-empty-icon">🩺</span>
                             <h4>No Doctor AI Usage Recorded Yet</h4>
-                            <p>When doctors use AI Assistant (summary, diagnosis, lab compare), their credit usage will appear here.</p>
+                            <p>When doctors use AI Assistant (summary, analyze, compare, search, chat), their token usage will appear here.</p>
                         </div>
                     ) : (
                         <div className="ha-ai-table-wrap">
@@ -1172,38 +1215,43 @@ const HospitalAdminDashboard = () => {
                                 <thead>
                                     <tr>
                                         <th>DOCTOR / STAFF</th>
-                                        <th>CREDITS USED</th>
+                                        <th>TOKENS USED</th>
                                         <th>AI REQUESTS</th>
-                                        <th>BUDGET SHARE</th>
+                                        <th>QUOTA SHARE</th>
                                         <th>LAST ACTIVE</th>
+                                        <th>DETAILS</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     {filteredBreakdown.map((doc, idx) => {
-                                        const totalBudget = Number(aiWallet?.budgetAmount || 2000);
-                                        const sharePercent = totalBudget > 0 ? ((doc.totalCreditsUsed / totalBudget) * 100).toFixed(1) : '0';
+                                        const docTokensUsed = Number(doc.totalTokensUsed || 0);
+                                        const sharePercent = totalTokens > 0 ? ((docTokensUsed / totalTokens) * 100).toFixed(1) : '0';
+                                        const docName = doc.doctorName || doc.userName || 'Doctor';
+                                        const docId = doc.doctorId || doc.userId;
                                         return (
-                                            <tr key={doc.userId || idx}>
+                                            <tr key={docId || idx}>
                                                 <td>
                                                     <div className="ha-ai-doctor-cell">
                                                         <div className="ha-ai-doctor-avatar">
-                                                            {(doc.userName || 'D').charAt(0).toUpperCase()}
+                                                            {docName.charAt(0).toUpperCase()}
                                                         </div>
                                                         <div>
-                                                            <div className="ha-ai-doctor-name">{doc.userName}</div>
-                                                            <div className="ha-ai-doctor-id">Doctor ID: {String(doc.userId || '').slice(-6)}</div>
+                                                            <div className="ha-ai-doctor-name">{docName}</div>
+                                                            <div className="ha-ai-doctor-id">
+                                                                {docId ? `Doctor ID: ${String(docId).slice(-6)}` : 'Hospital Doctor'}
+                                                            </div>
                                                         </div>
                                                     </div>
                                                 </td>
                                                 <td>
                                                     <div className="ha-ai-credit-chip">
-                                                        <span className="ha-ai-credit-val">{Number(doc.totalCreditsUsed || 0).toFixed(2)}</span>
-                                                        <span className="ha-ai-credit-tag">Credits</span>
+                                                        <span className="ha-ai-credit-val">{formatAITokens(docTokensUsed)}</span>
+                                                        <span className="ha-ai-credit-tag">Tokens</span>
                                                     </div>
                                                 </td>
                                                 <td>
                                                     <span className="ha-ai-calls-badge">
-                                                        {doc.requestCount} calls
+                                                        {doc.requestCount || 0} calls
                                                     </span>
                                                 </td>
                                                 <td>
@@ -1219,8 +1267,28 @@ const HospitalAdminDashboard = () => {
                                                 </td>
                                                 <td>
                                                     <span className="ha-ai-date-text">
-                                                        {doc.lastUsed ? new Date(doc.lastUsed).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—'}
+                                                        {(doc.lastUsedAt || doc.lastUsed) ? new Date(doc.lastUsedAt || doc.lastUsed).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—'}
                                                     </span>
+                                                </td>
+                                                <td>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleOpenDoctorDetails(doc)}
+                                                        disabled={!docId}
+                                                        style={{
+                                                            padding: '6px 12px',
+                                                            borderRadius: '6px',
+                                                            border: '1px solid #c7d2fe',
+                                                            background: '#eef2ff',
+                                                            color: '#4338ca',
+                                                            fontSize: '12px',
+                                                            fontWeight: 600,
+                                                            cursor: docId ? 'pointer' : 'not-allowed',
+                                                            opacity: docId ? 1 : 0.5
+                                                        }}
+                                                    >
+                                                        View Details
+                                                    </button>
                                                 </td>
                                             </tr>
                                         );
@@ -1235,8 +1303,8 @@ const HospitalAdminDashboard = () => {
                 <div className="ha-ai-section-card">
                     <div className="ha-ai-section-header">
                         <div>
-                            <h3 className="ha-ai-section-title">📜 Recent AI Usage Logs</h3>
-                            <p className="ha-ai-section-subtitle">Real-time inference logs with 10-item infinite scroll.</p>
+                            <h3 className="ha-ai-section-title">📜 Recent AI Token Usage Logs</h3>
+                            <p className="ha-ai-section-subtitle">Real-time inference logs across all hospital doctors.</p>
                         </div>
                         <div className="ha-ai-logs-count-badge">
                             Showing {Math.min(visibleLogCount, aiTransactions.length)} of {aiTransactions.length} logs
@@ -1247,7 +1315,7 @@ const HospitalAdminDashboard = () => {
                         <div className="ha-ai-empty-box">
                             <span className="ha-ai-empty-icon">📊</span>
                             <h4>No Activity Logs Recorded</h4>
-                            <p>AI inference transactions will appear here in real time as doctors query the system.</p>
+                            <p>AI inference logs will appear here in real time as doctors query the system.</p>
                         </div>
                     ) : (
                         <div>
@@ -1261,7 +1329,7 @@ const HospitalAdminDashboard = () => {
                                             <th>DATE & TIME</th>
                                             <th>USER / DOCTOR</th>
                                             <th>ACTION / FEATURE</th>
-                                            <th>CREDITS CONSUMED</th>
+                                            <th>TOKENS CONSUMED</th>
                                             <th>STATUS</th>
                                         </tr>
                                     </thead>
@@ -1274,23 +1342,23 @@ const HospitalAdminDashboard = () => {
                                                     </span>
                                                 </td>
                                                 <td>
-                                                    <span className="ha-ai-log-user">{log.userName || 'Doctor'}</span>
+                                                    <span className="ha-ai-log-user">{log.doctorName || log.userName || 'Doctor'}</span>
                                                 </td>
                                                 <td>
                                                     <span className="ha-ai-feature-pill">
-                                                        {log.actionType || log.feature || 'AI Analysis'}
+                                                        {log.action || log.actionType || log.operation || 'analyze'}
                                                     </span>
                                                 </td>
                                                 <td>
                                                     <div className="ha-ai-credit-chip consumed">
-                                                        <span className="ha-ai-credit-val">{Number(log.actualApiCost || 0).toFixed(2)}</span>
-                                                        <span className="ha-ai-credit-tag">Credits</span>
+                                                        <span className="ha-ai-credit-val">{formatAITokens(log.tokensUsed ?? log.totalTokens ?? log.actualApiCost ?? 0)}</span>
+                                                        <span className="ha-ai-credit-tag">Tokens</span>
                                                     </div>
                                                 </td>
                                                 <td>
-                                                    <span className="ha-ai-status-pill active">
+                                                    <span className={`ha-ai-status-pill ${log.status === 'FAILED' ? 'inactive' : 'active'}`}>
                                                         <span className="ha-ai-status-dot" />
-                                                        Success
+                                                        {log.status || 'SUCCESS'}
                                                     </span>
                                                 </td>
                                             </tr>
@@ -1312,7 +1380,7 @@ const HospitalAdminDashboard = () => {
                                     </button>
                                 ) : (
                                     <div className="ha-ai-all-loaded-text">
-                                        ✓ All {aiTransactions.length} AI usage logs displayed
+                                        ✓ All {aiTransactions.length} AI token usage logs displayed
                                     </div>
                                 )}
                             </div>
@@ -3288,6 +3356,147 @@ const HospitalAdminDashboard = () => {
                             onClick={(e) => e.stopPropagation()}
                         >
                             {renderAIIntelligenceContent(true)}
+                        </div>
+                    </div>
+                )}
+
+                {/* ===================== BUY MORE TOKENS / CONTACT SUPPORT MODAL ===================== */}
+                {showBuyTokensSupportModal && (
+                    <div className="modal-overlay" onClick={() => setShowBuyTokensSupportModal(false)}>
+                        <div
+                            data-lenis-prevent="true"
+                            className="modal-content"
+                            style={{ maxWidth: '480px', padding: '24px', borderRadius: '14px' }}
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                                <h3 style={{ margin: 0, fontSize: '18px', color: '#0f172a' }}>Buy More AI Tokens — Contact Support</h3>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowBuyTokensSupportModal(false)}
+                                    style={{ background: 'none', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#64748b' }}
+                                >
+                                    ✕
+                                </button>
+                            </div>
+                            <p style={{ fontSize: '13px', color: '#475569', lineHeight: 1.5, marginTop: 0 }}>
+                                To top up additional AI Tokens for your hospital, please contact the Medical365 Platform Support team directly:
+                            </p>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', margin: '16px 0' }}>
+                                <a
+                                    href={`tel:${platformSupportContact?.phone || '7255990532'}`}
+                                    style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        padding: '12px 14px',
+                                        borderRadius: '10px',
+                                        background: '#eef2ff',
+                                        border: '1px solid #c7d2fe',
+                                        color: '#312e81',
+                                        textDecoration: 'none',
+                                        fontWeight: 600,
+                                        fontSize: '14px'
+                                    }}
+                                >
+                                    <span>📞 Phone: {platformSupportContact?.phone || '7255990532'}</span>
+                                    <span style={{ fontSize: '12px', color: '#4f46e5' }}>Call Now →</span>
+                                </a>
+                                <a
+                                    href={`mailto:${platformSupportContact?.email || 'support@medical365.in'}?subject=${encodeURIComponent('AI Token Top-up Request')}`}
+                                    style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        padding: '12px 14px',
+                                        borderRadius: '10px',
+                                        background: '#f0fdf4',
+                                        border: '1px solid #bbf7d0',
+                                        color: '#14532d',
+                                        textDecoration: 'none',
+                                        fontWeight: 600,
+                                        fontSize: '14px'
+                                    }}
+                                >
+                                    <span>✉️ Email: {platformSupportContact?.email || 'support@medical365.in'}</span>
+                                    <span style={{ fontSize: '12px', color: '#15803d' }}>Email Us →</span>
+                                </a>
+                            </div>
+                            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowBuyTokensSupportModal(false)}
+                                    style={{ padding: '8px 16px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#f8fafc', fontWeight: 600, cursor: 'pointer' }}
+                                >
+                                    Close
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* ===================== DOCTOR DETAILED AI TOKEN LOGS MODAL ===================== */}
+                {doctorLogsModalDoctor && (
+                    <div className="modal-overlay" onClick={() => setDoctorLogsModalDoctor(null)}>
+                        <div
+                            data-lenis-prevent="true"
+                            className="modal-content"
+                            style={{ maxWidth: '720px', maxHeight: '82vh', overflowY: 'auto', padding: '24px', borderRadius: '14px' }}
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+                                <div>
+                                    <h3 style={{ margin: 0, fontSize: '18px', color: '#0f172a' }}>
+                                        {doctorLogsModalDoctor.doctorName || doctorLogsModalDoctor.userName} — AI Token Usage Logs
+                                    </h3>
+                                    <span style={{ fontSize: '12px', color: '#64748b' }}>
+                                        Total Used: <strong>{formatAITokens(doctorLogsModalDoctor.totalTokensUsed || 0)} Tokens</strong> • {doctorLogsModalDoctor.requestCount || 0} requests
+                                    </span>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setDoctorLogsModalDoctor(null)}
+                                    style={{ background: 'none', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#64748b' }}
+                                >
+                                    ✕
+                                </button>
+                            </div>
+
+                            {loadingDoctorDetailLogs ? (
+                                <p style={{ color: '#64748b', textAlign: 'center', padding: '24px' }}>Loading doctor usage logs...</p>
+                            ) : doctorDetailLogs.length === 0 ? (
+                                <p style={{ color: '#64748b', textAlign: 'center', padding: '24px' }}>No AI token logs recorded for this doctor yet.</p>
+                            ) : (
+                                <div className="ha-ai-table-wrap">
+                                    <table className="ha-ai-table">
+                                        <thead>
+                                            <tr>
+                                                <th>DATE & TIME</th>
+                                                <th>ACTION</th>
+                                                <th>MODEL</th>
+                                                <th>TOKENS USED</th>
+                                                <th>STATUS</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {doctorDetailLogs.map((log, i) => (
+                                                <tr key={log._id || i}>
+                                                    <td>{log.createdAt ? new Date(log.createdAt).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—'}</td>
+                                                    <td><span className="ha-ai-feature-pill">{log.action || log.operation || 'other'}</span></td>
+                                                    <td style={{ fontSize: '12px', color: '#475569' }}>{log.model || 'gemini-2.0-flash'}</td>
+                                                    <td style={{ fontWeight: 700, color: '#4f46e5' }}>{formatAITokens(log.tokensUsed || 0)} Tokens</td>
+                                                    <td>
+                                                        <span className={`ha-ai-status-pill ${log.status === 'FAILED' ? 'inactive' : 'active'}`}>
+                                                            <span className="ha-ai-status-dot" />
+                                                            {log.status || 'SUCCESS'}
+                                                        </span>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
                         </div>
                     </div>
                 )}

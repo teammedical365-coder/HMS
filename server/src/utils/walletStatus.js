@@ -98,5 +98,35 @@ module.exports = {
     formatINR,
     DEFAULT_LOW_THRESHOLD,
     DEFAULT_CRITICAL_THRESHOLD,
-    DEFAULT_VERY_CRITICAL_THRESHOLD
+    DEFAULT_VERY_CRITICAL_THRESHOLD,
+    DEFAULT_INITIAL_AI_TOKENS: 100000,
+    calculateTokenStatus: function calculateTokenStatus(remainingTokens, isActive = true) {
+        if (isActive === false) return 'SUSPENDED';
+        const remaining = Math.max(0, Math.floor(Number(remainingTokens) || 0));
+        if (remaining <= 0) return 'EXHAUSTED';
+        if (remaining <= 5000) return 'VERY_CRITICAL';
+        if (remaining <= 15000) return 'CRITICAL';
+        if (remaining <= 25000) return 'LOW';
+        return 'ACTIVE';
+    },
+    formatTokens: function formatTokens(tokens) {
+        return Math.max(0, Math.round(Number(tokens) || 0)).toLocaleString('en-IN');
+    },
+    getTokenWarningMessage: function getTokenWarningMessage(status, remainingTokens) {
+        const formatted = Math.max(0, Math.round(Number(remainingTokens) || 0)).toLocaleString('en-IN');
+        switch (status) {
+            case 'SUSPENDED':
+                return 'AI tokens are currently deactivated. Please contact your Hospital Admin to request more tokens.';
+            case 'LOW':
+                return `AI Tokens Low — ${formatted} Tokens remaining`;
+            case 'CRITICAL':
+                return `AI Tokens Critical — ${formatted} Tokens remaining`;
+            case 'VERY_CRITICAL':
+                return `AI Tokens Almost Exhausted — ${formatted} Tokens remaining. Contact Hospital Admin soon.`;
+            case 'EXHAUSTED':
+                return 'AI tokens exhausted. Please contact your Hospital Admin to request more tokens.';
+            default:
+                return null;
+        }
+    }
 };

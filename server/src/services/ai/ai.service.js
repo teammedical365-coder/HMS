@@ -35,6 +35,7 @@ class AIService {
             userName: userContext.userName || 'Doctor/Staff',
             patientId: userContext.patientId,
             operation,
+            action: userContext.action || '',
             model: usage.modelName || defaultModel,
             rawUsage: usage,
             metadata
@@ -42,10 +43,11 @@ class AIService {
 
         return {
             ...usage,
+            tokensUsed: billingResult.tokensUsed || usage.totalTokens || 0,
             actualApiCost: billingResult.actualCostInr || 0,
             estimatedCostInr: billingResult.actualCostInr || 0,
             estimatedCostUsd: billingResult.costUsd || 0,
-            currency: 'INR',
+            currency: 'TOKENS',
             wallet: billingResult.wallet || null,
             warningLevel: billingResult.warningLevel || null,
             warningMessage: billingResult.warningMessage || null
@@ -105,7 +107,7 @@ class AIService {
         const prompt = "Extract all text from this medical report. Return ONLY the raw text word for word. Do not summarize or format. If the image is not a document or contains no text, return an empty string.";
         try {
             const { text, usage } = await this._provider.analyzeImage(prompt, base64Image, mimeType);
-            await this._processBilling('OCR_EXTRACTION', usage, userContext, { mimeType });
+            await this._processBilling('OCR_EXTRACTION', { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType });
             return text;
         } catch (err) {
             await this._recordFailure('OCR_EXTRACTION', userContext, err.message, { mimeType });
@@ -124,7 +126,7 @@ class AIService {
 
         try {
             const { text, usage } = await this._provider.analyzeImage(prompt, base64Image, mimeType);
-            const billingUsage = await this._processBilling('REPORT_SUMMARY', usage, userContext, { mimeType, contentClass, fileName });
+            const billingUsage = await this._processBilling('REPORT_SUMMARY', { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType, contentClass, fileName });
             
             const { parsed, raw } = this._parseJsonResponse(text);
 
@@ -185,7 +187,7 @@ class AIService {
 
         try {
             const { text, usage } = await this._provider.analyzeImage(prompt, base64Data, mimeType);
-            const billingUsage = await this._processBilling(operation, usage, userContext, { mimeType, contentClass, fileName, hasQuestion: !!userQuestion });
+            const billingUsage = await this._processBilling(operation, { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType, contentClass, fileName, hasQuestion: !!userQuestion });
 
             const { parsed, raw } = this._parseJsonResponse(text);
 
@@ -217,7 +219,7 @@ class AIService {
         
         try {
             const { text, usage } = await this._provider.compareImages(prompt, latestBase64, latestMime, prevBase64, prevMime);
-            const billingUsage = await this._processBilling('REPORT_COMPARISON', usage, userContext, { latestMime, prevMime, contentClass });
+            const billingUsage = await this._processBilling('REPORT_COMPARISON', { ...usage, fallbackCharCount: (text || '').length }, userContext, { latestMime, prevMime, contentClass });
             
             const { parsed, raw } = this._parseJsonResponse(text);
 
@@ -262,7 +264,7 @@ CRITICAL MEDICAL SAFETY RULES:
 
         try {
             const { text, usage } = await this._provider.chatCompletion(systemPrompt, messages);
-            const billingUsage = await this._processBilling('CLINICAL_CHAT', usage, userContext, { messageCount: messages.length });
+            const billingUsage = await this._processBilling('CLINICAL_CHAT', { ...usage, fallbackCharCount: (text || '').length }, userContext, { messageCount: messages.length });
             return { reply: text, usage: billingUsage };
         } catch (err) {
             await this._recordFailure('CLINICAL_CHAT', userContext, err.message, { messageCount: messages.length });
@@ -282,7 +284,7 @@ Always assist the doctor in understanding report metrics and factual document ob
 
         try {
             const { text, usage } = await this._provider.chatWithMedia(systemPrompt, messages, mediaInputs);
-            const billingUsage = await this._processBilling('CLINICAL_CHAT_MEDIA', usage, userContext, {
+            const billingUsage = await this._processBilling('CLINICAL_CHAT_MEDIA', { ...usage, fallbackCharCount: (text || '').length }, userContext, {
                 messageCount: messages.length,
                 mediaCount: mediaInputs ? mediaInputs.length : 0
             });

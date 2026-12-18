@@ -498,6 +498,50 @@ exports.verifyAdminOrSuperAdmin = async (req, res, next) => {
 
 exports.verifyAdmin = exports.verifyAdminOrSuperAdmin;
 
+function normalizeRoleKey(roleVal) {
+    return String(roleVal || '')
+        .toLowerCase()
+        .trim()
+        .replace(/[\s_-]+/g, '');
+}
+
+/**
+ * Role-based access control middleware factory.
+ * Usage: requireRole('superadmin', 'centraladmin') or requireRole('hospitaladmin', 'admin')
+ */
+exports.requireRole = (...allowedRoles) => {
+    const normalizedAllowed = new Set(allowedRoles.map(normalizeRoleKey).filter(Boolean));
+    const requiresPlatformOnly =
+        normalizedAllowed.size > 0 &&
+        Array.from(normalizedAllowed).every((r) => r === 'superadmin' || r === 'centraladmin');
+
+    return (req, res, next) => {
+        if (!req.user) {
+            return res.status(401).json({ success: false, message: 'Authentication required' });
+        }
+        if (requiresPlatformOnly && (req.user.isPacificDemo || req.user.isDemoAccount)) {
+            return res.status(403).json({ success: false, message: 'Super Admin access is disabled for demo sessions.' });
+        }
+
+        const candidateRoles = [
+            req.user._roleData?.name,
+            req.user.roleName,
+            req.user.role
+        ]
+            .map(normalizeRoleKey)
+            .filter(Boolean);
+
+        const matched = candidateRoles.some((r) => normalizedAllowed.has(r));
+        if (!matched) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied: insufficient role privileges.'
+            });
+        }
+        return next();
+    };
+};
+
 exports.verifyPatientToken = async (req, res, next) => {
     let decoded;
     try {

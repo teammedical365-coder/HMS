@@ -282,6 +282,15 @@ const hospitalSchema = new mongoose.Schema({
 
     // CodeCanyon-style interactive demo portal switch (enabled ONLY for Pacific Hospital)
     isDemoEnabled: { type: Boolean, default: false },
+
+    // Hospital-level AI Token Wallet Summary (1,00,000 default tokens)
+    aiTokens: {
+        total:     { type: Number, default: 100000, min: 0 },
+        used:      { type: Number, default: 0, min: 0 },
+        remaining: { type: Number, default: 100000, min: 0 },
+        isActive:  { type: Boolean, default: true },
+        updatedAt: { type: Date, default: Date.now }
+    },
 }, { timestamps: true });
 
 function deriveBaseCode(name) {
@@ -422,7 +431,11 @@ hospitalSchema.post('save', async function (doc) {
             {
                 $setOnInsert: {
                     hospitalId: doc._id,
-                    initialAmount: 200000,  // ₹2,000.00 in paise
+                    totalTokens: 100000,
+                    usedTokens: 0,
+                    remainingTokens: 100000,
+                    isActive: true,
+                    initialAmount: 200000,  // Legacy paise compatibility
                     budgetAmount: 200000,
                     usedAmount: 0,
                     remainingAmount: 200000,
@@ -432,12 +445,13 @@ hospitalSchema.post('save', async function (doc) {
                     criticalBalanceThreshold: 25000,
                     veryCriticalBalanceThreshold: 10000,
                     totalRequests: 0,
-                    lastUsageAt: null
+                    lastUsageAt: null,
+                    tokenUpdatedAt: new Date()
                 }
             },
             { upsert: true, new: true }
         );
-        console.log(`✅ [AI Wallet] Auto-created ₹2,000 wallet for new hospital: ${doc.name}`);
+        console.log(`✅ [AI Tokens] Auto-created 1,00,000 AI Token wallet for new hospital: ${doc.name}`);
     } catch (err) {
         // Non-fatal: wallet will be created on first access via getOrCreateWallet()
         if (err.code !== 11000) { // Ignore duplicate key (already exists)

@@ -420,6 +420,8 @@ app.use('/api/lab', labRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/ai-wallet', aiWalletRoutes);
+app.use('/api/super-admin/ai-tokens', require('./routes/superAdminAiTokens.routes'));
+app.use('/api/hospital/ai-tokens', require('./routes/hospitalAiTokens.routes'));
 app.use('/api/pharmacy', pharmacyRoutes);
 app.use('/api/pharmacy/orders', pharmacyOrdersRoutes);
 app.use('/api/reception', receptionRoutes);

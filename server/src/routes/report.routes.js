@@ -860,13 +860,13 @@ router.post('/summary', verifyToken, resolveTenant, async (req, res) => {
       return res.status(400).json({ success: false, message: "No hospital associated with this user session." });
     }
 
-    // 1. PRE-CHECK AI WALLET BUDGET BEFORE CALLING GEMINI
+    // 1. PRE-CHECK AI TOKEN BUDGET BEFORE CALLING GEMINI
     const balanceCheck = await aiWalletService.checkBalance(hospitalId);
     if (!balanceCheck.allowed) {
-      return res.status(402).json({
+      return res.status(balanceCheck.httpStatus || 402).json({
         success: false,
-        code: 'INSUFFICIENT_AI_CREDITS',
-        message: balanceCheck.message || "AI Credits Exhausted. Your hospital has used its available AI budget. Please contact your administrator to continue using the AI Assistant.",
+        code: balanceCheck.code || 'AI_TOKENS_EXHAUSTED',
+        message: balanceCheck.message || "AI tokens exhausted. Please contact your Hospital Admin to request more tokens.",
         wallet: balanceCheck.wallet
       });
     }
@@ -875,7 +875,9 @@ router.post('/summary', verifyToken, resolveTenant, async (req, res) => {
       userId: req.user?._id,
       userName: req.user?.name || req.user?.username || 'Doctor',
       userRole: 'doctor',
-      hospitalId: hospitalId
+      hospitalId: hospitalId,
+      patientId: patientId || null,
+      action: 'summary'
     };
 
     // 2. Download / Read file buffer
@@ -954,13 +956,13 @@ router.post('/analyze', verifyToken, resolveTenant, async (req, res) => {
       return res.status(400).json({ success: false, message: "No hospital associated with this user session." });
     }
 
-    // 1. PRE-CHECK AI WALLET BUDGET
+    // 1. PRE-CHECK AI TOKEN BUDGET
     const balanceCheck = await aiWalletService.checkBalance(hospitalId);
     if (!balanceCheck.allowed) {
-      return res.status(402).json({
+      return res.status(balanceCheck.httpStatus || 402).json({
         success: false,
-        code: 'INSUFFICIENT_AI_CREDITS',
-        message: balanceCheck.message || "AI Credits Exhausted. Your hospital has used its available AI budget. Please contact your administrator to continue using the AI Assistant.",
+        code: balanceCheck.code || 'AI_TOKENS_EXHAUSTED',
+        message: balanceCheck.message || "AI tokens exhausted. Please contact your Hospital Admin to request more tokens.",
         wallet: balanceCheck.wallet
       });
     }
@@ -969,7 +971,8 @@ router.post('/analyze', verifyToken, resolveTenant, async (req, res) => {
       userId: req.user?._id,
       userName: req.user?.name || req.user?.username || 'Doctor',
       userRole: 'doctor',
-      hospitalId: hospitalId
+      hospitalId: hospitalId,
+      action: 'analyze'
     };
 
     // 2. Download / Read file buffer
@@ -1061,13 +1064,13 @@ router.post('/compare', verifyToken, resolveTenant, async (req, res) => {
       }
     }
 
-    // 2. PRE-CHECK AI WALLET BUDGET
+    // 2. PRE-CHECK AI TOKEN BUDGET
     const balanceCheck = await aiWalletService.checkBalance(hospitalId);
     if (!balanceCheck.allowed) {
-      return res.status(402).json({
+      return res.status(balanceCheck.httpStatus || 402).json({
         success: false,
-        code: 'INSUFFICIENT_AI_CREDITS',
-        message: balanceCheck.message || "AI Credits Exhausted. Your hospital has used its available AI budget. Please contact your administrator to continue using the AI Assistant.",
+        code: balanceCheck.code || 'AI_TOKENS_EXHAUSTED',
+        message: balanceCheck.message || "AI tokens exhausted. Please contact your Hospital Admin to request more tokens.",
         wallet: balanceCheck.wallet
       });
     }
@@ -1077,7 +1080,8 @@ router.post('/compare', verifyToken, resolveTenant, async (req, res) => {
       userName: req.user?.name || req.user?.username || 'Doctor',
       userRole: 'doctor',
       hospitalId: hospitalId,
-      patientId: patientId || null
+      patientId: patientId || null,
+      action: 'compare'
     };
 
     // 3. Fetch report data
@@ -1353,7 +1357,9 @@ router.post('/search', verifyToken, resolveTenant, async (req, res) => {
                       userId: req.user?._id,
                       userName: req.user?.name || req.user?.username || 'Doctor',
                       userRole: 'doctor',
-                      hospitalId: hospIdForWallet
+                      hospitalId: hospIdForWallet,
+                      patientId: user._id || null,
+                      action: 'search'
                     }
                   );
                   if (ocrText && ocrText.trim()) docText = ocrText.trim();
@@ -1424,7 +1430,7 @@ router.post('/search', verifyToken, resolveTenant, async (req, res) => {
         results: [],
         searchedReportsCount: 0,
         message: ocrCreditsExhausted
-          ? "This scanned report has no embedded text and AI OCR credits are exhausted. Generate a summary or search a text PDF."
+          ? "AI tokens exhausted. Please contact your Hospital Admin to request more tokens."
           : "No readable text could be extracted from these reports (scanned image without OCR)."
       });
     }
@@ -1456,13 +1462,13 @@ router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
       return res.status(400).json({ success: false, message: "No hospital associated with this user session." });
     }
 
-    // 1. PRE-CHECK AI WALLET BUDGET BEFORE CALLING GEMINI
+    // 1. PRE-CHECK AI TOKEN BUDGET BEFORE CALLING GEMINI
     const balanceCheck = await aiWalletService.checkBalance(hospitalId);
     if (!balanceCheck.allowed) {
-      return res.status(402).json({
+      return res.status(balanceCheck.httpStatus || 402).json({
         success: false,
-        code: 'INSUFFICIENT_AI_CREDITS',
-        message: balanceCheck.message || "AI Credits Exhausted. Your hospital has used its available AI budget. Please contact your administrator to continue using the AI Assistant.",
+        code: balanceCheck.code || 'AI_TOKENS_EXHAUSTED',
+        message: balanceCheck.message || "AI tokens exhausted. Please contact your Hospital Admin to request more tokens.",
         wallet: balanceCheck.wallet
       });
     }
@@ -1471,7 +1477,8 @@ router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
       userId: req.user?._id,
       userName: req.user?.name || req.user?.username || 'Doctor',
       userRole: 'doctor',
-      hospitalId: hospitalId
+      hospitalId: hospitalId,
+      action: 'chat'
     };
 
     // If media attachments are provided, download them and use chatWithMedia
@@ -1521,7 +1528,7 @@ router.get('/ai-usage/stats', verifyToken, resolveTenant, async (req, res) => {
   try {
     const hospitalId = req.user?.hospitalId;
     if (!hospitalId) {
-      return res.status(200).json({ success: true, stats: { totalRequests: 0, totalTokens: 0, totalCostInr: 0, totalCostUsd: 0, budgetAmount: 2000, remainingAmount: 2000 } });
+      return res.status(200).json({ success: true, stats: { totalRequests: 0, totalTokens: 0, usedTokens: 0, remainingTokens: 100000, budgetAmount: 100000, remainingAmount: 100000 } });
     }
 
     const walletStats = await aiWalletService.getWalletStats(hospitalId);
@@ -1530,21 +1537,18 @@ router.get('/ai-usage/stats', verifyToken, resolveTenant, async (req, res) => {
       success: true,
       stats: {
         totalRequests: walletStats.totalRequests || 0,
-        totalCostInr: walletStats.usedAmount || 0,
-        totalCostUsd: walletStats.today.costUsd || 0,
-        totalTokens: walletStats.today.tokens || 0,
-        budgetAmount: walletStats.budgetAmount || 2000,
-        remainingAmount: walletStats.remainingAmount || 0,
-        warningLevel: walletStats.warningLevel || 'normal',
+        totalTokens: walletStats.totalTokens ?? 100000,
+        usedTokens: walletStats.usedTokens ?? 0,
+        remainingTokens: walletStats.remainingTokens ?? 100000,
+        budgetAmount: walletStats.totalTokens ?? 100000,
+        remainingAmount: walletStats.remainingTokens ?? 100000,
+        warningLevel: walletStats.warningLevel || 'ACTIVE',
         todayRequests: walletStats.today.requests || 0,
         todayTokens: walletStats.today.tokens || 0,
-        todayCostInr: walletStats.today.costInr || 0,
-        todayCostUsd: walletStats.today.costUsd || 0,
         actionBreakdown: walletStats.breakdown.map(a => ({
           actionType: a.operation,
           count: a.count,
-          tokens: a.tokens,
-          costUsd: Number(((a.costInr || 0) / 86.5).toFixed(5))
+          tokens: a.tokens
         }))
       },
       wallet: walletStats

@@ -979,12 +979,50 @@ export const aiWalletAPI = {
         const response = await apiClient.get(`/api/ai-wallet/transactions?page=${page}&limit=${limit}`);
         return response.data;
     },
+    requestMoreTokens: async (note = '') => {
+        const response = await apiClient.post('/api/ai-wallet/request-tokens', { note });
+        return response.data;
+    },
     getAllHospitalWallets: async () => {
         const response = await apiClient.get('/api/ai-wallet/admin/hospitals');
         return response.data;
     },
     rechargeWallet: async (hospitalId, amount) => {
         const response = await apiClient.post('/api/ai-wallet/admin/recharge', { hospitalId, amount });
+        return response.data;
+    }
+};
+
+export const superAdminAiTokensAPI = {
+    getHospitals: async () => {
+        const response = await apiClient.get('/api/super-admin/ai-tokens/hospitals');
+        return response.data;
+    },
+    addTokens: async (hospitalId, payload) => {
+        const response = await apiClient.post(`/api/super-admin/ai-tokens/hospitals/${hospitalId}/add`, payload);
+        return response.data;
+    },
+    getHospitalUsage: async (hospitalId) => {
+        const response = await apiClient.get(`/api/super-admin/ai-tokens/hospitals/${hospitalId}/usage`);
+        return response.data;
+    },
+    getSupportContact: async () => {
+        const response = await apiClient.get('/api/super-admin/ai-tokens/support-contact');
+        return response.data;
+    },
+    updateSupportContact: async ({ phone, email }) => {
+        const response = await apiClient.put('/api/super-admin/ai-tokens/support-contact', { phone, email });
+        return response.data;
+    }
+};
+
+export const hospitalAiTokensAPI = {
+    getSummary: async () => {
+        const response = await apiClient.get('/api/hospital/ai-tokens/summary');
+        return response.data;
+    },
+    getDoctorLogs: async (doctorId, page = 1, limit = 50) => {
+        const response = await apiClient.get(`/api/hospital/ai-tokens/doctors/${doctorId}/logs?page=${page}&limit=${limit}`);
         return response.data;
     }
 };

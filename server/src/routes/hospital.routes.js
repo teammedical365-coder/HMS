@@ -295,12 +295,12 @@ router.post('/', verifyCentralAdmin, async (req, res) => {
             console.warn(`⚠️  Could not pre-provision tenant DB for ${hospital.name}:`, dbErr.message);
         }
 
-            // 🤖 Auto-provision initial ₹2,000 AI Wallet
+            // 🤖 Auto-provision initial 1,00,000 AI Tokens
             try {
                 await aiWalletService.getOrCreateWallet(hospital._id);
-                console.log(`✅ [AI Wallet] Initialized ₹2,000 AI budget for hospital: ${hospital.name}`);
+                console.log(`✅ [AI Tokens] Initialized 1,00,000 AI Tokens for hospital: ${hospital.name}`);
             } catch (walletErr) {
-                console.warn(`⚠️  [AI Wallet] Could not pre-provision AI Wallet for ${hospital.name}:`, walletErr.message);
+                console.warn(`⚠️  [AI Tokens] Could not pre-provision AI Token wallet for ${hospital.name}:`, walletErr.message);
             }
 
             res.status(201).json({

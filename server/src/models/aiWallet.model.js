@@ -18,7 +18,36 @@ const aiWalletSchema = new mongoose.Schema({
         required: true
     },
 
-    // ── Monetary Fields (stored as INTEGER PAISE) ──
+    // ── Token Quota Fields (1,00,000 Default AI Tokens per Hospital) ──
+    totalTokens: {
+        type: Number,
+        default: 100000,
+        min: 0
+    },
+    usedTokens: {
+        type: Number,
+        default: 0,
+        min: 0
+    },
+    remainingTokens: {
+        type: Number,
+        default: 100000,
+        min: 0
+    },
+    isActive: {
+        type: Boolean,
+        default: true
+    },
+    tokenTransactions: [{
+        addedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        addedByName: { type: String, default: 'Super Admin' },
+        action: { type: String, enum: ['TOPUP', 'ACTIVATE', 'DEACTIVATE', 'INIT'], default: 'TOPUP' },
+        amount: { type: Number, default: 0 },
+        note: { type: String, default: '' },
+        timestamp: { type: Date, default: Date.now }
+    }],
+
+    // ── Monetary Fields (legacy compatibility, stored as INTEGER PAISE) ──
 
     // Original initial budget when wallet was created (in paise)
     initialAmount: {
@@ -87,6 +116,10 @@ const aiWalletSchema = new mongoose.Schema({
     lastUsageAt: {
         type: Date,
         default: null
+    },
+    tokenUpdatedAt: {
+        type: Date,
+        default: Date.now
     }
 }, {
     timestamps: true

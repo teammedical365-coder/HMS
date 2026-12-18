@@ -7,6 +7,7 @@ import HospitalBrandingEditor from '../../components/HospitalBrandingEditor';
 import NabhAccreditationModal from '../../components/NabhAccreditationModal';
 import HospitalAdminHUDForm from '../../components/HospitalAdminHUDForm';
 import AbdmReadinessPanel from '../../components/abdm/AbdmReadinessPanel';
+import AiTokensManagementTab from '../../components/admin/AiTokensManagementTab';
 import confirmToast, { toast } from '../../utils/confirmToast';
 import '../administration/SuperAdmin.css';
 import './CentralAdminDashboard.css';
@@ -1115,6 +1116,17 @@ const CentralAdminDashboard = () => {
             icon: (
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>
+                </svg>
+            )
+        },
+        {
+            id: 'ai-tokens',
+            name: 'AI Tokens Management',
+            label: 'AI Tokens Management',
+            desc: '1,00,000 quotas & usage',
+            icon: (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="4"/>
                 </svg>
             )
         },
@@ -4821,6 +4833,13 @@ const CentralAdminDashboard = () => {
                             mode="platform"
                             hospitals={[...(hospitals || []), ...(clinics || [])]}
                         />
+                    </div>
+                )}
+
+                {/* ========== AI TOKENS MANAGEMENT TAB ========== */}
+                {activeTab === 'ai-tokens' && (
+                    <div key="ai-tokens" className="cad-tab-content-anim" style={{ marginTop: '16px' }}>
+                        <AiTokensManagementTab />
                     </div>
                 )}
 

@@ -137,11 +137,11 @@ router.post('/', verifyCentralAdmin, async (req, res) => {
             console.error('Tenant DB provisioning error (non-fatal):', tenantErr.message);
         }
 
-        // Auto-provision initial ₹2,000 AI Wallet
+        // Auto-provision initial 1,00,000 AI Tokens
         try {
             await aiWalletService.getOrCreateWallet(clinic._id);
         } catch (walletErr) {
-            console.warn('AI Wallet provisioning error (non-fatal):', walletErr.message);
+            console.warn('AI Token wallet provisioning error (non-fatal):', walletErr.message);
         }
 
         res.status(201).json({ success: true, clinic, message: 'Simple clinic created successfully' });

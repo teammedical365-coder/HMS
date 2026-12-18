@@ -16,15 +16,20 @@ import socket from '../../utils/socket';
 import AIResponseRenderer from '../../components/AIResponseRenderer';
 import './AIAssistant.css';
 
-// ── AI Credits & Status Helpers ──
-const formatCredits = (amount) => {
-    const num = Number(amount) || 0;
-    return `${num.toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 2 })} Credits`;
+// ── AI Tokens & Status Helpers ──
+const DEFAULT_TOKEN_BUDGET = 100000;
+const formatTokens = (amount) => {
+    const num = Math.max(0, Math.round(Number(amount) || 0));
+    return `${num.toLocaleString('en-IN')} Tokens`;
 };
-const formatINR = formatCredits;
+const formatTokenCount = (amount) => {
+    const num = Math.max(0, Math.round(Number(amount) || 0));
+    return num.toLocaleString('en-IN');
+};
 
 const getWalletStatusInfo = (status) => {
     switch (status) {
+        case 'SUSPENDED':     return { label: 'Deactivated', color: '#dc2626', bgColor: '#fecaca', icon: '⛔' };
         case 'LOW':           return { label: 'Low Balance', color: '#f59e0b', bgColor: '#fef3c7', icon: '⚠️' };
         case 'CRITICAL':      return { label: 'Critical', color: '#f97316', bgColor: '#ffedd5', icon: '🔶' };
         case 'VERY_CRITICAL': return { label: 'Very Low', color: '#ef4444', bgColor: '#fee2e2', icon: '🔴' };
@@ -88,11 +93,15 @@ const AIAssistant = () => {
     const [isComparing, setIsComparing] = useState(false);
     const [compareError, setCompareError] = useState(null);
 
-    // ── AI Wallet & Credit State ──
+    // ── AI Tokens State ──
     const [wallet, setWallet] = useState(null);
     const [isWalletOpen, setIsWalletOpen] = useState(false);
     const [walletLogs, setWalletLogs] = useState([]);
     const [isWalletLoading, setIsWalletLoading] = useState(false);
+    const [isRequestTokensModalOpen, setIsRequestTokensModalOpen] = useState(false);
+    const [tokenRequestNote, setTokenRequestNote] = useState('');
+    const [sendingTokenRequest, setSendingTokenRequest] = useState(false);
+    const [tokenRequestFeedback, setTokenRequestFeedback] = useState(null);
 
     // ── Chat State ──
     const [chatMessages, setChatMessages] = useState([
@@ -140,9 +149,16 @@ const AIAssistant = () => {
             if (data && data.hospitalId === hospitalId) {
                 setWallet(prev => ({
                     ...prev,
-                    remainingAmount: data.remainingAmount,
-                    usedAmount: data.usedAmount,
-                    budgetAmount: data.budgetAmount,
+                    total: data.total ?? data.totalTokens ?? prev?.total,
+                    used: data.used ?? data.usedTokens ?? prev?.used,
+                    remaining: data.remaining ?? data.remainingTokens ?? prev?.remaining,
+                    totalTokens: data.totalTokens ?? data.total ?? prev?.totalTokens,
+                    usedTokens: data.usedTokens ?? data.used ?? prev?.usedTokens,
+                    remainingTokens: data.remainingTokens ?? data.remaining ?? prev?.remainingTokens,
+                    isActive: data.isActive !== undefined ? data.isActive : prev?.isActive,
+                    remainingAmount: data.remainingTokens ?? data.remainingAmount,
+                    usedAmount: data.usedTokens ?? data.usedAmount,
+                    budgetAmount: data.totalTokens ?? data.budgetAmount,
                     status: data.status || data.warningLevel,
                     warningLevel: data.warningLevel,
                     warningMessage: data.warningMessage
@@ -165,6 +181,24 @@ const AIAssistant = () => {
             }
         } catch (err) {
             console.error("Error fetching AI wallet:", err);
+        }
+    };
+
+    const handleSendTokenRequestToAdmin = async () => {
+        setSendingTokenRequest(true);
+        setTokenRequestFeedback(null);
+        try {
+            const res = await aiWalletAPI.requestMoreTokens(tokenRequestNote);
+            if (res?.success) {
+                setTokenRequestFeedback({ type: 'success', text: res.message || 'Notification sent to your Hospital Admin.' });
+                setTokenRequestNote('');
+            } else {
+                setTokenRequestFeedback({ type: 'error', text: res?.message || 'Unable to send notification.' });
+            }
+        } catch (err) {
+            setTokenRequestFeedback({ type: 'error', text: err.response?.data?.message || 'Failed to notify Hospital Admin.' });
+        } finally {
+            setSendingTokenRequest(false);
         }
     };
 
@@ -388,7 +422,7 @@ const AIAssistant = () => {
         } catch (err) {
             console.error("Summary error:", err);
             const errMsg = err.response?.data?.message || err.message || "Failed to generate summary";
-            if (err.response?.status === 402) {
+            if (err.response?.status === 402 || err.response?.status === 403) {
                 if (err.response?.data?.wallet) setWallet(prev => ({ ...prev, ...err.response.data.wallet }));
             }
             setSummaryError(errMsg);
@@ -554,11 +588,11 @@ const AIAssistant = () => {
             }
         } catch (err) {
             console.error("Chat error:", err);
-            if (err.response?.status === 402) {
+            if (err.response?.status === 402 || err.response?.status === 403) {
                 if (err.response?.data?.wallet) setWallet(prev => ({ ...prev, ...err.response.data.wallet }));
                 const aiMsg = {
                     role: 'ai',
-                    text: '⚠️ **AI Credits Exhausted**\n\nYour hospital\'s AI Credits have been fully used. Please contact your Hospital Administrator to recharge.',
+                    text: '⚠️ **AI Tokens Exhausted**\n\nAI tokens exhausted. Please contact your Hospital Admin to request more tokens.',
                     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                 };
                 setChatMessages(prev => [...prev, aiMsg]);
@@ -584,13 +618,14 @@ const AIAssistant = () => {
         (r.fileName || r.name || '').toLowerCase().includes(reportFilterQuery.toLowerCase())
     );
 
-    // AI Credit Calculations
-    const remainingRupees = wallet ? Number(wallet.remainingAmount) || 0 : 2000;
-    const budgetRupees = wallet ? Number(wallet.budgetAmount) || 2000 : 2000;
-    const usedRupees = wallet ? Number(wallet.usedAmount) || 0 : 0;
-    const usedPercent = budgetRupees > 0 ? Math.min(100, Math.round((usedRupees / budgetRupees) * 100)) : 0;
-    const walletStatus = wallet?.status || wallet?.warningLevel || 'ACTIVE';
-    const isExhausted = walletStatus === 'EXHAUSTED';
+    // AI Token Calculations
+    const remainingTokens = wallet ? Number(wallet.remainingTokens ?? wallet.remaining ?? wallet.remainingAmount ?? 0) : DEFAULT_TOKEN_BUDGET;
+    const totalTokens = wallet ? Number(wallet.totalTokens ?? wallet.total ?? wallet.budgetAmount ?? DEFAULT_TOKEN_BUDGET) : DEFAULT_TOKEN_BUDGET;
+    const usedTokens = wallet ? Number(wallet.usedTokens ?? wallet.used ?? wallet.usedAmount ?? 0) : 0;
+    const usedPercent = totalTokens > 0 ? Math.min(100, Math.round((usedTokens / totalTokens) * 100)) : 0;
+    const isTokenActive = wallet ? wallet.isActive !== false && wallet.status !== 'SUSPENDED' : true;
+    const walletStatus = !isTokenActive ? 'SUSPENDED' : (wallet?.status || wallet?.warningLevel || 'ACTIVE');
+    const isExhausted = !isTokenActive || remainingTokens <= 0 || walletStatus === 'EXHAUSTED';
     const statusInfo = getWalletStatusInfo(walletStatus);
 
     // Patient initials
@@ -601,7 +636,7 @@ const AIAssistant = () => {
     return (
         <div className="cca-exact-page-container">
             
-            {/* ── Proper Top Header Card with Title & AI Credits ── */}
+            {/* ── Proper Top Header Card with Title & AI Tokens ── */}
             <div className="cca-exact-top-header-card">
                 <div className="cca-exact-header-left">
                     <div className="cca-exact-title-wrap">
@@ -613,16 +648,23 @@ const AIAssistant = () => {
                     </p>
                 </div>
 
-                {/* AI Credits Widget in Header */}
+                {/* AI Tokens Widget in Header */}
                 <div className="cca-exact-credits-header-box" onClick={() => { setIsWalletOpen(true); fetchWalletModalData(); }}>
                     <div className="cca-exact-cw-top">
                         <div className="cca-exact-cw-left">
-                            <span className="cca-exact-cw-label">AI Credits <FiInfo size={13} /></span>
-                            <div className="cca-exact-cw-amount">{formatINR(remainingRupees)}</div>
-                            <span className="cca-exact-cw-sub">of {formatINR(budgetRupees)} total budget</span>
+                            <span className="cca-exact-cw-label">AI Tokens <FiInfo size={13} /></span>
+                            <div className="cca-exact-cw-amount">{formatTokens(remainingTokens)}</div>
+                            <span className="cca-exact-cw-sub">of {formatTokens(totalTokens)} total budget</span>
                         </div>
-                        <button className="cca-exact-btn-buy" onClick={(e) => { e.stopPropagation(); setIsWalletOpen(true); fetchWalletModalData(); }}>
-                            Buy More Credits
+                        <button
+                            className="cca-exact-btn-buy"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                setTokenRequestFeedback(null);
+                                setIsRequestTokensModalOpen(true);
+                            }}
+                        >
+                            Buy More Tokens
                         </button>
                     </div>
                     <div className="cca-exact-cw-progress-track">
@@ -833,7 +875,7 @@ const AIAssistant = () => {
                                     className="cca-exact-btn-generate"
                                     onClick={handleGenerateSummary}
                                     disabled={isSummaryLoading || isExhausted || !selectedReport}
-                                    title={!selectedReport ? 'Select a report above first' : isExhausted ? 'AI Credits Exhausted' : 'Generate AI Summary'}
+                                    title={!selectedReport ? 'Select a report above first' : isExhausted ? 'AI tokens exhausted. Please contact your Hospital Admin to request more tokens.' : 'Generate AI Summary'}
                                 >
                                     ✨ {isSummaryLoading ? 'Generating...' : 'Generate Summary'}
                                 </button>
@@ -1121,7 +1163,7 @@ const AIAssistant = () => {
                                     className="cca-exact-btn-compare"
                                     onClick={handleCompare} 
                                     disabled={isComparing || isExhausted || reports.length < 2}
-                                    title={reports.length < 2 ? 'Need at least 2 reports to compare' : isExhausted ? 'AI Credits Exhausted' : 'Compare Reports'}
+                                    title={reports.length < 2 ? 'Need at least 2 reports to compare' : isExhausted ? 'AI tokens exhausted. Please contact your Hospital Admin to request more tokens.' : 'Compare Reports'}
                                 >
                                     <span>⚡</span> {isComparing ? 'Comparing...' : 'Compare'}
                                 </button>
@@ -1285,7 +1327,7 @@ const AIAssistant = () => {
                                 <input 
                                     type="text"
                                     className="cca-exact-chat-input"
-                                    placeholder={isExhausted ? 'AI Credits Exhausted — Contact Admin to recharge' : 'Ask anything about the patient, reports, or "Iska ilaj kaise hoga?"...'}
+                                    placeholder={isExhausted ? 'AI tokens exhausted. Contact your Hospital Admin to request more tokens.' : 'Ask anything about the patient, reports, or "Iska ilaj kaise hoga?"...'}
                                     value={chatInput}
                                     onChange={(e) => setChatInput(e.target.value)}
                                     onKeyDown={(e) => e.key === 'Enter' && !isExhausted && handleChatSend()}
@@ -1296,7 +1338,7 @@ const AIAssistant = () => {
                                     className="cca-exact-btn-send"
                                     onClick={() => handleChatSend()}
                                     disabled={!chatInput.trim() || isChatLoading || isExhausted}
-                                    title={isExhausted ? 'AI Credits Exhausted' : 'Send message'}
+                                    title={isExhausted ? 'AI tokens exhausted. Please contact your Hospital Admin.' : 'Send message'}
                                 >
                                     <FiSend size={15} />
                                 </button>
@@ -1361,7 +1403,7 @@ const AIAssistant = () => {
                 </div>
             )}
 
-            {/* ── AI Wallet Modal ── */}
+            {/* ── AI Tokens Usage Modal ── */}
             {isWalletOpen && (
                 <div className="ai-modal-overlay" onClick={() => setIsWalletOpen(false)}>
                     <div className="ai-tracker-modal" onClick={e => e.stopPropagation()}>
@@ -1369,8 +1411,8 @@ const AIAssistant = () => {
                             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                                 <span style={{ fontSize: '24px' }}>🏥</span>
                                 <div>
-                                    <h2 style={{ margin: 0, fontSize: '18px', color: '#0f172a' }}>Hospital AI Wallet & AI Credits</h2>
-                                    <span style={{ fontSize: '12px', color: '#64748b' }}>Live budget and credit usage logs.</span>
+                                    <h2 style={{ margin: 0, fontSize: '18px', color: '#0f172a' }}>Hospital AI Tokens & Usage Logs</h2>
+                                    <span style={{ fontSize: '12px', color: '#64748b' }}>Live AI token quota and request consumption history.</span>
                                 </div>
                             </div>
                             <button className="ai-tracker-close-btn" onClick={() => setIsWalletOpen(false)}>✕</button>
@@ -1381,9 +1423,9 @@ const AIAssistant = () => {
                                 <>
                                     <div className="ai-tracker-kpi-grid">
                                         <div className="ai-tracker-card">
-                                            <span className="ai-tracker-card-title">Available Balance</span>
+                                            <span className="ai-tracker-card-title">Available Tokens</span>
                                             <span className="ai-tracker-card-value" style={{ color: statusInfo.color }}>
-                                                ⚡ {formatCredits(wallet.remainingAmount)}
+                                                ⚡ {formatTokens(remainingTokens)}
                                             </span>
                                             <span className="ai-tracker-card-sub">
                                                 Status: <strong style={{ color: statusInfo.color }}>{statusInfo.icon} {statusInfo.label}</strong>
@@ -1391,12 +1433,12 @@ const AIAssistant = () => {
                                         </div>
 
                                         <div className="ai-tracker-card">
-                                            <span className="ai-tracker-card-title">Used Credits</span>
+                                            <span className="ai-tracker-card-title">Used Tokens</span>
                                             <span className="ai-tracker-card-value">
-                                                {formatCredits(wallet.usedAmount)}
+                                                {formatTokens(usedTokens)}
                                             </span>
                                             <span className="ai-tracker-card-sub">
-                                                Total Pool: {formatCredits(wallet.budgetAmount || 2000)}
+                                                Total Pool: {formatTokens(totalTokens)}
                                             </span>
                                         </div>
                                     </div>
@@ -1406,9 +1448,9 @@ const AIAssistant = () => {
                                             <thead>
                                                 <tr>
                                                     <th>Time</th>
-                                                    <th>Operation</th>
-                                                    <th>Tokens</th>
-                                                    <th>Credits Used</th>
+                                                    <th>Action</th>
+                                                    <th>Doctor</th>
+                                                    <th>Tokens Used</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -1424,10 +1466,10 @@ const AIAssistant = () => {
                                                             <td style={{ color: '#64748b' }}>
                                                                 {new Date(log.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                                             </td>
-                                                            <td>{log.operation || 'CLINICAL_CHAT'}</td>
-                                                            <td>{log.totalTokens || 0}</td>
+                                                            <td>{log.action || log.operation || 'chat'}</td>
+                                                            <td>{log.doctorName || log.userName || 'Doctor'}</td>
                                                             <td style={{ color: '#6366f1', fontWeight: 600 }}>
-                                                                ⚡ {(log.actualApiCost || log.estimatedCostInr || 0).toFixed(2)} Credits
+                                                                ⚡ {formatTokenCount(log.tokensUsed ?? log.totalTokens)} Tokens
                                                             </td>
                                                         </tr>
                                                     ))
@@ -1437,6 +1479,83 @@ const AIAssistant = () => {
                                     </div>
                                 </>
                             )}
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ── Doctor Request More AI Tokens Modal (Managed by Hospital Admin Only) ── */}
+            {isRequestTokensModalOpen && (
+                <div className="ai-modal-overlay" onClick={() => setIsRequestTokensModalOpen(false)}>
+                    <div className="ai-tracker-modal" style={{ maxWidth: '480px' }} onClick={e => e.stopPropagation()}>
+                        <div className="ai-tracker-header">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <span style={{ fontSize: '24px' }}>🔐</span>
+                                <div>
+                                    <h2 style={{ margin: 0, fontSize: '18px', color: '#0f172a' }}>Request More AI Tokens</h2>
+                                    <span style={{ fontSize: '12px', color: '#64748b' }}>Hospital-managed AI token quota</span>
+                                </div>
+                            </div>
+                            <button className="ai-tracker-close-btn" onClick={() => setIsRequestTokensModalOpen(false)}>✕</button>
+                        </div>
+
+                        <div className="ai-tracker-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                            <div style={{ padding: '14px', borderRadius: '10px', background: '#eef2ff', border: '1px solid #c7d2fe', color: '#1e1b4b', fontSize: '14px', lineHeight: 1.5 }}>
+                                <strong>Tokens are managed by your Hospital Admin.</strong> Please contact your Hospital Admin to request more AI tokens.
+                            </div>
+
+                            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '13px' }}>
+                                <span>Remaining Balance:</span>
+                                <strong>{formatTokens(remainingTokens)} / {formatTokens(totalTokens)}</strong>
+                            </div>
+
+                            <div>
+                                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>
+                                    Optional Note to Hospital Admin
+                                </label>
+                                <input
+                                    type="text"
+                                    value={tokenRequestNote}
+                                    onChange={(e) => setTokenRequestNote(e.target.value)}
+                                    placeholder="e.g., Need additional AI tokens for OPD/IPD report reviews"
+                                    style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+                                />
+                            </div>
+
+                            {tokenRequestFeedback && (
+                                <div style={{
+                                    padding: '10px 12px',
+                                    borderRadius: '8px',
+                                    fontSize: '13px',
+                                    background: tokenRequestFeedback.type === 'error' ? '#fef2f2' : '#ecfdf5',
+                                    color: tokenRequestFeedback.type === 'error' ? '#b91c1c' : '#047857',
+                                    border: `1px solid ${tokenRequestFeedback.type === 'error' ? '#fecaca' : '#a7f3d0'}`
+                                }}>
+                                    {tokenRequestFeedback.text}
+                                </div>
+                            )}
+
+                            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setIsRequestTokensModalOpen(false);
+                                        setIsWalletOpen(true);
+                                        fetchWalletModalData();
+                                    }}
+                                    style={{ padding: '9px 14px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff', color: '#0f172a', fontWeight: 600, fontSize: '13px', cursor: 'pointer' }}
+                                >
+                                    View Usage Logs
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={sendingTokenRequest}
+                                    onClick={handleSendTokenRequestToAdmin}
+                                    style={{ padding: '9px 16px', borderRadius: '8px', border: 'none', background: '#4f46e5', color: '#fff', fontWeight: 600, fontSize: '13px', cursor: 'pointer' }}
+                                >
+                                    {sendingTokenRequest ? 'Sending...' : 'Notify Hospital Admin'}
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </div>
