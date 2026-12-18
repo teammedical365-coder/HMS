@@ -1977,3 +1977,974 @@
     border-color: #4f46e5;
     color: #4f46e5;
 }
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   REDESIGNED SINGLE-PAGE TABBED WORKSPACE, TOKEN STATUS INDICATOR & PROFILE
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.cca-token-status-indicator {
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 10px 14px;
+    min-width: 245px;
+    cursor: pointer;
+    transition: all 0.18s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.cca-token-status-indicator:hover {
+    background: #ffffff !important;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+}
+
+.cca-tsi-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.cca-tsi-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #475569;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+}
+
+.cca-tsi-health-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+}
+
+.cca-tsi-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+}
+
+.cca-tsi-mid-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.cca-tsi-amount {
+    font-size: 16.5px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.cca-tsi-pct {
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+.cca-tsi-bar-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+}
+
+.cca-tsi-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+}
+
+.cca-tsi-sub {
+    font-size: 10.5px;
+    color: #64748b;
+}
+
+.cca-patient-search-row-unified.no-selection {
+    grid-template-columns: minmax(0, 440px);
+}
+
+.cca-dropdown-empty {
+    padding: 12px 14px;
+    font-size: 12px;
+    color: #64748b;
+    text-align: center;
+}
+
+.cca-btn-switch-patient {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+    color: #64748b;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.cca-btn-switch-patient:hover {
+    border-color: #fca5a5;
+    background: #fef2f2;
+    color: #dc2626;
+}
+
+/* ── Compact Horizontal Segmented Tab Bar ── */
+.cca-workspace-tab-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 14px 0 14px;
+    padding: 5px;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    flex-wrap: wrap;
+}
+
+.cca-workspace-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 15px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #475569;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.cca-workspace-tab-btn:hover {
+    color: #0f172a;
+    background: rgba(255, 255, 255, 0.65);
+}
+
+.cca-workspace-tab-btn.active {
+    background: #ffffff;
+    color: #4338ca;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.cca-tab-count-pill {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: #eef2ff;
+    color: #4338ca;
+}
+
+.cca-workspace-tab-content {
+    width: 100%;
+}
+
+/* ── Empty State Card (when no patient selected) ── */
+.cca-empty-workspace-card {
+    background: #ffffff;
+    border: 1px dashed #cbd5e1;
+    border-radius: 16px;
+    padding: 46px 24px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+
+.cca-empty-workspace-icon {
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    background: #eef2ff;
+    color: #4f46e5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.cca-empty-workspace-card h3 {
+    margin: 4px 0 0;
+    font-size: 17px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.cca-empty-workspace-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: #64748b;
+    max-width: 440px;
+}
+
+/* ── Tab 1: Overview & Summary 2-Pane Grid ── */
+.cca-tab-overview-grid {
+    display: grid;
+    grid-template-columns: minmax(320px, 42%) minmax(0, 58%);
+    gap: 16px;
+    align-items: start;
+}
+
+.cca-overview-left-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.cca-overview-summary-pane {
+    min-height: 460px;
+}
+
+.cca-exact-summary-body-fixed.expanded {
+    max-height: 560px;
+    min-height: 360px;
+}
+
+/* ── Tab 2: Dedicated Compare View ── */
+.cca-compare-dedicated {
+    padding: 18px 20px;
+}
+
+.cca-compare-controls-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+/* ── Tab 3: Dedicated Full-Height Chat View ── */
+.cca-chat-dedicated {
+    min-height: 540px;
+    height: calc(100vh - 295px);
+    display: flex;
+    flex-direction: column;
+}
+
+.cca-exact-chat-stream.dedicated {
+    flex: 1;
+    min-height: 300px;
+    max-height: none;
+}
+
+/* ── Patient Profile Modal ── */
+.cca-profile-drawer-modal {
+    max-width: 620px;
+}
+
+.cca-profile-details-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+}
+
+.cca-profile-detail-box {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.cca-pd-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #64748b;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.cca-pd-val {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.cca-profile-history-section h4 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.cca-profile-history-counts {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.cca-ph-stat {
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    border-radius: 10px;
+    padding: 10px 8px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.cca-ph-stat strong {
+    font-size: 17px;
+    color: #312e81;
+}
+
+.cca-ph-stat span {
+    font-size: 11px;
+    color: #4338ca;
+    font-weight: 600;
+}
+
+.cca-profile-visits-list h5 {
+    margin: 0 0 8px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #475569;
+}
+
+.cca-profile-visit-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    margin-bottom: 8px;
+    font-size: 13px;
+}
+
+@media (max-width: 1024px) {
+    .cca-tab-overview-grid {
+        grid-template-columns: 1fr;
+    }
+    .cca-chat-dedicated {
+        height: 620px;
+    }
+}
+
+@media (max-width: 640px) {
+    .cca-exact-top-header-card {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .cca-token-status-indicator {
+        min-width: 0;
+    }
+    .cca-profile-history-counts {
+        grid-template-columns: repeat(2, 1fr);
+    }
+}
+
+
+/* ── Compact Search + Tabs Same-Row & Single-Line Patient Strip & Chat History Sidebar ── */
+.cca-controls-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+}
+
+.cca-controls-top-row .cca-compact-search-col {
+    flex: 1 1 280px;
+    max-width: 380px;
+}
+
+.cca-workspace-tab-bar.inline {
+    margin: 0;
+    flex-shrink: 0;
+}
+
+.cca-patient-single-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 8px 14px;
+    margin-bottom: 14px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    flex-wrap: wrap;
+}
+
+.cca-pss-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+}
+
+.cca-pss-details-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: #475569;
+}
+
+.cca-pss-name {
+    font-weight: 700;
+    color: #0f172a;
+    font-size: 13.5px;
+}
+
+.cca-pss-sep {
+    color: #cbd5e1;
+}
+
+.cca-pss-meta {
+    color: #475569;
+}
+
+.cca-pss-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+/* ── Gemini-Style Chat History Sidebar + Main Chat Shell ── */
+.cca-chat-workspace-shell {
+    display: grid;
+    grid-template-columns: 268px minmax(0, 1fr);
+    gap: 14px;
+    align-items: stretch;
+    min-height: 540px;
+}
+
+.cca-chat-history-sidebar {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: calc(100vh - 295px);
+    min-height: 540px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+
+.cca-btn-new-chat {
+    width: 100%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid #c7d2fe;
+    background: #eef2ff;
+    color: #3730a3;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.cca-btn-new-chat:hover {
+    background: #4f46e5;
+    border-color: #4f46e5;
+    color: #ffffff;
+}
+
+.cca-chat-sidebar-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #64748b;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    padding: 2px 4px 0;
+}
+
+.cca-chat-history-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-right: 2px;
+}
+
+.cca-chat-history-empty {
+    padding: 20px 10px;
+    text-align: center;
+    font-size: 12px;
+    color: #94a3b8;
+    line-height: 1.45;
+}
+
+.cca-chat-history-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: all 0.14s ease;
+}
+
+.cca-chat-history-item:hover {
+    background: #f8fafc;
+    border-color: #e2e8f0;
+}
+
+.cca-chat-history-item.active {
+    background: #eef2ff;
+    border-color: #c7d2fe;
+}
+
+.cca-chi-content {
+    min-width: 0;
+    flex: 1;
+}
+
+.cca-chi-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #0f172a;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cca-chi-meta {
+    font-size: 11px;
+    color: #64748b;
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cca-chi-delete-btn {
+    opacity: 0;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: #64748b;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+}
+
+.cca-chat-history-item:hover .cca-chi-delete-btn,
+.cca-chat-history-item.active .cca-chi-delete-btn {
+    opacity: 1;
+}
+
+.cca-chi-delete-btn:hover {
+    background: #fee2e2;
+    color: #dc2626;
+}
+
+.cca-chat-main-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.cca-chat-main-empty .cca-empty-workspace-card {
+    width: 100%;
+    height: 100%;
+    justify-content: center;
+}
+
+@media (max-width: 960px) {
+    .cca-chat-workspace-shell {
+        grid-template-columns: 1fr;
+    }
+    .cca-chat-history-sidebar {
+        height: auto;
+        min-height: 180px;
+        max-height: 240px;
+    }
+}
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   SCROLL FIXES, SLIM HEADER BANNER, PILL BUTTONS, EQUAL-HEIGHT OVERVIEW & SUMMARY HISTORY
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Ensure natural page scrollability everywhere without fixed height/hidden overflow traps */
+.cca-exact-page-container {
+    overflow: visible !important;
+    min-height: auto;
+    scroll-behavior: smooth;
+}
+
+.cca-workspace-tab-content {
+    overflow: visible !important;
+}
+
+/* Slimmer Header Banner with Soft Cool Dashboard-Matched Tint */
+.cca-exact-top-header-card {
+    background: linear-gradient(135deg, #f8fbff 0%, #eef4ff 100%);
+    border: 1px solid #dbeafe;
+    border-radius: 14px;
+    padding: 9px 18px;
+    gap: 16px;
+    margin-bottom: 12px;
+    box-shadow: 0 1px 4px rgba(37, 99, 235, 0.05);
+}
+
+.cca-exact-title {
+    font-size: 17.5px;
+    line-height: 1.25;
+}
+
+.cca-exact-header-subtitle {
+    font-size: 11.5px;
+    color: #475569;
+}
+
+.cca-token-status-indicator {
+    padding: 6px 12px;
+    min-width: 235px;
+    border-radius: 10px;
+    gap: 2px;
+    background: rgba(255, 255, 255, 0.88) !important;
+}
+
+.cca-tsi-amount {
+    font-size: 15px;
+}
+
+.cca-tsi-sub {
+    font-size: 10px;
+}
+
+/* Crisp Pill / Rounded Action Buttons on Uploaded Reports */
+.cca-btn-report-select {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    color: #4338ca;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 1px 2px rgba(79, 70, 229, 0.08);
+    transition: all 0.16s ease;
+}
+
+.cca-btn-report-select:hover {
+    background: #4f46e5;
+    border-color: #4f46e5;
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(79, 70, 229, 0.22);
+}
+
+.cca-report-selected-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    background: #4f46e5;
+    border: 1px solid #4338ca;
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    box-shadow: 0 2px 6px rgba(79, 70, 229, 0.22);
+}
+
+.cca-btn-report-view {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    color: #334155;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    transition: all 0.16s ease;
+}
+
+.cca-btn-report-view:hover {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+    color: #0f172a;
+}
+
+/* Equal-Height Overview & Summary Grid */
+.cca-tab-overview-grid {
+    display: grid;
+    grid-template-columns: minmax(320px, 43%) minmax(0, 57%);
+    gap: 16px;
+    align-items: stretch;
+}
+
+.cca-overview-left-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    height: 100%;
+}
+
+.cca-exact-inside-card {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+}
+
+.cca-overview-summary-pane {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 460px;
+}
+
+.cca-exact-reports-scroll-fixed {
+    max-height: 240px;
+    overflow-y: auto;
+    overscroll-behavior: auto;
+    scroll-behavior: smooth;
+}
+
+.cca-exact-inside-results-fixed {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+    max-height: 230px;
+    overflow-y: auto;
+    overscroll-behavior: auto;
+    scroll-behavior: smooth;
+    padding-right: 4px;
+}
+
+.cca-exact-inside-results-fixed::-webkit-scrollbar,
+.cca-exact-summary-body-fixed::-webkit-scrollbar,
+.cca-summary-history-list::-webkit-scrollbar,
+.cca-chat-history-list::-webkit-scrollbar {
+    width: 5px;
+}
+
+.cca-exact-inside-results-fixed::-webkit-scrollbar-thumb,
+.cca-summary-history-list::-webkit-scrollbar-thumb,
+.cca-chat-history-list::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 4px;
+}
+
+.cca-exact-summary-body-fixed.expanded {
+    flex: 1;
+    min-height: 360px;
+    max-height: 540px;
+    overflow-y: auto;
+    overscroll-behavior: auto;
+    scroll-behavior: smooth;
+}
+
+/* Remove calc(100vh) scroll traps on Chat Workspace while keeping smooth internal scroll */
+.cca-chat-workspace-shell {
+    min-height: 480px;
+}
+
+.cca-chat-history-sidebar {
+    height: auto;
+    min-height: 480px;
+    max-height: 600px;
+}
+
+.cca-chat-history-list {
+    overflow-y: auto;
+    overscroll-behavior: auto;
+    scroll-behavior: smooth;
+}
+
+.cca-chat-dedicated {
+    height: auto;
+    min-height: 480px;
+    max-height: 600px;
+}
+
+.cca-exact-chat-stream,
+.cca-exact-chat-stream.dedicated {
+    overflow-y: auto;
+    overscroll-behavior: auto;
+    scroll-behavior: smooth;
+}
+
+/* ── Report Summary History Section ── */
+.cca-summary-history-card {
+    margin-top: 16px;
+}
+
+.cca-summary-history-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 290px;
+    overflow-y: auto;
+    overscroll-behavior: auto;
+    scroll-behavior: smooth;
+    padding-right: 4px;
+}
+
+.cca-summary-history-empty {
+    padding: 18px 14px;
+    border-radius: 10px;
+    background: #f8fafc;
+    border: 1px dashed #cbd5e1;
+    text-align: center;
+    font-size: 13px;
+    color: #64748b;
+}
+
+.cca-summary-history-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    transition: all 0.15s ease;
+}
+
+.cca-summary-history-item:hover {
+    background: #f8faff;
+    border-color: #c7d2fe;
+}
+
+.cca-sh-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+}
+
+.cca-sh-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: #eef2ff;
+    color: #4f46e5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.cca-sh-info {
+    min-width: 0;
+    flex: 1;
+}
+
+.cca-sh-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.cca-sh-date {
+    font-size: 11.5px;
+    color: #64748b;
+    margin-top: 1px;
+}
+
+.cca-sh-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.cca-btn-view-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid #c7d2fe;
+    background: #eef2ff;
+    color: #4338ca;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.cca-btn-view-summary:hover {
+    background: #4f46e5;
+    border-color: #4f46e5;
+    color: #ffffff;
+}
+
+.cca-sh-delete-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #94a3b8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.cca-sh-delete-btn:hover {
+    background: #fee2e2;
+    color: #dc2626;
+    border-color: #fecaca;
+}
+
+@media (max-width: 1024px) {
+    .cca-tab-overview-grid {
+        grid-template-columns: 1fr;
+    }
+    .cca-chat-dedicated,
+    .cca-chat-history-sidebar {
+        max-height: none;
+    }
+}

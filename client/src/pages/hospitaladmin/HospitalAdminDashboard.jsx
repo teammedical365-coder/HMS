@@ -3467,25 +3467,26 @@ const HospitalAdminDashboard = () => {
                             ) : doctorDetailLogs.length === 0 ? (
                                 <p style={{ color: '#64748b', textAlign: 'center', padding: '24px' }}>No AI token logs recorded for this doctor yet.</p>
                             ) : (
-                                <div className="ha-ai-table-wrap">
-                                    <table className="ha-ai-table">
-                                        <thead>
+                                <div
+                                    className="ha-ai-table-wrap"
+                                    style={{ maxHeight: '285px', overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '10px' }}
+                                >
+                                    <table className="ha-ai-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                                        <thead style={{ position: 'sticky', top: 0, zIndex: 2, background: '#f8fafc' }}>
                                             <tr>
-                                                <th>DATE & TIME</th>
-                                                <th>ACTION</th>
-                                                <th>MODEL</th>
-                                                <th>TOKENS USED</th>
-                                                <th>STATUS</th>
+                                                <th style={{ position: 'sticky', top: 0, background: '#f8fafc', padding: '10px 12px' }}>DATE & TIME</th>
+                                                <th style={{ position: 'sticky', top: 0, background: '#f8fafc', padding: '10px 12px' }}>ACTION</th>
+                                                <th style={{ position: 'sticky', top: 0, background: '#f8fafc', padding: '10px 12px' }}>TOKENS USED</th>
+                                                <th style={{ position: 'sticky', top: 0, background: '#f8fafc', padding: '10px 12px' }}>STATUS</th>
                                             </tr>
                                         </thead>
                                         <tbody>
                                             {doctorDetailLogs.map((log, i) => (
-                                                <tr key={log._id || i}>
-                                                    <td>{log.createdAt ? new Date(log.createdAt).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—'}</td>
-                                                    <td><span className="ha-ai-feature-pill">{log.action || log.operation || 'other'}</span></td>
-                                                    <td style={{ fontSize: '12px', color: '#475569' }}>{log.model || 'gemini-2.0-flash'}</td>
-                                                    <td style={{ fontWeight: 700, color: '#4f46e5' }}>{formatAITokens(log.tokensUsed || 0)} Tokens</td>
-                                                    <td>
+                                                <tr key={log._id || i} style={{ height: '48px' }}>
+                                                    <td style={{ padding: '10px 12px' }}>{log.createdAt ? new Date(log.createdAt).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—'}</td>
+                                                    <td style={{ padding: '10px 12px' }}><span className="ha-ai-feature-pill">{log.action || log.operation || 'other'}</span></td>
+                                                    <td style={{ padding: '10px 12px', fontWeight: 700, color: '#4f46e5' }}>{formatAITokens(log.tokensUsed || 0)} Tokens</td>
+                                                    <td style={{ padding: '10px 12px' }}>
                                                         <span className={`ha-ai-status-pill ${log.status === 'FAILED' ? 'inactive' : 'active'}`}>
                                                             <span className="ha-ai-status-dot" />
                                                             {log.status || 'SUCCESS'}
