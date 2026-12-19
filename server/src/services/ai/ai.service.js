@@ -1,7 +1,7 @@
 const geminiProvider = require('./providers/gemini.provider');
 const aiWalletService = require('./aiWallet.service');
 const { validateMedia, classifyContent } = require('./mediaValidator');
-const { buildAnalysisPrompt, buildComparisonPrompt } = require('./promptBuilder');
+const { buildAnalysisPrompt, buildTextSummaryPrompt, buildComparisonPrompt } = require('./promptBuilder');
 
 class AIService {
     get _provider() {
@@ -116,17 +116,100 @@ class AIService {
     }
 
     /**
-     * Generate a smart report summary — content-type-aware.
+     * Compact raw clinical/PDF text before sending to Gemini:
+     * strips boilerplate blank lines, page markers, repeated header/footer lines,
+     * and enforces a hard character ceiling to stay well inside the 3k-4k summary token budget.
      */
-    async generateReportSummary(base64Image, mimeType, userContext = {}, fileName = '') {
-        const contentClass = classifyContent(mimeType, fileName);
-        const prompt = buildAnalysisPrompt(contentClass, mimeType);
+    compressClinicalText(rawText, maxChars = 7500) {
+        if (!rawText) return '';
+        let str = typeof rawText === 'string' ? rawText : JSON.stringify(rawText, (k, v) => {
+            if (v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) return undefined;
+            if (k === '_id' || k === '__v' || k === 'hospitalId' || k === 'createdAt' || k === 'updatedAt') return undefined;
+            return v;
+        });
 
-        console.log(`\x1b[36m[AI Analysis]\x1b[0m Content: \x1b[33m${contentClass}\x1b[0m | MIME: ${mimeType} | File: ${fileName || '(unnamed)'}`);
+        const lines = str
+            .replace(/\r\n/g, '\n')
+            .replace(/<<<PAGE:(\d+)>>>/g, '[P$1]')
+            .split('\n')
+            .map(l => l.replace(/[ \t]{2,}/g, ' ').trim())
+            .filter(Boolean);
+
+        // Count repeated boilerplate lines (e.g. hospital headers/footers repeated on every PDF page)
+        const freq = new Map();
+        for (const line of lines) {
+            if (line.length <= 120) freq.set(line, (freq.get(line) || 0) + 1);
+        }
+
+        const kept = [];
+        const seenBoilerplate = new Set();
+        let prevLine = '';
+        for (const line of lines) {
+            if (line === prevLine) continue;
+            if (/^[-_=*•.]{3,}$/.test(line)) continue;
+            if (freq.get(line) >= 3) {
+                if (seenBoilerplate.has(line)) continue;
+                seenBoilerplate.add(line);
+            }
+            kept.push(line);
+            prevLine = line;
+        }
+
+        const compact = kept.join('\n').trim();
+        if (compact.length <= maxChars) return compact;
+        return compact.slice(0, maxChars - 16).trimEnd() + '\n[...truncated]';
+    }
+
+    /**
+     * Keep only recent conversation turns and cap message length to minimize chat tokens.
+     */
+    _trimChatMessages(messages, maxTurns = 6) {
+        if (!Array.isArray(messages)) return [];
+        const normalized = messages
+            .map(m => ({
+                role: (m?.role === 'assistant' || m?.role === 'model' || m?.role === 'ai') ? 'assistant' : 'user',
+                content: typeof m === 'string' ? m.trim() : String(m?.content || m?.text || '').trim()
+            }))
+            .filter(m => m.content.length > 0);
+
+        const recent = normalized.slice(-Math.max(1, maxTurns));
+        return recent.map((m, idx) => {
+            const isLatest = idx === recent.length - 1;
+            let text = m.content;
+            // Strip repeated historical "[Clinical Context: ...]" blocks on older turns
+            if (!isLatest) {
+                text = text.replace(/^\[Clinical Context:[\s\S]*?\]\s*/i, '').trim() || text;
+                if (text.length > 900) text = text.slice(0, 885).trimEnd() + '... [trimmed]';
+            } else if (text.length > 3500) {
+                text = text.slice(0, 3480).trimEnd() + '... [trimmed]';
+            }
+            return { role: m.role, content: text };
+        });
+    }
+
+    /**
+     * Generate a smart report summary — content-type-aware.
+     * Uses compact text generation when selectable PDF text is available (cuts token cost ~70-80%),
+     * falling back to multimodal media analysis for scans/images.
+     */
+    async generateReportSummary(base64Image, mimeType, userContext = {}, fileName = '', extractedText = '') {
+        const contentClass = classifyContent(mimeType, fileName);
+        const meaningfulExtracted = String(extractedText || '').replace(/<<<PAGE:\d+>>>/g, '').trim();
+        const useTextFastPath = meaningfulExtracted.length >= 100 && mimeType === 'application/pdf';
+
+        const compressedText = useTextFastPath ? this.compressClinicalText(extractedText, 7500) : '';
+        const prompt = useTextFastPath
+            ? buildTextSummaryPrompt(compressedText, fileName, contentClass)
+            : buildAnalysisPrompt(contentClass, mimeType);
+
+        console.log(`\x1b[36m[AI Analysis]\x1b[0m Content: \x1b[33m${contentClass}\x1b[0m | Mode: ${useTextFastPath ? 'text-compact' : 'multimodal'} | MIME: ${mimeType} | File: ${fileName || '(unnamed)'}`);
 
         try {
-            const { text, usage } = await this._provider.analyzeImage(prompt, base64Image, mimeType);
-            const billingUsage = await this._processBilling('REPORT_SUMMARY', { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType, contentClass, fileName });
+            const summaryGenConfig = { maxOutputTokens: 900, temperature: 0.2 };
+            const { text, usage } = useTextFastPath
+                ? await this._provider.generateText(prompt, undefined, summaryGenConfig)
+                : await this._provider.analyzeImage(prompt, base64Image, mimeType, undefined, summaryGenConfig);
+            const billingUsage = await this._processBilling('REPORT_SUMMARY', { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType, contentClass, fileName, mode: useTextFastPath ? 'text' : 'multimodal' });
             
             const { parsed, raw } = this._parseJsonResponse(text);
 
@@ -143,7 +226,7 @@ class AIService {
                             why: (item.why || item.Why || item.reason || item.Reason || item.basedOn || item.BasedOn || '').trim()
                         }))
                         .filter(item => item.finding || item.suggestedStep)
-                        .slice(0, 5);
+                        .slice(0, 3);
                 }
 
                 // Attach sanitized suggestions into summary object as well for backward compatibility
@@ -246,28 +329,15 @@ class AIService {
      * Text-only chat with AI assistant.
      */
     async chatWithAssistant(messages, userContext = {}) {
-        const systemPrompt = `You are the Medical365 AI Assistant, a professional clinical assistance and medical report explanation tool.
-Your purpose is to assist healthcare professionals by:
-- Summarizing medical reports, diagnostic tests, and clinical documents accurately.
-- Explaining medical terminology, physiological parameters, and laboratory test markers.
-- Identifying and clearly presenting values, reference ranges, and observations explicitly present in the reports.
-- Comparing reported values and highlighting trends/changes across reports.
-- Explaining general medical context and summarizing patient history from available records.
-- When the doctor asks about clinical management, treatment options, or care pathways ("ilaj / management"), provide 2 to 3 standard evidence-based clinical management options or protocol considerations clearly as structured bullet points for the treating doctor's evaluation.
-- Structuring responses clearly with Markdown: headings (##), clean bullet points, tables for numerical/test comparisons, and bold key metrics.
-
-CRITICAL MEDICAL SAFETY RULES:
-- Frame treatment/management options as standard clinical considerations/protocols for the physician's evaluation, not definitive prescriptions for patients.
-- Base report analysis ONLY on information explicitly visible in the provided records. Never fabricate values.
-- Maintain professional, concise, objective, and clear clinical language.
-- Conclude clinical management responses with: "Clinical decisions and final diagnosis should be confirmed by the treating healthcare professional."`;
+        const trimmedMessages = this._trimChatMessages(messages, 6);
+        const systemPrompt = `You are Medical365 AI Assistant for clinicians. Give concise, factual Markdown answers grounded strictly in provided records (never fabricate values). When asked about management/treatment ("ilaj / management"), list 2-3 brief evidence-based options for the clinician's review. End management replies with: "Clinical decisions should be confirmed by the treating doctor."`;
 
         try {
-            const { text, usage } = await this._provider.chatCompletion(systemPrompt, messages);
-            const billingUsage = await this._processBilling('CLINICAL_CHAT', { ...usage, fallbackCharCount: (text || '').length }, userContext, { messageCount: messages.length });
+            const { text, usage } = await this._provider.chatCompletion(systemPrompt, trimmedMessages, undefined, { maxOutputTokens: 550, temperature: 0.3 });
+            const billingUsage = await this._processBilling('CLINICAL_CHAT', { ...usage, fallbackCharCount: (text || '').length }, userContext, { messageCount: trimmedMessages.length });
             return { reply: text, usage: billingUsage };
         } catch (err) {
-            await this._recordFailure('CLINICAL_CHAT', userContext, err.message, { messageCount: messages.length });
+            await this._recordFailure('CLINICAL_CHAT', userContext, err.message, { messageCount: trimmedMessages.length });
             throw err;
         }
     }
@@ -276,22 +346,19 @@ CRITICAL MEDICAL SAFETY RULES:
      * Chat with AI assistant + media attachments.
      */
     async chatWithMedia(messages, mediaInputs, userContext = {}) {
-        const systemPrompt = `You are the Medical365 AI Assistant, a professional clinical assistance and medical report explanation tool.
-Provide concise, professional, and factual responses structured with clean Markdown.
-When analyzing medical images or uploaded reports: read all visible text, laboratory parameters, and anatomical observations carefully.
-When the doctor asks about treatment pathways or management options, outline 2 to 3 standard evidence-based clinical management options for the doctor's review.
-Always assist the doctor in understanding report metrics and factual document observations.`;
+        const trimmedMessages = this._trimChatMessages(messages, 6);
+        const systemPrompt = `You are Medical365 AI Assistant for clinicians. Give concise, factual Markdown answers strictly from visible report/image content (never fabricate). When asked about management, list 2-3 brief evidence-based clinical options for doctor review.`;
 
         try {
-            const { text, usage } = await this._provider.chatWithMedia(systemPrompt, messages, mediaInputs);
+            const { text, usage } = await this._provider.chatWithMedia(systemPrompt, trimmedMessages, mediaInputs, undefined, { maxOutputTokens: 550, temperature: 0.3 });
             const billingUsage = await this._processBilling('CLINICAL_CHAT_MEDIA', { ...usage, fallbackCharCount: (text || '').length }, userContext, {
-                messageCount: messages.length,
+                messageCount: trimmedMessages.length,
                 mediaCount: mediaInputs ? mediaInputs.length : 0
             });
             return { reply: text, usage: billingUsage };
         } catch (err) {
             await this._recordFailure('CLINICAL_CHAT_MEDIA', userContext, err.message, {
-                messageCount: messages.length,
+                messageCount: trimmedMessages.length,
                 mediaCount: mediaInputs ? mediaInputs.length : 0
             });
             throw err;

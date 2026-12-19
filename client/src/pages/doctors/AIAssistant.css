@@ -1988,16 +1988,11 @@
     border-radius: 12px;
     padding: 10px 14px;
     min-width: 245px;
-    cursor: pointer;
+    cursor: default;
     transition: all 0.18s ease;
     display: flex;
     flex-direction: column;
     gap: 4px;
-}
-
-.cca-token-status-indicator:hover {
-    background: #ffffff !important;
-    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
 }
 
 .cca-tsi-top-row {

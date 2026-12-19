@@ -213,11 +213,32 @@ class GeminiProvider {
     }
 
     /**
+     * Text-only prompt generation (used when compact extracted text replaces binary PDF/document).
+     */
+    async generateText(prompt, modelName, generationConfig = { maxOutputTokens: 900, temperature: 0.2 }) {
+        const { result, modelName: resolvedModel } = await this._executeWithRetry('generateText', async (genAI, model) => {
+            const generativeModel = genAI.getGenerativeModel({
+                model,
+                ...(generationConfig ? { generationConfig } : {})
+            });
+            return await generativeModel.generateContent([prompt]);
+        }, modelName);
+
+        return {
+            text: result.response.text(),
+            usage: this._extractUsage(result, resolvedModel)
+        };
+    }
+
+    /**
      * Analyze a single image/document with a text prompt.
      */
-    async analyzeImage(prompt, base64Image, mimeType, modelName) {
+    async analyzeImage(prompt, base64Image, mimeType, modelName, generationConfig = { maxOutputTokens: 900, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('analyzeImage', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({ model });
+            const generativeModel = genAI.getGenerativeModel({
+                model,
+                ...(generationConfig ? { generationConfig } : {})
+            });
             const imageParts = [{
                 inlineData: {
                     data: base64Image,
@@ -331,9 +352,13 @@ class GeminiProvider {
     /**
      * Text-only chat completion.
      */
-    async chatCompletion(systemPrompt, messages, modelName) {
+    async chatCompletion(systemPrompt, messages, modelName, generationConfig = { maxOutputTokens: 550, temperature: 0.3 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('chatCompletion', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({ model, systemInstruction: systemPrompt });
+            const generativeModel = genAI.getGenerativeModel({
+                model,
+                systemInstruction: systemPrompt,
+                ...(generationConfig ? { generationConfig } : {})
+            });
             const formattedHistory = this._formatHistory(messages);
             const chat = generativeModel.startChat({ history: formattedHistory });
             const latestMsgObj = messages[messages.length - 1];
@@ -350,9 +375,13 @@ class GeminiProvider {
     /**
      * Chat with media attachments.
      */
-    async chatWithMedia(systemPrompt, messages, mediaInputs, modelName) {
+    async chatWithMedia(systemPrompt, messages, mediaInputs, modelName, generationConfig = { maxOutputTokens: 550, temperature: 0.3 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('chatWithMedia', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({ model, systemInstruction: systemPrompt });
+            const generativeModel = genAI.getGenerativeModel({
+                model,
+                systemInstruction: systemPrompt,
+                ...(generationConfig ? { generationConfig } : {})
+            });
             const formattedHistory = this._formatHistory(messages);
             const chat = generativeModel.startChat({ history: formattedHistory });
             const latestMsgObj = messages[messages.length - 1];

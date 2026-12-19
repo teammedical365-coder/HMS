@@ -54,6 +54,7 @@ const SlotPicker = ({ doctorId, date, selectedTime, onSelectTime }) => {
         
         const fetchSlots = async () => {
             setLoading(true);
+            setBookedSlots([]);
             try {
                 const res = await publicAPI.getBookedSlots(doctorId, date);
                 if (res.success) {

@@ -951,8 +951,8 @@ export const reportAPI = {
         const response = await apiClient.post('/api/reports/compare', { latestFileUrl, latestMimeType, previousFileUrl, previousMimeType, patientId });
         return response.data;
     },
-    chatWithAssistant: async (messages, mediaUrls) => {
-        const response = await apiClient.post('/api/reports/chat', { messages, mediaUrls });
+    chatWithAssistant: async (messages, mediaUrls, reportContext = '') => {
+        const response = await apiClient.post('/api/reports/chat', { messages, mediaUrls, reportContext });
         return response.data;
     },
     // AI Wallet & Usage Stats

@@ -736,6 +736,53 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
 
     const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
 
+    // Evaluate doctor availability/leave strictly for a chosen YYYY-MM-DD date
+    const getDoctorAvailabilityForDate = useCallback((docOrId, dateStr) => {
+        const doc = typeof docOrId === 'object'
+            ? docOrId
+            : doctorsList.find(d => String(d._id) === String(docOrId));
+        if (!doc) return { available: true, isTodayLeave: false, dayName: '', reason: '' };
+
+        const isToday = Boolean(dateStr && dateStr === todayStr);
+        if (doc.status === 'Inactive' || doc.isAvailable === false) {
+            return {
+                available: false,
+                isTodayLeave: isToday,
+                dayName: '',
+                reason: isToday
+                    ? `Dr. ${doc.name} is on leave today. Booking is not allowed for today — please choose a future date.`
+                    : `Dr. ${doc.name} is currently unavailable on this date.`
+            };
+        }
+
+        if (doc.availability && dateStr) {
+            const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+            const [year, month, day] = String(dateStr).split('T')[0].split('-');
+            const dateObj = new Date(Number(year), Number(month) - 1, Number(day));
+            const dayName = daysOfWeek[dateObj.getDay()];
+            const dayConfig = doc.availability[dayName];
+            if (dayConfig && dayConfig.available !== true) {
+                const capitalizedDay = dayName.charAt(0).toUpperCase() + dayName.slice(1);
+                return {
+                    available: false,
+                    isTodayLeave: isToday,
+                    dayName: capitalizedDay,
+                    reason: isToday
+                        ? `Dr. ${doc.name} is on leave today (${capitalizedDay}), booking not allowed for today. Please choose another future date.`
+                        : `Dr. ${doc.name} is not available on ${capitalizedDay}s. Please select another date.`
+                };
+            }
+            return { available: true, isTodayLeave: false, dayName: '', reason: '' };
+        }
+
+        return { available: true, isTodayLeave: false, dayName: '', reason: '' };
+    }, [doctorsList, todayStr]);
+
+    const selectedDoctorAvailability = useMemo(
+        () => getDoctorAvailabilityForDate(intakeForm.doctor, intakeForm.visitDate),
+        [getDoctorAvailabilityForDate, intakeForm.doctor, intakeForm.visitDate]
+    );
+
     // Comprehensive Form Validation Status for Patient Registration
     const formValidation = useMemo(() => {
         const missing = [];
@@ -773,6 +820,8 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                 missing.push('Visit Date');
             } else if (intakeForm.visitDate < todayStr) {
                 missing.push('Valid Future Visit Date');
+            } else if (intakeForm.doctor && !selectedDoctorAvailability.available) {
+                missing.push('Doctor Available on Selected Date');
             }
 
             const isTokenMode = hospitalContext?.appointmentMode === 'token';
@@ -821,7 +870,8 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         hospitalContext?.appointmentMode,
         followupStatus?.active,
         intakePolicyAgreed,
-        todayStr
+        todayStr,
+        selectedDoctorAvailability.available
     ]);
 
     const getSubmitButtonLabel = () => {
@@ -1029,26 +1079,26 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
 
     // Sync Form with Widget
     useEffect(() => {
-        if (intakeForm.doctor && intakeForm.visitDate) {
+        if (intakeForm.doctor && intakeForm.visitDate && selectedDoctorAvailability.available) {
             if (intakeForm.doctor !== availabilityCheck.doctorId || intakeForm.visitDate !== availabilityCheck.date) {
                 setAvailabilityCheck(prev => ({
                     ...prev, doctorId: intakeForm.doctor, date: intakeForm.visitDate
                 }));
             }
         }
-    }, [intakeForm.doctor, intakeForm.visitDate]);
+    }, [intakeForm.doctor, intakeForm.visitDate, selectedDoctorAvailability.available]);
 
-    // Fetch next token number when doctor + date selected and hospital is in token mode
+    // Fetch next token number when department + doctor + available date selected and hospital is in token mode
     useEffect(() => {
         const isTokenMode = hospitalContext?.appointmentMode === 'token';
-        if (!isTokenMode || !intakeForm.doctor || !intakeForm.visitDate || !hospitalContext?._id) {
+        if (!isTokenMode || !intakeForm.department || !intakeForm.doctor || !intakeForm.visitDate || !selectedDoctorAvailability.available || !hospitalContext?._id) {
             setNextToken(null);
             return;
         }
         hospitalAPI.getNextToken(hospitalContext._id, intakeForm.doctor, intakeForm.visitDate)
             .then(res => { if (res.success) setNextToken(res.nextToken); })
             .catch(() => setNextToken(null));
-    }, [intakeForm.doctor, intakeForm.visitDate, hospitalContext]);
+    }, [intakeForm.department, intakeForm.doctor, intakeForm.visitDate, selectedDoctorAvailability.available, hospitalContext]);
 
     // Fetch followup status when department is selected for an existing patient
     useEffect(() => {
@@ -1143,20 +1193,25 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         } catch (err) { console.error(err); }
     };
 
-    const isSlotInPast = (time) => {
-        if (intakeForm.visitDate !== todayStr) return false;
-        const now = new Date();
-        const [h, m] = time.split(':').map(Number);
-        const slotTime = new Date();
-        slotTime.setHours(h, m, 0, 0);
-        return slotTime <= now;
-    };
-
     const handleSlotClick = (time) => {
         if (availabilityCheck.bookedSlots.includes(time)) return;
+        const docObj = doctorsList.find(d => String(d._id) === String(availabilityCheck.doctorId));
+        const availCheck = getDoctorAvailabilityForDate(docObj, availabilityCheck.date);
+        if (!availCheck.available) {
+            toast.error(availCheck.reason);
+            return;
+        }
         handleNewWalkIn();
+        const docDept = docObj?.departments?.[0] || '';
+        const defaultFee = docDept
+            ? (hospitalContext?.departmentFees?.[docDept] ?? hospitalContext?.defaultFee ?? hospitalContext?.appointmentFee ?? 500)
+            : (hospitalContext?.defaultFee ?? hospitalContext?.appointmentFee ?? 500);
         setIntakeForm(prev => ({
-            ...prev, doctor: availabilityCheck.doctorId, visitDate: availabilityCheck.date, visitTime: time
+            ...prev,
+            ...(docDept ? { department: docDept, consultationFee: String(defaultFee), splitPayments: [{ method: prev.splitPayments?.[0]?.method || 'Cash', amount: String(defaultFee) }] } : {}),
+            doctor: availabilityCheck.doctorId,
+            visitDate: availabilityCheck.date,
+            visitTime: time
         }));
     };
 
@@ -1780,27 +1835,14 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                 return;
             }
 
-            // Validate doctor availability for the selected day
+            // Reset selected time slot immediately whenever Date changes, and re-validate selected doctor
+            setIntakeForm(prev => ({ ...prev, visitDate: value, visitTime: '' }));
             if (intakeForm.doctor) {
-                const selectedDoc = doctorsList.find(d => d._id === intakeForm.doctor);
-                if (selectedDoc && selectedDoc.availability) {
-                    const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-                    // Parse locally to avoid timezone shifts
-                    const [year, month, day] = value.split('-');
-                    const dateObj = new Date(Number(year), Number(month) - 1, Number(day));
-                    const dayName = daysOfWeek[dateObj.getDay()];
-                    
-                    const isAvailable = selectedDoc.availability[dayName] && selectedDoc.availability[dayName].available === true;
-                    if (!isAvailable) {
-                        const capitalizedDay = dayName.charAt(0).toUpperCase() + dayName.slice(1);
-                        toast.error(`Doctor ${selectedDoc.name} is not available on ${capitalizedDay}s. Please select another date.`);
-                        return; // Prevent updating state
-                    }
+                const check = getDoctorAvailabilityForDate(intakeForm.doctor, value);
+                if (!check.available) {
+                    toast.error(check.reason);
                 }
             }
-
-            // Reset time slot when date changes (past slot may no longer be valid)
-            setIntakeForm(prev => ({ ...prev, visitDate: value, visitTime: '' }));
             return;
         }
 
@@ -1823,24 +1865,16 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             return;
         }
 
-        if (name === 'doctor' && intakeForm.visitDate) {
-            const selectedDoc = doctorsList.find(d => d._id === value);
-            if (selectedDoc && selectedDoc.availability) {
-                const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-                // Parse locally to avoid timezone shifts
-                const [year, month, day] = intakeForm.visitDate.split('-');
-                const dateObj = new Date(Number(year), Number(month) - 1, Number(day));
-                const dayName = daysOfWeek[dateObj.getDay()];
-                
-                const isAvailable = selectedDoc.availability[dayName] && selectedDoc.availability[dayName].available === true;
-                if (!isAvailable) {
-                    const capitalizedDay = dayName.charAt(0).toUpperCase() + dayName.slice(1);
-                    toast.error(`Doctor ${selectedDoc.name} is not available on ${capitalizedDay}s. Please select another date before assigning this doctor.`);
-                    return; // Prevent updating state
+        if (name === 'doctor') {
+            // Allow selecting any doctor (including those on leave today) so user can book them on future dates;
+            // warn immediately if unavailable/on leave for the currently chosen date and reset slot.
+            setIntakeForm(prev => ({ ...prev, doctor: value, visitTime: '' }));
+            if (value && intakeForm.visitDate) {
+                const check = getDoctorAvailabilityForDate(value, intakeForm.visitDate);
+                if (!check.available) {
+                    toast.error(check.reason);
                 }
             }
-            // Also reset time slot when doctor changes
-            setIntakeForm(prev => ({ ...prev, doctor: value, visitTime: '' }));
             return;
         }
 
@@ -1960,6 +1994,10 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             }
             if (intakeForm.visitDate < todayStr) {
                 toast.error("Visit Date cannot be in the past. Please select today or a future date.");
+                setSaving(false); return;
+            }
+            if (!selectedDoctorAvailability.available) {
+                toast.error(selectedDoctorAvailability.reason || "Selected doctor is not available on this date.");
                 setSaving(false); return;
             }
 
@@ -2391,6 +2429,12 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                             </CustomSelect>
                                         </div>
                                         <div className="field">
+                                            <label>Appointment Date</label>
+                                            <input type="date" name="visitDate" value={intakeForm.visitDate} min={todayStr} onChange={handleInputChange} />
+                                        </div>
+                                    </div>
+                                    <div className="form-row" style={{ marginTop: '10px' }}>
+                                        <div className="field" style={{ flexBasis: '100%' }}>
                                             <label>Select Specialist {followupStatus?.active && '(Read Only)'}</label>
                                             <CustomSelect
                                                 name="doctor"
@@ -2405,22 +2449,26 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                 ) : (
                                                     <>
                                                         <option value="">-- Choose Specialist --</option>
-                                                        {doctorsList.filter(doc => (doc.departments || []).includes(intakeForm.department)).map(doc => (
-                                                            <option key={doc._id} value={doc._id}>{doc.name} {doc.departments?.length > 0 ? `(${doc.departments.join(', ')})` : ''}</option>
-                                                        ))}
+                                                        {doctorsList.filter(doc => (doc.departments || []).includes(intakeForm.department)).map(doc => {
+                                                            const docAvail = getDoctorAvailabilityForDate(doc, intakeForm.visitDate);
+                                                            return (
+                                                                <option key={doc._id} value={doc._id}>
+                                                                    {doc.name}{doc.departments?.length > 0 ? ` (${doc.departments.join(', ')})` : ''}{!docAvail.available ? (docAvail.isTodayLeave ? ' — On Leave Today' : ` — Unavailable on ${docAvail.dayName || 'Date'}`) : ''}
+                                                                </option>
+                                                            );
+                                                        })}
                                                     </>
                                                 )}
                                             </CustomSelect>
                                         </div>
                                     </div>
-                                    <div className="form-row" style={{ marginTop: '10px' }}>
-                                        <div className="field">
-                                            <label>Appointment Date</label>
-                                            <input type="date" name="visitDate" value={intakeForm.visitDate} min={todayStr} onChange={handleInputChange} disabled={!intakeForm.doctor} style={!intakeForm.doctor ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : {}} />
-                                        </div>
-                                    </div>
-                                    {intakeForm.doctor && intakeForm.visitDate && (
-                                        hospitalContext?.appointmentMode === 'token' ? (
+                                    {intakeForm.department && intakeForm.doctor && intakeForm.visitDate && (
+                                        !selectedDoctorAvailability.available ? (
+                                            <div style={{ marginTop: '12px', padding: '14px 16px', background: '#fef2f2', border: '1.5px solid #fecaca', borderRadius: '10px', color: '#991b1b', fontSize: '0.88rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                                <span>⚠️</span>
+                                                <span>{selectedDoctorAvailability.reason}</span>
+                                            </div>
+                                        ) : hospitalContext?.appointmentMode === 'token' ? (
                                             <div style={{ margin: '14px 0', padding: '18px 24px', background: 'linear-gradient(135deg, #fef3c7, #fde68a)', borderRadius: '12px', border: '2px solid #f59e0b', display: 'flex', alignItems: 'center', gap: '18px' }}>
                                                 <span style={{ fontSize: '2.5rem' }}>🎟️</span>
                                                 <div>
@@ -2511,6 +2559,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                         intakeForm.department && 
                                         intakeForm.doctor && 
                                         intakeForm.visitDate && 
+                                        selectedDoctorAvailability.available &&
                                         (intakeForm.visitTime || isTokenMode) && 
                                         intakePolicyAgreed &&
                                         (followupStatus?.active || Number(intakeForm.consultationFee) <= 0 || totalIntakeSplitAmount === Number(intakeForm.consultationFee))
@@ -3095,6 +3144,18 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                 </div>
 
                                                 <div className="reg-field">
+                                                    <label>Visit Date <em>*</em></label>
+                                                    <input
+                                                        className="reg-input"
+                                                        type="date"
+                                                        name="visitDate"
+                                                        value={intakeForm.visitDate}
+                                                        min={todayStr}
+                                                        onChange={handleInputChange}
+                                                    />
+                                                </div>
+
+                                                <div className="reg-field" style={{ gridColumn: '1 / -1' }}>
                                                     <label>Select Specialist <em>*</em> {followupStatus?.active && '(Read Only)'}</label>
                                                     <CustomSelect
                                                         className={`reg-select ${intakeForm.department && (!intakeForm.doctor || String(intakeForm.doctor).trim() === '') ? 'reg-field-invalid' : ''}`}
@@ -3110,9 +3171,14 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                         ) : (
                                                             <>
                                                                 <option value="">-- Select Specialist --</option>
-                                                                {doctorsList.filter(doc => (doc.departments || []).includes(intakeForm.department)).map(doc => (
-                                                                    <option key={doc._id} value={doc._id}>{doc.name} {doc.departments?.length > 0 ? `(${doc.departments.join(', ')})` : ''}</option>
-                                                                ))}
+                                                                {doctorsList.filter(doc => (doc.departments || []).includes(intakeForm.department)).map(doc => {
+                                                                    const docAvail = getDoctorAvailabilityForDate(doc, intakeForm.visitDate);
+                                                                    return (
+                                                                        <option key={doc._id} value={doc._id}>
+                                                                            {doc.name}{doc.departments?.length > 0 ? ` (${doc.departments.join(', ')})` : ''}{!docAvail.available ? (docAvail.isTodayLeave ? ' — On Leave Today' : ` — Unavailable on ${docAvail.dayName || 'Date'}`) : ''}
+                                                                        </option>
+                                                                    );
+                                                                })}
                                                             </>
                                                         )}
                                                     </CustomSelect>
@@ -3122,24 +3188,15 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                         </span>
                                                     )}
                                                 </div>
-
-                                                <div className="reg-field">
-                                                    <label>Visit Date <em>*</em></label>
-                                                    <input 
-                                                        className="reg-input"
-                                                        type="date" 
-                                                        name="visitDate" 
-                                                        value={intakeForm.visitDate} 
-                                                        min={todayStr} 
-                                                        onChange={handleInputChange} 
-                                                        disabled={!intakeForm.doctor} 
-                                                        style={!intakeForm.doctor ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : {}} 
-                                                    />
-                                                </div>
                                             </div>
 
-                                            {intakeForm.doctor && (
-                                                hospitalContext?.appointmentMode === 'token' ? (
+                                            {intakeForm.department && intakeForm.doctor && intakeForm.visitDate && (
+                                                !selectedDoctorAvailability.available ? (
+                                                    <div style={{ marginTop: '14px', padding: '14px 18px', background: '#fef2f2', border: '1.5px solid #fecaca', borderRadius: '12px', color: '#991b1b', fontSize: '0.88rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                                        <span style={{ fontSize: '1.2rem' }}>⚠️</span>
+                                                        <span>{selectedDoctorAvailability.reason}</span>
+                                                    </div>
+                                                ) : hospitalContext?.appointmentMode === 'token' ? (
                                                     <div style={{ marginTop: '14px', padding: '16px 20px', background: 'linear-gradient(135deg, #fef3c7, #fde68a)', borderRadius: '14px', border: '2px solid #f59e0b', display: 'flex', alignItems: 'center', gap: '16px' }}>
                                                         <span style={{ fontSize: '2.2rem' }}>🎟️</span>
                                                         <div>
@@ -4808,11 +4865,20 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                 {/* 3. DYNAMIC CHECK DOCTOR AVAILABILITY CARD WITH 3D CLOCK */}
                 {(() => {
                     const selectedDoctorObj = doctorsList.find(d => String(d._id) === String(availabilityCheck.doctorId));
-                    const availableSlots = timeSlots.filter(time => {
-                        const isBooked = availabilityCheck.bookedSlots.includes(time);
-                        const isPast = isSlotInPast(time);
-                        return !isBooked && !isPast;
-                    });
+                    const widgetDocAvail = getDoctorAvailabilityForDate(selectedDoctorObj, availabilityCheck.date);
+                    const availableSlots = widgetDocAvail.available
+                        ? timeSlots.filter(time => {
+                            const isBooked = availabilityCheck.bookedSlots.includes(time);
+                            if (availabilityCheck.date === todayStr) {
+                                const now = new Date();
+                                const [h, m] = time.split(':').map(Number);
+                                const slotTime = new Date();
+                                slotTime.setHours(h, m, 0, 0);
+                                if (slotTime <= now) return false;
+                            }
+                            return !isBooked;
+                        })
+                        : [];
 
                     return (
                         <div className="rec-avail-box">
@@ -4828,7 +4894,10 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                             <select
                                                 className="rec-doctor-select"
                                                 value={availabilityCheck.doctorId}
-                                                onChange={(e) => setAvailabilityCheck({ ...availabilityCheck, doctorId: e.target.value })}
+                                                onChange={(e) => {
+                                                    setSelectedTimeSlot('');
+                                                    setAvailabilityCheck({ ...availabilityCheck, doctorId: e.target.value, bookedSlots: [] });
+                                                }}
                                             >
                                                 <option value="">Select Doctor</option>
                                                 {doctorsList.map(d => (
@@ -4842,8 +4911,12 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                             <input
                                                 type="date"
                                                 className="rec-date-input"
+                                                min={todayStr}
                                                 value={availabilityCheck.date}
-                                                onChange={(e) => setAvailabilityCheck({ ...availabilityCheck, date: e.target.value })}
+                                                onChange={(e) => {
+                                                    setSelectedTimeSlot('');
+                                                    setAvailabilityCheck({ ...availabilityCheck, date: e.target.value, bookedSlots: [] });
+                                                }}
                                             />
                                         </div>
                                     </div>
@@ -4872,7 +4945,15 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                                 </span>
                                             </div>
 
-                                            {availableSlots.length > 0 ? (
+                                            {!widgetDocAvail.available ? (
+                                                <div className="rec-avail-no-slots">
+                                                    <span className="rec-no-slots-icon">⚠️</span>
+                                                    <div>
+                                                        <strong>{widgetDocAvail.isTodayLeave ? 'Doctor On Leave Today' : 'Doctor Not Available'}</strong>
+                                                        <p>{widgetDocAvail.reason}</p>
+                                                    </div>
+                                                </div>
+                                            ) : availableSlots.length > 0 ? (
                                                 <div className="rec-slots-grid">
                                                     {availableSlots.map(time => {
                                                         const isSelected = selectedTimeSlot === time;

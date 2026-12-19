@@ -890,16 +890,18 @@ router.post('/summary', verifyToken, resolveTenant, async (req, res) => {
     }
 
     const base64Data = buffer.toString('base64');
-    
-    // 4. Generate AI Summary with content-aware prompt routing and atomic wallet deduction
-    const { summary, reportBasedSuggestions = [], usage } = await aiService.generateReportSummary(base64Data, validation.mimeType, userContext, fileName || '');
 
-    // 5. Persist searchable AI summary text (+ free PDF text if applicable) back onto report record
-    const summaryText = buildSummarySearchText(summary, reportBasedSuggestions);
+    // Pre-extract text from selectable PDFs so AIService uses compact text summary (~1.5k-2.5k tokens vs ~9k multimodal PDF pages)
     let pdfExtracted = '';
     if (validation.mimeType === 'application/pdf') {
       pdfExtracted = await extractPdfTextWithPages(buffer);
     }
+
+    // 4. Generate AI Summary with content-aware prompt routing and atomic wallet deduction
+    const { summary, reportBasedSuggestions = [], usage } = await aiService.generateReportSummary(base64Data, validation.mimeType, userContext, fileName || '', pdfExtracted);
+
+    // 5. Persist searchable AI summary text (+ free PDF text if applicable) back onto report record
+    const summaryText = buildSummarySearchText(summary, reportBasedSuggestions);
     await cacheSearchableReportContent({
       hospitalId,
       patientId,
@@ -1452,7 +1454,7 @@ router.post('/search', verifyToken, resolveTenant, async (req, res) => {
 // Route: POST /api/reports/chat — supports optional media attachments
 router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
   try {
-    const { messages, mediaUrls } = req.body;
+    const { messages, mediaUrls, reportContext } = req.body;
     if (!messages || !Array.isArray(messages)) {
       return res.status(400).json({ success: false, message: "messages array is required." });
     }
@@ -1481,32 +1483,56 @@ router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
       action: 'chat'
     };
 
-    // If media attachments are provided, download them and use chatWithMedia
+    // Compress optional context or selectable-text PDF attachments so chat avoids resending heavy multimodal PDFs
+    let workingMessages = messages.map(m => ({ ...m }));
+    const extractedParts = [];
+    if (reportContext && typeof reportContext === 'string' && reportContext.trim()) {
+      extractedParts.push(aiService.compressClinicalText(reportContext, 1200));
+    }
+
+    const mediaInputs = [];
     if (mediaUrls && Array.isArray(mediaUrls) && mediaUrls.length > 0) {
-      const mediaInputs = [];
-      for (const media of mediaUrls.slice(0, 5)) { // Max 5 attachments
+      for (const media of mediaUrls.slice(0, 2)) {
         try {
           const mediaBuffer = await fetchFileBuffer(media.url);
           const validation = validateMedia(mediaBuffer, media.mimeType);
-          if (validation.valid) {
-            mediaInputs.push({
-              data: mediaBuffer.toString('base64'),
-              mimeType: validation.mimeType
-            });
+          if (!validation.valid) continue;
+
+          if (validation.mimeType === 'application/pdf') {
+            const pdfText = await extractPdfTextWithPages(mediaBuffer);
+            const cleanPdfText = String(pdfText || '').replace(/<<<PAGE:\d+>>>/g, '').trim();
+            if (cleanPdfText.length >= 100) {
+              extractedParts.push(`Report Text:\n${aiService.compressClinicalText(pdfText, 3500)}`);
+              continue;
+            }
           }
+
+          mediaInputs.push({
+            data: mediaBuffer.toString('base64'),
+            mimeType: validation.mimeType
+          });
         } catch (dlErr) {
           console.warn('[Chat Media Download Warning]:', dlErr.message);
         }
       }
+    }
 
-      if (mediaInputs.length > 0) {
-        const { reply, usage } = await aiService.chatWithMedia(messages, mediaInputs, userContext);
-        return res.status(200).json({ success: true, reply, usage, wallet: usage.wallet || null });
-      }
+    if (extractedParts.length > 0 && workingMessages.length > 0) {
+      const lastIdx = workingMessages.length - 1;
+      const prevContent = String(workingMessages[lastIdx].content || workingMessages[lastIdx].text || '');
+      workingMessages[lastIdx] = {
+        ...workingMessages[lastIdx],
+        content: `[Context: ${extractedParts.join(' | ')}]\n\n${prevContent}`.trim()
+      };
+    }
+
+    if (mediaInputs.length > 0) {
+      const { reply, usage } = await aiService.chatWithMedia(workingMessages, mediaInputs, userContext);
+      return res.status(200).json({ success: true, reply, usage, wallet: usage.wallet || null });
     }
 
     // Fall back to text-only chat
-    const { reply, usage } = await aiService.chatWithAssistant(messages, userContext);
+    const { reply, usage } = await aiService.chatWithAssistant(workingMessages, userContext);
     
     res.status(200).json({
       success: true,

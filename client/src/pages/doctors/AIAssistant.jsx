@@ -21,11 +21,6 @@ const formatTokens = (amount) => {
     return `${num.toLocaleString('en-IN')} Tokens`;
 };
 
-const formatTokenCount = (amount) => {
-    const num = Math.max(0, Math.round(Number(amount) || 0));
-    return num.toLocaleString('en-IN');
-};
-
 const getTokenHealthInfo = (pctRemaining, remainingTokens, isTokenActive) => {
     if (!isTokenActive) {
         return { label: 'Deactivated', color: '#dc2626', barColor: '#dc2626', bgColor: '#fee2e2', borderColor: '#fecaca' };
@@ -137,9 +132,7 @@ const AIAssistant = () => {
 
     // ── AI Tokens State ──
     const [wallet, setWallet] = useState(null);
-    const [isWalletOpen, setIsWalletOpen] = useState(false);
-    const [walletLogs, setWalletLogs] = useState([]);
-    const [isWalletLoading, setIsWalletLoading] = useState(false);
+    const sentMediaUrlsRef = useRef(new Set());
 
     // ── Gemini-Style Chat Sessions & Active Chat State ──
     const scopeIds = getAuthScopeIds();
@@ -318,22 +311,6 @@ const AIAssistant = () => {
             }
         } catch (err) {
             console.error('Error fetching AI token wallet:', err);
-        }
-    };
-
-    const fetchWalletModalData = async () => {
-        setIsWalletLoading(true);
-        try {
-            const [walletRes, historyRes] = await Promise.all([
-                aiWalletAPI.getWallet(),
-                aiWalletAPI.getUsageHistory(30)
-            ]);
-            if (walletRes && walletRes.success && walletRes.wallet) setWallet(walletRes.wallet);
-            if (historyRes && historyRes.success) setWalletLogs(historyRes.logs || []);
-        } catch (err) {
-            console.error('Error fetching AI token logs:', err);
-        } finally {
-            setIsWalletLoading(false);
         }
     };
 
@@ -550,9 +527,6 @@ const AIAssistant = () => {
     const totalTokens = wallet
         ? Math.max(0, Number(wallet.totalTokens ?? wallet.total ?? wallet.budgetAmount ?? DEFAULT_TOKEN_BUDGET))
         : DEFAULT_TOKEN_BUDGET;
-    const usedTokens = wallet
-        ? Math.max(0, Number(wallet.usedTokens ?? wallet.used ?? wallet.usedAmount ?? 0))
-        : 0;
     const isTokenActive = wallet ? wallet.isActive !== false : true;
     const isTokensExhausted = !isTokenActive || remainingTokens <= 0;
     const pctRemaining = totalTokens > 0
@@ -743,34 +717,52 @@ const AIAssistant = () => {
         setIsChatLoading(true);
 
         try {
-            const apiMessages = chatMessages.map(m => ({
-                role: m.role === 'ai' ? 'assistant' : 'user',
-                content: m.text
-            }));
+            // Send only recent conversation turns (excluding initial greeting) to keep chat tokens minimal
+            const recentTurns = chatMessages
+                .filter((m, i) => !(i === 0 && m.role === 'ai' && chatMessages.length > 1))
+                .slice(-5)
+                .map(m => ({
+                    role: m.role === 'ai' ? 'assistant' : 'user',
+                    content: m.text
+                }));
 
-            let reportContext = '';
-            if (selectedReport) {
-                reportContext = `Current Selected Report: "${selectedReport.fileName || selectedReport.name || 'Medical Report'}". `;
-                if (summary) {
-                    reportContext += `Generated Summary Context: ${typeof summary === 'string' ? summary.substring(0, 500) : ''}. `;
+            const isFirstDoctorTurnForContext = recentTurns.filter(m => m.role === 'user').length === 0;
+            const patientMeta = selectedPatient
+                ? `Patient: ${selectedPatient.name} (${selectedPatient.profile.age || '-'}/${selectedPatient.profile.gender || '-'})`
+                : '';
+            const reportName = selectedReport ? (selectedReport.fileName || selectedReport.name || 'Report') : '';
+            const headerParts = [patientMeta, reportName ? `Report: ${reportName}` : ''].filter(Boolean).join(' | ');
+
+            const apiMessages = [
+                ...recentTurns,
+                {
+                    role: 'user',
+                    content: (headerParts && isFirstDoctorTurnForContext ? `[${headerParts}]\n\n` : '') + text
                 }
-            }
+            ];
 
-            const patientContext = selectedPatient
-                ? `Patient: ${selectedPatient.name}, MRN: ${selectedPatient.profile.mrn}, Age: ${selectedPatient.profile.age}, Gender: ${selectedPatient.profile.gender}. ${reportContext}`
-                : reportContext;
+            // Avoid re-attaching binary report on follow-up turns once summary or prior turn already covered it
+            const reportKey = selectedReport?.url ? `${targetSessionId}:${selectedReport.url}` : '';
+            const shouldSendSummaryContext = Boolean(summary && isFirstDoctorTurnForContext);
+            const compactSummaryContext = shouldSendSummaryContext && typeof summary === 'string'
+                ? summary.slice(0, 600)
+                : '';
 
-            apiMessages.push({
-                role: 'user',
-                content: (patientContext ? `[Clinical Context: ${patientContext}]\n\n` : '') + text
-            });
-
-            const mediaUrls = (selectedReport && selectedReport.url) ? [{
+            const shouldAttachMedia = Boolean(
+                selectedReport?.url &&
+                !summary &&
+                reportKey &&
+                !sentMediaUrlsRef.current.has(reportKey)
+            );
+            const mediaUrls = shouldAttachMedia ? [{
                 url: selectedReport.url,
                 mimeType: selectedReport.mimeType || 'application/pdf'
             }] : [];
 
-            const res = await reportAPI.chatWithAssistant(apiMessages, mediaUrls);
+            const res = await reportAPI.chatWithAssistant(apiMessages, mediaUrls, compactSummaryContext);
+            if (shouldAttachMedia && res?.success) {
+                sentMediaUrlsRef.current.add(reportKey);
+            }
             if (res && res.success && res.reply) {
                 const aiMsg = {
                     role: 'ai',
@@ -863,12 +855,10 @@ const AIAssistant = () => {
                     </p>
                 </div>
 
-                {/* Visual AI Tokens Status Indicator */}
+                {/* Visual AI Tokens Status Indicator (read-only balance pill; breakdown hidden on doctor dashboard) */}
                 <div
                     className="cca-token-status-indicator"
                     style={{ borderColor: tokenHealth.borderColor, background: '#f8fafc' }}
-                    onClick={() => { setIsWalletOpen(true); fetchWalletModalData(); }}
-                    title="Click to inspect recent AI token usage history"
                 >
                     <div className="cca-tsi-top-row">
                         <span className="cca-tsi-label">AI Tokens</span>
@@ -1820,87 +1810,6 @@ const AIAssistant = () => {
                                     title="PDF Document Preview"
                                     className="cca-doc-preview-iframe"
                                 />
-                            )}
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* ── Read-Only AI Tokens Usage History Modal (No Buy Button / No Owner Contact) ── */}
-            {isWalletOpen && (
-                <div className="ai-modal-overlay" onClick={() => setIsWalletOpen(false)}>
-                    <div className="ai-tracker-modal" onClick={e => e.stopPropagation()}>
-                        <div className="ai-tracker-header">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                <span style={{ fontSize: '24px' }}>📊</span>
-                                <div>
-                                    <h2 style={{ margin: 0, fontSize: '18px', color: '#0f172a' }}>AI Tokens Usage History</h2>
-                                    <span style={{ fontSize: '12px', color: '#64748b' }}>Managed by your Hospital Admin • Live hospital token activity</span>
-                                </div>
-                            </div>
-                            <button type="button" className="ai-tracker-close-btn" onClick={() => setIsWalletOpen(false)}>✕</button>
-                        </div>
-
-                        <div className="ai-tracker-body" data-lenis-prevent>
-                            <div className="ai-tracker-kpi-grid">
-                                <div className="ai-tracker-card">
-                                    <span className="ai-tracker-card-title">Remaining Tokens</span>
-                                    <span className="ai-tracker-card-value" style={{ color: tokenHealth.color }}>
-                                        {formatTokens(remainingTokens)}
-                                    </span>
-                                    <span className="ai-tracker-card-sub">
-                                        {pctRemaining}% remaining • <strong style={{ color: tokenHealth.color }}>{tokenHealth.label}</strong>
-                                    </span>
-                                </div>
-
-                                <div className="ai-tracker-card">
-                                    <span className="ai-tracker-card-title">Used Tokens</span>
-                                    <span className="ai-tracker-card-value">
-                                        {formatTokens(usedTokens)}
-                                    </span>
-                                    <span className="ai-tracker-card-sub">
-                                        Total Quota: {formatTokens(totalTokens)}
-                                    </span>
-                                </div>
-                            </div>
-
-                            {isWalletLoading ? (
-                                <p style={{ textAlign: 'center', color: '#64748b', padding: '16px' }}>Loading token logs...</p>
-                            ) : (
-                                <div className="ai-tracker-table-container">
-                                    <table className="ai-tracker-table">
-                                        <thead>
-                                            <tr>
-                                                <th>Time</th>
-                                                <th>Action</th>
-                                                <th>Doctor</th>
-                                                <th>Tokens Used</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {walletLogs.length === 0 ? (
-                                                <tr>
-                                                    <td colSpan="4" style={{ textAlign: 'center', color: '#64748b', padding: '20px' }}>
-                                                        No AI requests recorded yet.
-                                                    </td>
-                                                </tr>
-                                            ) : (
-                                                walletLogs.map((log, idx) => (
-                                                    <tr key={log._id || idx}>
-                                                        <td style={{ color: '#64748b' }}>
-                                                            {new Date(log.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                                                        </td>
-                                                        <td>{log.action || log.operation || 'chat'}</td>
-                                                        <td>{log.doctorName || log.userName || 'Doctor'}</td>
-                                                        <td style={{ color: '#4f46e5', fontWeight: 600 }}>
-                                                            {formatTokenCount(log.tokensUsed ?? log.totalTokens)} Tokens
-                                                        </td>
-                                                    </tr>
-                                                ))
-                                            )}
-                                        </tbody>
-                                    </table>
-                                </div>
                             )}
                         </div>
                     </div>
