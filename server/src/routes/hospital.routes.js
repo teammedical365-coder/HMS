@@ -27,6 +27,12 @@ const aiWalletService = require('../services/ai/aiWallet.service');
 const { JWT_SECRET } = require('../config/jwt');
 const validatePassword = require('../utils/validatePassword');
 const AuditLog = require('../models/auditLog.model');
+const {
+    isEnterprisePlanHospital,
+    validateEnterpriseLimitsPayload,
+    getHospitalLoginUsageMap,
+    getEnterpriseLoginUsage,
+} = require('../utils/enterpriseQuota');
 
 const COMMON_NABH_LOGO_PATH = '/assets/nabh-logo.png';
 
@@ -155,6 +161,11 @@ router.get('/', verifyCentralAdmin, async (req, res) => {
             .populate('adminUserId', 'name email')
             .lean();
 
+        const enterpriseIds = hospitals
+            .filter(h => h.clinicType !== 'clinic' && (!h.subscriptionPlan || h.subscriptionPlan === 'enterprise' || h.subscriptionPlan === 'none'))
+            .map(h => h._id);
+        const usageMap = await getHospitalLoginUsageMap(enterpriseIds);
+
         // Map legacy data so frontend receives expected plan names and authoritative NABH status
         const mappedHospitals = hospitals.map(h => {
             const hospital = { ...h };
@@ -164,6 +175,9 @@ router.get('/', verifyCentralAdmin, async (req, res) => {
                 } else {
                     hospital.subscriptionPlan = 'enterprise';
                 }
+            }
+            if (isEnterprisePlanHospital(hospital)) {
+                hospital.enterpriseUsage = usageMap.get(String(h._id)) || { currentDoctors: 0, currentStaff: 0, currentTotalLogins: 0 };
             }
             hospital.accreditation = resolveAuthoritativeAccreditation(h);
             return hospital;
@@ -198,7 +212,7 @@ router.get('/resolve/:slug', async (req, res) => {
 // Create a new hospital
 router.post('/', verifyCentralAdmin, async (req, res) => {
     try {
-        const { name, address, city, state, phone, email, website, logo, departments, slug: customSlug, plan, whiteLabelEnabled, brandingSchema } = req.body;
+        const { name, address, city, state, phone, email, website, logo, departments, slug: customSlug, plan, whiteLabelEnabled, brandingSchema, enterpriseLimits } = req.body;
         if (!name) return res.status(400).json({ success: false, message: 'Hospital name is required' });
 
         const RESERVED_SLUGS = ['api', 'admin', 'login', 'logout', 'signup', 'register', 'uploads',
@@ -244,7 +258,12 @@ router.post('/', verifyCentralAdmin, async (req, res) => {
             hospitalData.subscriptionPlan = 'clinic_basic';
             hospitalData.tier = { maxDoctors: 5, maxStaff: 3 };
         } else {
+            const quotaCheck = validateEnterpriseLimitsPayload(enterpriseLimits, { required: true });
+            if (!quotaCheck.valid) {
+                return res.status(400).json({ success: false, message: quotaCheck.message });
+            }
             hospitalData.subscriptionPlan = 'enterprise';
+            hospitalData.enterpriseLimits = quotaCheck.limits;
         }
 
         const hospital = new Hospital(hospitalData);
@@ -427,7 +446,20 @@ const updateHospital = async (req, res) => {
             hospital.tier = { maxDoctors: 5, maxStaff: 3 };
         } else if (plan === 'enterprise') {
             hospital.subscriptionPlan = 'enterprise';
-            hospital.tier = undefined; // unlimited
+            hospital.tier = undefined; // unlimited tier overridden by enterpriseLimits
+            if (req.body.enterpriseLimits !== undefined) {
+                const quotaCheck = validateEnterpriseLimitsPayload(req.body.enterpriseLimits, { required: true });
+                if (!quotaCheck.valid) {
+                    return res.status(400).json({ success: false, message: quotaCheck.message });
+                }
+                hospital.enterpriseLimits = quotaCheck.limits;
+            }
+        } else if (isEnterprisePlanHospital(hospital) && req.body.enterpriseLimits !== undefined) {
+            const quotaCheck = validateEnterpriseLimitsPayload(req.body.enterpriseLimits, { required: true });
+            if (!quotaCheck.valid) {
+                return res.status(400).json({ success: false, message: quotaCheck.message });
+            }
+            hospital.enterpriseLimits = quotaCheck.limits;
         }
 
         await hospital.save();
@@ -695,7 +727,11 @@ router.get('/my-hospital', verifyToken, async (req, res) => {
             : null;
 
         if (!hospital) return res.status(404).json({ success: false, message: 'Hospital not found' });
-        res.json({ success: true, hospital });
+        const hospitalObj = hospital.toObject();
+        if (isEnterprisePlanHospital(hospitalObj)) {
+            hospitalObj.enterpriseUsage = await getEnterpriseLoginUsage(hospital._id);
+        }
+        res.json({ success: true, hospital: hospitalObj });
     } catch (err) {
         res.status(500).json({ success: false, message: 'An internal error occurred' });
     }

@@ -603,6 +603,7 @@ const Admin = () => {
                 setPage(targetPage);
                 try {
                     await fetchUsers(staffPlanFilter, staffHospitalFilter, targetPage, PAGE_SIZE, staffSearchQuery, false);
+                    fetchHospital();
                 } catch (fetchErr) {
                     console.error('Error refreshing staff list:', fetchErr);
                 }
@@ -684,6 +685,7 @@ const Admin = () => {
                 setShowCreateForm(false);
                 setPage(1);
                 fetchUsers(staffPlanFilter, staffHospitalFilter, 1, 15, staffSearchQuery, false);
+                fetchHospital();
             }
         } catch (err) {
             console.error("Creation error:", err);
@@ -714,6 +716,22 @@ const Admin = () => {
                             <div>
                                 <h2>Create Staff Account</h2>
                             </div>
+                            {hospital && (!hospital.subscriptionPlan || hospital.subscriptionPlan === 'enterprise' || hospital.subscriptionPlan === 'none') && hospital.clinicType !== 'clinic' && hospital.enterpriseLimits?.maxStaff != null && (() => {
+                                const maxStaff = hospital.enterpriseLimits.maxStaff;
+                                const staffCount = hospital.enterpriseUsage?.currentStaff ?? 0;
+                                const totalLimit = hospital.enterpriseLimits.totalLogins;
+                                const totalUsed = hospital.enterpriseUsage?.currentTotalLogins ?? staffCount;
+                                const remByStaff = Math.max(0, maxStaff - staffCount);
+                                const remByTotal = totalLimit != null ? Math.max(0, totalLimit - totalUsed) : remByStaff;
+                                const remaining = Math.min(remByStaff, remByTotal);
+
+                                return (
+                                    <span className="staff-quota-pill" style={remaining === 0 ? { background: '#fee2e2', color: '#dc2626', borderColor: '#fecaca' } : undefined}>
+                                        <span className="staff-quota-dot" style={remaining === 0 ? { background: '#dc2626' } : undefined} />
+                                        {remaining} left
+                                    </span>
+                                );
+                            })()}
                             {hospital && (hospital.subscriptionPlan === 'clinic_basic' || hospital.subscriptionPlan === 'multi_speciality_starter') && (() => {
                                 const limits = getSubscriptionLimits(hospital.subscriptionPlan);
                                 const maxStaff = limits.maxStaff;
@@ -737,7 +755,20 @@ const Admin = () => {
 
                         {(() => {
                             let isStaffQuotaFull = false;
-                            if (hospital && (hospital.subscriptionPlan === 'clinic_basic' || hospital.subscriptionPlan === 'multi_speciality_starter')) {
+                            let fullReason = '';
+                            if (hospital && (!hospital.subscriptionPlan || hospital.subscriptionPlan === 'enterprise' || hospital.subscriptionPlan === 'none') && hospital.clinicType !== 'clinic' && hospital.enterpriseLimits?.maxStaff != null) {
+                                const maxStaff = hospital.enterpriseLimits.maxStaff;
+                                const staffCount = hospital.enterpriseUsage?.currentStaff ?? 0;
+                                const totalLimit = hospital.enterpriseLimits.totalLogins;
+                                const totalUsed = hospital.enterpriseUsage?.currentTotalLogins ?? staffCount;
+                                if (staffCount >= maxStaff) {
+                                    isStaffQuotaFull = true;
+                                    fullReason = `Enterprise plan staff login limit reached (${staffCount}/${maxStaff}). Contact Super Admin to increase your quota.`;
+                                } else if (totalLimit != null && totalUsed >= totalLimit) {
+                                    isStaffQuotaFull = true;
+                                    fullReason = `Enterprise plan total login limit reached (${totalUsed}/${totalLimit}).`;
+                                }
+                            } else if (hospital && (hospital.subscriptionPlan === 'clinic_basic' || hospital.subscriptionPlan === 'multi_speciality_starter')) {
                                 const limits = getSubscriptionLimits(hospital.subscriptionPlan);
                                 const maxStaff = limits.maxStaff;
                                 const staffCount = users.filter(u => {
@@ -748,13 +779,15 @@ const Admin = () => {
                                 isStaffQuotaFull = Math.max(0, maxStaff - staffCount) === 0;
                             }
                             
-                            if (isStaffQuotaFull) return null;
+                            if (isStaffQuotaFull && !fullReason) return null;
                             
                             return (
                                 <button 
                                     onClick={handleToggleCreateForm} 
+                                    disabled={isStaffQuotaFull && !showCreateForm}
                                     className={`btn-add-staff-animated ${showCreateForm ? 'close-mode' : ''}`}
-                                    title={showCreateForm ? "Close Form" : "Add Staff"}
+                                    style={isStaffQuotaFull && !showCreateForm ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
+                                    title={fullReason || (showCreateForm ? "Close Form" : "Add Staff")}
                                 >
                                     <span className="staff-btn-label-desktop">
                                         {showCreateForm ? '✕ Close Form' : '+ Add Staff'}
@@ -944,6 +977,47 @@ const Admin = () => {
 
                 {/* Quota Card if applicable */}
                 {(() => {
+                    if (hospital && (!hospital.subscriptionPlan || hospital.subscriptionPlan === 'enterprise' || hospital.subscriptionPlan === 'none') && hospital.clinicType !== 'clinic' && hospital.enterpriseLimits?.maxStaff != null) {
+                        const maxStaff = hospital.enterpriseLimits.maxStaff;
+                        const staffCount = hospital.enterpriseUsage?.currentStaff ?? 0;
+                        const totalLimit = hospital.enterpriseLimits.totalLogins;
+                        const totalUsed = hospital.enterpriseUsage?.currentTotalLogins ?? staffCount;
+                        const remByStaff = Math.max(0, maxStaff - staffCount);
+                        const remByTotal = totalLimit != null ? Math.max(0, totalLimit - totalUsed) : remByStaff;
+                        const remaining = Math.min(remByStaff, remByTotal);
+                        const limitMsg = staffCount >= maxStaff
+                            ? `Enterprise plan staff login limit reached (${staffCount}/${maxStaff}). Contact Super Admin to increase your quota.`
+                            : (totalLimit != null && totalUsed >= totalLimit)
+                                ? `Enterprise plan total login limit reached (${totalUsed}/${totalLimit}).`
+                                : '';
+
+                        return (
+                            <div className="staff-create-card" style={{ background: '#f8fafc', border: '1px solid #e2e8f0', padding: '20px 24px' }}>
+                                <h3 style={{ margin: '0 0 12px 0', fontSize: '15px' }}>🔐 Enterprise Plan Login Quota (Staff)</h3>
+                                <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+                                    <div style={{ background: '#fff', padding: '12px 16px', borderRadius: '8px', border: '1px solid #cbd5e1', flex: 1, minWidth: '150px' }}>
+                                        <div style={{ color: '#64748b', fontSize: '12px', fontWeight: 600 }}>Staff Accounts</div>
+                                        <div style={{ fontSize: '20px', fontWeight: 700, color: '#334155' }}>{staffCount} / {maxStaff} Used</div>
+                                    </div>
+                                    {totalLimit != null && (
+                                        <div style={{ background: '#fff', padding: '12px 16px', borderRadius: '8px', border: '1px solid #cbd5e1', flex: 1, minWidth: '150px' }}>
+                                            <div style={{ color: '#64748b', fontSize: '12px', fontWeight: 600 }}>Total Hospital Logins</div>
+                                            <div style={{ fontSize: '20px', fontWeight: 700, color: '#334155' }}>{totalUsed} / {totalLimit} Used</div>
+                                        </div>
+                                    )}
+                                    <div style={{ background: remaining === 0 ? '#fee2e2' : '#f0fdf4', padding: '12px 16px', borderRadius: '8px', border: `1px solid ${remaining === 0 ? '#fecaca' : '#bbf7d0'}`, flex: 1, minWidth: '150px' }}>
+                                        <div style={{ color: remaining === 0 ? '#dc2626' : '#16a34a', fontSize: '12px', fontWeight: 600 }}>Remaining Staff Slots</div>
+                                        <div style={{ fontSize: '20px', fontWeight: 700, color: remaining === 0 ? '#dc2626' : '#16a34a' }}>{remaining}</div>
+                                    </div>
+                                </div>
+                                {limitMsg && (
+                                    <div style={{ color: '#dc2626', fontSize: '13px', fontWeight: 600, marginTop: '16px', background: '#fee2e2', padding: '12px 16px', borderRadius: '8px', border: '1px solid #fecaca', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                        ⚠️ {limitMsg}
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    }
                     if (hospital && (hospital.subscriptionPlan === 'clinic_basic' || hospital.subscriptionPlan === 'multi_speciality_starter')) {
                         const limits = getSubscriptionLimits(hospital.subscriptionPlan);
                         const maxStaff = limits.maxStaff;

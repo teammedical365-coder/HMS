@@ -196,7 +196,7 @@ const CentralAdminDashboard = () => {
     const [hospitalSort, setHospitalSort] = useState('a-z'); // 'a-z' | 'z-a' | 'newest' | 'oldest'
     const [hospitalSearch, setHospitalSearch] = useState('');
     const [showHospitalForm, setShowHospitalForm] = useState(false);
-    const [hospitalForm, setHospitalForm] = useState({ name: '', slug: '', customDomain: '', address: '', city: '', state: '', phone: '', email: '', website: '', departments: [], whiteLabelEnabled: false, brandingSchema: { appName: '', logoUrl: '', customDomain: '', themeColors: { primary: '#14b8a6', secondary: '#0a2647', background: '#ffffff' } } });
+    const [hospitalForm, setHospitalForm] = useState({ name: '', slug: '', customDomain: '', address: '', city: '', state: '', phone: '', email: '', website: '', departments: [], whiteLabelEnabled: false, brandingSchema: { appName: '', logoUrl: '', customDomain: '', themeColors: { primary: '#14b8a6', secondary: '#0a2647', background: '#ffffff' } }, enterpriseLimits: { totalLogins: '', maxDoctors: '', maxStaff: '' } });
     const [editHospital, setEditHospital] = useState(null);
     const [savingHospital, setSavingHospital] = useState(false);
     const [deleteHospitalConfirm, setDeleteHospitalConfirm] = useState(null);
@@ -936,6 +936,37 @@ const CentralAdminDashboard = () => {
     };
 
     // --- Hospital CRUD ---
+    const isEnterpriseHospitalForm = editHospital
+        ? (!editHospital.subscriptionPlan || editHospital.subscriptionPlan === 'enterprise' || editHospital.subscriptionPlan === 'none')
+        : activeTab === 'hospitals';
+
+    const validateEnterpriseFormLimits = (limitsObj) => {
+        const rawTotal = limitsObj?.totalLogins;
+        const rawDoc = limitsObj?.maxDoctors;
+        const rawStaff = limitsObj?.maxStaff;
+        if (rawTotal === '' || rawTotal === null || rawTotal === undefined ||
+            rawDoc === '' || rawDoc === null || rawDoc === undefined ||
+            rawStaff === '' || rawStaff === null || rawStaff === undefined) {
+            return { valid: false, message: 'All 3 Login & Role Quota fields (Total Logins, Max Doctors, Max Staff) are required for Enterprise hospitals.' };
+        }
+        const totalLogins = Number(rawTotal);
+        const maxDoctors = Number(rawDoc);
+        const maxStaff = Number(rawStaff);
+        if (!Number.isInteger(totalLogins) || totalLogins < 1) {
+            return { valid: false, message: 'Total Logins / Roles must be a whole number of at least 1.' };
+        }
+        if (!Number.isInteger(maxDoctors) || maxDoctors < 0) {
+            return { valid: false, message: 'Max Doctors must be a non-negative whole number (0 or greater).' };
+        }
+        if (!Number.isInteger(maxStaff) || maxStaff < 0) {
+            return { valid: false, message: 'Max Staff must be a non-negative whole number (0 or greater).' };
+        }
+        if (maxDoctors + maxStaff > totalLogins) {
+            return { valid: false, message: `Max Doctors (${maxDoctors}) + Max Staff (${maxStaff}) cannot exceed Total Logins (${totalLogins}).` };
+        }
+        return { valid: true, limits: { totalLogins, maxDoctors, maxStaff } };
+    };
+
     const handleSaveHospital = async (e) => {
         e.preventDefault();
         setSavingHospital(true); setError(''); setSuccess('');
@@ -943,6 +974,8 @@ const CentralAdminDashboard = () => {
             let plan = 'enterprise';
             if (activeTab === 'multi-speciality') plan = 'multi_speciality_starter';
             else if (activeTab === 'clinic-basic') plan = 'clinic_basic';
+            else if (editHospital && editHospital.subscriptionPlan === 'multi_speciality_starter') plan = 'multi_speciality_starter';
+            else if (editHospital && editHospital.subscriptionPlan === 'clinic_basic') plan = 'clinic_basic';
 
             const payload = {
                 ...hospitalForm,
@@ -950,6 +983,19 @@ const CentralAdminDashboard = () => {
                 whiteLabelEnabled: hospitalForm.whiteLabelEnabled,
                 brandingSchema: hospitalForm.brandingSchema
             };
+
+            if (plan === 'enterprise') {
+                const quotaValidation = validateEnterpriseFormLimits(hospitalForm.enterpriseLimits);
+                if (!quotaValidation.valid) {
+                    setError(quotaValidation.message);
+                    toast.error(quotaValidation.message);
+                    setSavingHospital(false);
+                    return;
+                }
+                payload.enterpriseLimits = quotaValidation.limits;
+            } else {
+                delete payload.enterpriseLimits;
+            }
 
             if (editHospital) {
                 const res = await hospitalAPI.updateHospital(editHospital._id, payload);
@@ -970,7 +1016,7 @@ const CentralAdminDashboard = () => {
                     });
                     setSuccess('Hospital created!');
                     setShowHospitalForm(false);
-                    setHospitalForm({ name: '', slug: '', customDomain: '', address: '', city: '', state: '', phone: '', email: '', website: '', departments: [], whiteLabelEnabled: false, brandingSchema: { appName: '', logoUrl: '', customDomain: '', themeColors: { primary: '#14b8a6', secondary: '#0a2647', background: '#ffffff' } } });
+                    setHospitalForm({ name: '', slug: '', customDomain: '', address: '', city: '', state: '', phone: '', email: '', website: '', departments: [], whiteLabelEnabled: false, brandingSchema: { appName: '', logoUrl: '', customDomain: '', themeColors: { primary: '#14b8a6', secondary: '#0a2647', background: '#ffffff' } }, enterpriseLimits: { totalLogins: '', maxDoctors: '', maxStaff: '' } });
                     fetchHospitals(plan, true);
                 }
             }
@@ -1020,7 +1066,12 @@ const CentralAdminDashboard = () => {
                     secondary: h.brandingSchema?.themeColors?.secondary || '#0a2647', 
                     background: h.brandingSchema?.themeColors?.background || '#ffffff' 
                 } 
-            } 
+            },
+            enterpriseLimits: {
+                totalLogins: h.enterpriseLimits?.totalLogins ?? '',
+                maxDoctors: h.enterpriseLimits?.maxDoctors ?? '',
+                maxStaff: h.enterpriseLimits?.maxStaff ?? ''
+            }
         });
         setShowHospitalAdminForm(false);
         setShowHospitalForm(true);
@@ -3147,7 +3198,7 @@ const CentralAdminDashboard = () => {
                                 </button>
                                 <button
                                     className="cad-btn-primary"
-                                    onClick={() => { setShowHospitalForm(!showHospitalForm); setShowHospitalAdminForm(false); setEditHospital(null); setHospitalForm({ name: '', slug: '', customDomain: '', address: '', city: '', state: '', phone: '', email: '', website: '', departments: [] }); }}
+                                    onClick={() => { setShowHospitalForm(!showHospitalForm); setShowHospitalAdminForm(false); setEditHospital(null); setHospitalForm({ name: '', slug: '', customDomain: '', address: '', city: '', state: '', phone: '', email: '', website: '', departments: [], whiteLabelEnabled: false, brandingSchema: { appName: '', logoUrl: '', customDomain: '', themeColors: { primary: '#14b8a6', secondary: '#0a2647', background: '#ffffff' } }, enterpriseLimits: { totalLogins: '', maxDoctors: '', maxStaff: '' } }); }}
                                 >
                                     {showHospitalForm 
                                         ? 'Cancel' 
@@ -3179,9 +3230,9 @@ const CentralAdminDashboard = () => {
                                         <>
                                             <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Unlimited Hospital Admins</div>
                                             <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Multi-Branch Management</div>
-                                            <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Unlimited Doctor Accounts</div>
+                                            <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Custom Doctor Login Quota</div>
                                             <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Dedicated Account Manager</div>
-                                            <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Unlimited Staff Accounts</div>
+                                            <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Custom Staff Login Quota</div>
                                             <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Priority Support</div>
                                             <div className="cad-feature-item"><span className="cad-check-blue">✓</span> Unlimited Branch Locations</div>
                                             <div className="cad-feature-item"><span className="cad-check-blue">✓</span> SLA Support</div>
@@ -3602,8 +3653,125 @@ const CentralAdminDashboard = () => {
                                                 )}
                                             </div>
 
+                                            {/* Login & Role Quota Allocation — STRICTLY for Enterprise Plan */}
+                                            {isEnterpriseHospitalForm && (() => {
+                                                const lim = hospitalForm.enterpriseLimits || {};
+                                                const totalVal = lim.totalLogins === '' || lim.totalLogins === undefined || lim.totalLogins === null ? NaN : Number(lim.totalLogins);
+                                                const docVal = lim.maxDoctors === '' || lim.maxDoctors === undefined || lim.maxDoctors === null ? NaN : Number(lim.maxDoctors);
+                                                const staffVal = lim.maxStaff === '' || lim.maxStaff === undefined || lim.maxStaff === null ? NaN : Number(lim.maxStaff);
+                                                const allEntered = !Number.isNaN(totalVal) && !Number.isNaN(docVal) && !Number.isNaN(staffVal);
+                                                const allocatedSum = (Number.isNaN(docVal) ? 0 : docVal) + (Number.isNaN(staffVal) ? 0 : staffVal);
+                                                const quotaCheck = validateEnterpriseFormLimits(lim);
+                                                const activeUsage = editHospital?.enterpriseUsage;
+                                                const belowActiveWarn = Boolean(
+                                                    activeUsage && (
+                                                        (!Number.isNaN(docVal) && docVal < activeUsage.currentDoctors) ||
+                                                        (!Number.isNaN(staffVal) && staffVal < activeUsage.currentStaff) ||
+                                                        (!Number.isNaN(totalVal) && totalVal < activeUsage.currentTotalLogins)
+                                                    )
+                                                );
+
+                                                return (
+                                                    <div style={{ marginTop: '20px', padding: '20px', background: '#f0fdf4', borderRadius: '12px', border: '1.5px solid #86efac', marginBottom: '20px' }}>
+                                                        <div style={{ marginBottom: '14px' }}>
+                                                            <h3 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#065f46', margin: 0 }}>
+                                                                🔐 Login &amp; Role Quota Allocation <span className="cad-ch-req">*</span>
+                                                            </h3>
+                                                            <p style={{ fontSize: '0.84rem', color: '#047857', margin: '4px 0 0 0' }}>
+                                                                Specify exact Enterprise login limits for this hospital (Max Doctors + Max Staff ≤ Total Logins).
+                                                            </p>
+                                                        </div>
+
+                                                        <div className="cad-ch-row-3col">
+                                                            <div className="cad-ch-field-group">
+                                                                <label className="cad-ch-label">Total Logins / Roles <span className="cad-ch-req">*</span></label>
+                                                                <input
+                                                                    type="number"
+                                                                    min={1}
+                                                                    step={1}
+                                                                    className="cad-ch-input"
+                                                                    placeholder="e.g. 60"
+                                                                    value={lim.totalLogins ?? ''}
+                                                                    onChange={e => setHospitalForm({
+                                                                        ...hospitalForm,
+                                                                        enterpriseLimits: { ...lim, totalLogins: e.target.value === '' ? '' : e.target.value }
+                                                                    })}
+                                                                    required
+                                                                />
+                                                            </div>
+                                                            <div className="cad-ch-field-group">
+                                                                <label className="cad-ch-label">Max Doctors <span className="cad-ch-req">*</span></label>
+                                                                <input
+                                                                    type="number"
+                                                                    min={0}
+                                                                    step={1}
+                                                                    className="cad-ch-input"
+                                                                    placeholder="e.g. 20"
+                                                                    value={lim.maxDoctors ?? ''}
+                                                                    onChange={e => setHospitalForm({
+                                                                        ...hospitalForm,
+                                                                        enterpriseLimits: { ...lim, maxDoctors: e.target.value === '' ? '' : e.target.value }
+                                                                    })}
+                                                                    required
+                                                                />
+                                                            </div>
+                                                            <div className="cad-ch-field-group">
+                                                                <label className="cad-ch-label">Max Staff <span className="cad-ch-req">*</span></label>
+                                                                <input
+                                                                    type="number"
+                                                                    min={0}
+                                                                    step={1}
+                                                                    className="cad-ch-input"
+                                                                    placeholder="e.g. 40"
+                                                                    value={lim.maxStaff ?? ''}
+                                                                    onChange={e => setHospitalForm({
+                                                                        ...hospitalForm,
+                                                                        enterpriseLimits: { ...lim, maxStaff: e.target.value === '' ? '' : e.target.value }
+                                                                    })}
+                                                                    required
+                                                                />
+                                                            </div>
+                                                        </div>
+
+                                                        <div style={{
+                                                            marginTop: '12px',
+                                                            padding: '10px 14px',
+                                                            borderRadius: '8px',
+                                                            fontSize: '0.84rem',
+                                                            fontWeight: 600,
+                                                            background: allEntered && !quotaCheck.valid ? '#fef2f2' : '#ffffff',
+                                                            border: `1px solid ${allEntered && !quotaCheck.valid ? '#fca5a5' : '#bbf7d0'}`,
+                                                            color: allEntered && !quotaCheck.valid ? '#b91c1c' : '#065f46'
+                                                        }}>
+                                                            {allEntered ? (
+                                                                quotaCheck.valid
+                                                                    ? `Allocated: ${docVal} Doctors + ${staffVal} Staff = ${allocatedSum} / ${totalVal} Total Logins${totalVal - allocatedSum > 0 ? ` (${totalVal - allocatedSum} unallocated)` : ''}`
+                                                                    : `⚠️ ${quotaCheck.message}`
+                                                            ) : (
+                                                                'Enter Total Logins, Max Doctors, and Max Staff to validate allocation.'
+                                                            )}
+                                                        </div>
+
+                                                        {belowActiveWarn && (
+                                                            <div style={{
+                                                                marginTop: '8px',
+                                                                padding: '10px 14px',
+                                                                borderRadius: '8px',
+                                                                fontSize: '0.82rem',
+                                                                fontWeight: 600,
+                                                                background: '#fffbeb',
+                                                                border: '1px solid #fcd34d',
+                                                                color: '#92400e'
+                                                            }}>
+                                                                ⚠️ Warning: This hospital currently has {activeUsage.currentTotalLogins} active logins ({activeUsage.currentDoctors} Doctors, {activeUsage.currentStaff} Staff). Setting a lower quota will immediately block new account creation until usage drops below the new limit.
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })()}
+
                                             {/* Submit Button */}
-                                            <button type="submit" disabled={savingHospital} className="cad-ch-submit-btn">
+                                            <button type="submit" disabled={savingHospital || (isEnterpriseHospitalForm && !validateEnterpriseFormLimits(hospitalForm.enterpriseLimits).valid)} className="cad-ch-submit-btn">
                                                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                                                     <path d="M18 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Z" />
                                                     <path d="M9 10h6" />
@@ -3913,10 +4081,27 @@ const CentralAdminDashboard = () => {
                                                                 </div>
                                                             </div>
 
-                                                            <div className="cad-hospital-meta-list">
-                                                                {h.city && <span>📍 {h.city}{h.state ? `, ${h.state}` : ''}</span>}
-                                                                {h.phone && <span>📞 {h.phone}</span>}
-                                                                {h.email && <span>✉️ {h.email}</span>}
+                                                                <div className="cad-hospital-meta-list">
+                                                                    {h.city && <span>📍 {h.city}{h.state ? `, ${h.state}` : ''}</span>}
+                                                                    {h.phone && <span>📞 {h.phone}</span>}
+                                                                    {h.email && <span>✉️ {h.email}</span>}
+                                                                    {(!h.subscriptionPlan || h.subscriptionPlan === 'enterprise' || h.subscriptionPlan === 'none') && h.enterpriseLimits?.totalLogins != null && (
+                                                                        <span style={{
+                                                                            display: 'inline-flex',
+                                                                            alignItems: 'center',
+                                                                            gap: '6px',
+                                                                            padding: '4px 10px',
+                                                                            borderRadius: '8px',
+                                                                            background: '#ecfdf5',
+                                                                            border: '1px solid #a7f3d0',
+                                                                            color: '#065f46',
+                                                                            fontSize: '12px',
+                                                                            fontWeight: 700,
+                                                                            width: 'fit-content'
+                                                                        }}>
+                                                                            🔑 Logins: {h.enterpriseUsage?.currentTotalLogins ?? 0} / {h.enterpriseLimits.totalLogins} (Doctors: {h.enterpriseUsage?.currentDoctors ?? 0}/{h.enterpriseLimits.maxDoctors} | Staff: {h.enterpriseUsage?.currentStaff ?? 0}/{h.enterpriseLimits.maxStaff})
+                                                                        </span>
+                                                                    )}
 
                                                                 <div className="cad-domain-badge-wrap" onClick={e => e.stopPropagation()}>
                                                                     {h.slug && (

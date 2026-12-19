@@ -12,6 +12,7 @@ const Hospital = require('../models/hospital.model');
 const { verifyAdminOrSuperAdmin } = require('../middleware/auth.middleware');
 const bcrypt = require('bcryptjs');
 const { sendStaffWelcomeEmail } = require('../services/email.service');
+const { checkEnterpriseQuotaForCreate } = require('../utils/enterpriseQuota');
 
 /**
  * Returns hospitalId filter for queries.
@@ -70,9 +71,9 @@ router.post('/doctors', verifyAdminOrSuperAdmin, async (req, res) => {
     // Check if email already exists in this hospital
     const targetHospitalId = getHospitalId(req);
 
-    // Free Doctor OPD Plan validation: max 1 doctor
+    // Free Doctor OPD Plan & Enterprise Plan quota validation
     if (targetHospitalId) {
-      const hospitalDoc = await Hospital.findById(targetHospitalId).select('subscriptionPlan tier').lean();
+      const hospitalDoc = await Hospital.findById(targetHospitalId).select('clinicType subscriptionPlan tier enterpriseLimits').lean();
       if (hospitalDoc && hospitalDoc.subscriptionPlan === 'free_doctor_opd') {
         const activeDoctorCount = await Doctor.countDocuments({
           hospitalId: targetHospitalId,
@@ -82,6 +83,14 @@ router.post('/doctors', verifyAdminOrSuperAdmin, async (req, res) => {
           return res.status(403).json({
             success: false,
             message: 'Doctor quota reached. The Free Doctor OPD Plan allows a maximum of 1 doctor account. Please upgrade your subscription to add more doctors.'
+          });
+        }
+      } else if (hospitalDoc) {
+        const enterpriseCheck = await checkEnterpriseQuotaForCreate({ hospitalDoc, accountType: 'doctor' });
+        if (!enterpriseCheck.allowed) {
+          return res.status(enterpriseCheck.status || 403).json({
+            success: false,
+            message: enterpriseCheck.message
           });
         }
       }
@@ -426,14 +435,22 @@ router.post('/labs', verifyAdminOrSuperAdmin, async (req, res) => {
     // Check if email already exists in User collection for this hospital
     const targetHospitalId = getHospitalId(req);
 
-    // Free Doctor OPD Plan validation: max staff 0
+    // Free Doctor OPD Plan & Enterprise Plan quota validation
     if (targetHospitalId) {
-      const hospitalDoc = await Hospital.findById(targetHospitalId).select('subscriptionPlan tier').lean();
+      const hospitalDoc = await Hospital.findById(targetHospitalId).select('clinicType subscriptionPlan tier enterpriseLimits').lean();
       if (hospitalDoc && hospitalDoc.subscriptionPlan === 'free_doctor_opd') {
         return res.status(403).json({
           success: false,
           message: 'Staff creation (Lab) is not allowed on the Free Doctor OPD Plan. The doctor operates the OPD independently. Please upgrade your subscription to add staff.'
         });
+      } else if (hospitalDoc) {
+        const enterpriseCheck = await checkEnterpriseQuotaForCreate({ hospitalDoc, accountType: 'staff' });
+        if (!enterpriseCheck.allowed) {
+          return res.status(enterpriseCheck.status || 403).json({
+            success: false,
+            message: enterpriseCheck.message
+          });
+        }
       }
     }
     const checkUserQuery = { email: email.toLowerCase() };
@@ -599,14 +616,22 @@ router.post('/pharmacies', verifyAdminOrSuperAdmin, async (req, res) => {
     // Check if email already exists in User collection for this hospital
     const targetHospitalId = getHospitalId(req);
 
-    // Free Doctor OPD Plan validation: max staff 0
+    // Free Doctor OPD Plan & Enterprise Plan quota validation
     if (targetHospitalId) {
-      const hospitalDoc = await Hospital.findById(targetHospitalId).select('subscriptionPlan tier').lean();
+      const hospitalDoc = await Hospital.findById(targetHospitalId).select('clinicType subscriptionPlan tier enterpriseLimits').lean();
       if (hospitalDoc && hospitalDoc.subscriptionPlan === 'free_doctor_opd') {
         return res.status(403).json({
           success: false,
           message: 'Staff creation (Pharmacy) is not allowed on the Free Doctor OPD Plan. The doctor operates the OPD independently. Please upgrade your subscription to add staff.'
         });
+      } else if (hospitalDoc) {
+        const enterpriseCheck = await checkEnterpriseQuotaForCreate({ hospitalDoc, accountType: 'staff' });
+        if (!enterpriseCheck.allowed) {
+          return res.status(enterpriseCheck.status || 403).json({
+            success: false,
+            message: enterpriseCheck.message
+          });
+        }
       }
     }
     const checkUserQuery = { email: email.toLowerCase() };
@@ -771,14 +796,22 @@ router.post('/receptions', verifyAdminOrSuperAdmin, async (req, res) => {
     // Check if email already exists in User collection for this hospital
     const targetHospitalId = getHospitalId(req);
 
-    // Free Doctor OPD Plan validation: max receptionists 0
+    // Free Doctor OPD Plan & Enterprise Plan quota validation
     if (targetHospitalId) {
-      const hospitalDoc = await Hospital.findById(targetHospitalId).select('subscriptionPlan tier').lean();
+      const hospitalDoc = await Hospital.findById(targetHospitalId).select('clinicType subscriptionPlan tier enterpriseLimits').lean();
       if (hospitalDoc && hospitalDoc.subscriptionPlan === 'free_doctor_opd') {
         return res.status(403).json({
           success: false,
           message: 'Receptionist creation is not allowed on the Free Doctor OPD Plan. The doctor operates the OPD independently. Please upgrade your subscription to add receptionists.'
         });
+      } else if (hospitalDoc) {
+        const enterpriseCheck = await checkEnterpriseQuotaForCreate({ hospitalDoc, accountType: 'staff' });
+        if (!enterpriseCheck.allowed) {
+          return res.status(enterpriseCheck.status || 403).json({
+            success: false,
+            message: enterpriseCheck.message
+          });
+        }
       }
     }
     const checkUserQuery = { email: email.toLowerCase() };

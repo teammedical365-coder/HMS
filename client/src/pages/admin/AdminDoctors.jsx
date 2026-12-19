@@ -32,19 +32,20 @@ const AdminDoctors = () => {
     const [loadingDoctorDetails, setLoadingDoctorDetails] = useState(false);
     const [viewDoctorError, setViewDoctorError] = useState('');
 
-    useEffect(() => {
-        const fetchHospital = async () => {
-            try {
-                const res = await hospitalAPI.getMyHospital();
-                if (res.success && res.hospital) {
-                    setHospital(res.hospital);
-                }
-            } catch (err) {
-                console.error('Error fetching hospital:', err);
+    const refreshHospital = async () => {
+        try {
+            const res = await hospitalAPI.getMyHospital();
+            if (res.success && res.hospital) {
+                setHospital(res.hospital);
             }
-        };
+        } catch (err) {
+            console.error('Error fetching hospital:', err);
+        }
+    };
+
+    useEffect(() => {
         if (user?.role === 'hospitaladmin') {
-            fetchHospital();
+            refreshHospital();
         }
     }, [user]);
 
@@ -237,6 +238,7 @@ const AdminDoctors = () => {
                     toast.success('Doctor profile created successfully!');
                     resetForm();
                     dispatch(fetchAdminDoctors());
+                    refreshHospital();
                 } else {
                     toast.error(result.payload || 'Failed to create doctor');
                 }
@@ -313,6 +315,7 @@ const AdminDoctors = () => {
         await dispatch(deleteDoctor(id));
         toast.success('Doctor deleted successfully');
         dispatch(fetchAdminDoctors());
+        refreshHospital();
     };
 
     const resetForm = () => {
@@ -338,12 +341,34 @@ const AdminDoctors = () => {
         });
     }, [doctors, searchQuery, selectedDeptFilter]);
 
-    // Quota details
+    // Quota details (Enterprise custom quota vs legacy subscription plan limits)
+    const isEnterpriseWithQuota = Boolean(
+        hospital &&
+        hospital.clinicType !== 'clinic' &&
+        (!hospital.subscriptionPlan || hospital.subscriptionPlan === 'enterprise' || hospital.subscriptionPlan === 'none') &&
+        hospital.enterpriseLimits?.maxDoctors != null
+    );
     const quotaLimits = hospital ? getSubscriptionLimits(hospital.subscriptionPlan) : { maxDoctors: 15 };
-    const maxDocs = quotaLimits?.maxDoctors || 15;
-    const docCount = doctors.length;
-    const remainingDocs = Math.max(0, maxDocs - docCount);
-    const isQuotaReached = hospital && (hospital.subscriptionPlan === 'clinic_basic' || hospital.subscriptionPlan === 'multi_speciality_starter') && docCount >= maxDocs;
+    const maxDocs = isEnterpriseWithQuota ? hospital.enterpriseLimits.maxDoctors : (quotaLimits?.maxDoctors || 15);
+    const docCount = isEnterpriseWithQuota ? (hospital.enterpriseUsage?.currentDoctors ?? doctors.length) : doctors.length;
+    const totalLoginsLimit = isEnterpriseWithQuota ? hospital.enterpriseLimits?.totalLogins : null;
+    const totalLoginsUsed = isEnterpriseWithQuota ? (hospital.enterpriseUsage?.currentTotalLogins ?? docCount) : docCount;
+    const enterpriseTotalReached = Boolean(isEnterpriseWithQuota && totalLoginsLimit != null && totalLoginsUsed >= totalLoginsLimit);
+    const enterpriseDocReached = Boolean(isEnterpriseWithQuota && docCount >= maxDocs);
+    const remainingDocs = isEnterpriseWithQuota
+        ? Math.min(
+            Math.max(0, maxDocs - docCount),
+            totalLoginsLimit != null ? Math.max(0, totalLoginsLimit - totalLoginsUsed) : Math.max(0, maxDocs - docCount)
+        )
+        : Math.max(0, maxDocs - docCount);
+    const isQuotaReached = isEnterpriseWithQuota
+        ? (enterpriseDocReached || enterpriseTotalReached)
+        : Boolean(hospital && (hospital.subscriptionPlan === 'clinic_basic' || hospital.subscriptionPlan === 'multi_speciality_starter') && docCount >= maxDocs);
+    const quotaWarningMessage = enterpriseDocReached
+        ? `Enterprise plan doctor login limit reached (${docCount}/${maxDocs}). Contact Super Admin to increase your quota.`
+        : enterpriseTotalReached
+            ? `Enterprise plan total login limit reached (${totalLoginsUsed}/${totalLoginsLimit}).`
+            : '';
 
     return (
         <div className="ad-page-container">
@@ -422,11 +447,18 @@ const AdminDoctors = () => {
                         }}
                         className={`ad-toggle-btn ${showForm ? 'btn-cancel' : ''}`}
                         disabled={isQuotaReached && !showForm}
+                        title={isQuotaReached ? (quotaWarningMessage || 'Doctor quota reached') : ''}
                     >
                         {showForm ? 'Cancel' : '+ Add Doctor'}
                     </button>
                 </div>
             </div>
+
+            {isEnterpriseWithQuota && isQuotaReached && (
+                <div style={{ margin: '0 0 18px 0', padding: '12px 16px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', color: '#b91c1c', fontSize: '13.5px', fontWeight: 600 }}>
+                    ⚠️ {quotaWarningMessage}
+                </div>
+            )}
 
             {/* ==================== 2. ADD NEW DOCTOR FORM CARD (MATCHING SCREENSHOT) ==================== */}
             {showForm && (

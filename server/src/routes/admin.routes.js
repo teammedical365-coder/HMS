@@ -19,6 +19,12 @@ const { JWT_SECRET } = require('../config/jwt');
 const validatePassword = require('../utils/validatePassword');
 const SUBSCRIPTION_PLANS = require('../utils/subscriptionPlans');
 const { sendStaffWelcomeEmail } = require('../services/email.service');
+const {
+    isDoctorRoleName,
+    hasConfiguredEnterpriseQuota,
+    getEnterpriseLoginUsage,
+    checkEnterpriseQuotaForCreate,
+} = require('../utils/enterpriseQuota');
 
 // ==========================================
 // HELPERS
@@ -708,7 +714,7 @@ router.post('/users', verifyAdminOrSuperAdmin, async (req, res) => {
 
         // Validate clinic vs hospital role mapping
         if (assignedHospitalId && !isPatientRole) {
-            const hospitalDoc = await Hospital.findById(assignedHospitalId).select('clinicType subscriptionPlan tier');
+            const hospitalDoc = await Hospital.findById(assignedHospitalId).select('clinicType subscriptionPlan tier enterpriseLimits');
             if (hospitalDoc) {
                 const isClinic = hospitalDoc.clinicType === 'clinic';
                 const assignedRoleNameLower = (roleDoc.name || '').toLowerCase();
@@ -813,6 +819,20 @@ router.post('/users', verifyAdminOrSuperAdmin, async (req, res) => {
                                 success: false,
                                 message: 'Hospital users cannot be assigned the "Clinic Doctor" role.'
                             });
+                        }
+
+                        // Enterprise Plan custom login/role quota enforcement (excludes hospitaladmin/centraladmin/superadmin)
+                        if (!['centraladmin', 'superadmin', 'hospitaladmin'].includes(assignedRoleNameLower)) {
+                            const enterpriseCheck = await checkEnterpriseQuotaForCreate({
+                                hospitalDoc,
+                                accountType: isActualDoctor ? 'doctor' : 'staff'
+                            });
+                            if (!enterpriseCheck.allowed) {
+                                return res.status(enterpriseCheck.status || 403).json({
+                                    success: false,
+                                    message: enterpriseCheck.message
+                                });
+                            }
                         }
                     }
                 }
@@ -1040,6 +1060,49 @@ router.put('/users/:userId', verifyAdminOrSuperAdmin, async (req, res) => {
             if (isDoctorRole && !isCentral) {
                 return res.status(403).json({ success: false, message: 'Doctor roles cannot be assigned from Staff Management' });
             }
+
+            // Enforce Enterprise Plan quota when changing an active user into a doctor/staff bucket
+            if (user.hospitalId && user.isActive !== false && !['patient', 'user', 'centraladmin', 'superadmin', 'hospitaladmin'].includes(targetRoleNameLower)) {
+                const hospitalDoc = await Hospital.findById(user.hospitalId).select('clinicType subscriptionPlan enterpriseLimits').lean();
+                if (hospitalDoc && hasConfiguredEnterpriseQuota(hospitalDoc)) {
+                    let prevRoleName = '';
+                    if (mongoose.Types.ObjectId.isValid(user.role)) {
+                        const prevRoleDoc = await Role.findById(user.role).select('name').lean();
+                        prevRoleName = (prevRoleDoc?.name || '').toLowerCase().trim();
+                    } else if (typeof user.role === 'string') {
+                        prevRoleName = user.role.toLowerCase().trim();
+                    }
+                    const prevBucket = (!prevRoleName || ['patient', 'user', 'centraladmin', 'superadmin', 'hospitaladmin'].includes(prevRoleName))
+                        ? null
+                        : (isDoctorRoleName(prevRoleName) ? 'doctor' : 'staff');
+                    const nextBucket = isDoctorRoleName(targetRoleNameLower) ? 'doctor' : 'staff';
+
+                    if (prevBucket !== nextBucket) {
+                        if (prevBucket === null) {
+                            const enterpriseCheck = await checkEnterpriseQuotaForCreate({ hospitalDoc, accountType: nextBucket });
+                            if (!enterpriseCheck.allowed) {
+                                return res.status(enterpriseCheck.status || 403).json({ success: false, message: enterpriseCheck.message });
+                            }
+                        } else {
+                            const usage = await getEnterpriseLoginUsage(user.hospitalId);
+                            const limits = hospitalDoc.enterpriseLimits || {};
+                            if (nextBucket === 'doctor' && Number.isFinite(limits.maxDoctors) && usage.currentDoctors >= limits.maxDoctors) {
+                                return res.status(403).json({
+                                    success: false,
+                                    message: `Enterprise plan doctor login limit reached (${usage.currentDoctors}/${limits.maxDoctors}). Contact Super Admin to increase your quota.`
+                                });
+                            }
+                            if (nextBucket === 'staff' && Number.isFinite(limits.maxStaff) && usage.currentStaff >= limits.maxStaff) {
+                                return res.status(403).json({
+                                    success: false,
+                                    message: `Enterprise plan staff login limit reached (${usage.currentStaff}/${limits.maxStaff}). Contact Super Admin to increase your quota.`
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             user.role = roleDoc._id;
         }
 

@@ -225,6 +225,13 @@ const hospitalSchema = new mongoose.Schema({
     // Global subscription plan (for new backend quotas)
     subscriptionPlan: { type: String, enum: ['multi_speciality_starter', 'clinic_basic', 'enterprise', 'starter', 'free_doctor_opd', 'none'], default: 'none' },
 
+    // Custom Enterprise Plan login/role quota (strictly for Enterprise plan hospitals)
+    enterpriseLimits: {
+        totalLogins: { type: Number, default: null, min: 1 },
+        maxDoctors:  { type: Number, default: null, min: 0 },
+        maxStaff:    { type: Number, default: null, min: 0 },
+    },
+
     // Permanent unique Hospital Code (e.g. "APL", "APL1", "FOR") — never auto-regenerated once set
     hospitalCode: { type: String, uppercase: true, trim: true, unique: true, sparse: true },
 
