@@ -31,6 +31,9 @@ const verifyAdmissionAccess = async (req, res, next) => {
                 perms.includes('ipd_orders_manage') ||
                 perms.includes('ipd_view') ||
                 perms.includes('appointment_manage') ||
+                perms.includes('ot:workflow') ||
+                perms.includes('ot:manage') ||
+                perms.includes('ot_manage') ||
                 perms.includes('*')) {
                 await requireTenant(req, res, next);
             } else {

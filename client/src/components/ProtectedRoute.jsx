@@ -1,9 +1,10 @@
 import React from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../store/hooks';
+import { getUserPermissionsList, hasAnyOtPermission, getDefaultOtLandingPath } from '../utils/otAccess';
 
 const getRoleDashboardPath = (user) => {
-  if (user?.dashboardPath) return user.dashboardPath;
+  if (user?.dashboardPath && user.dashboardPath !== '/') return user.dashboardPath;
   const role = (user?.role || '').toLowerCase().replace(/\s+/g, '');
   if (['nurse', 'staffnurse', 'headnurse'].includes(role)) {
     return '/nurse/dashboard';
@@ -41,11 +42,14 @@ const getRoleDashboardPath = (user) => {
   if (role === 'centraladmin' || role === 'superadmin') {
     return '/supremeadmin';
   }
+  if (hasAnyOtPermission(user)) {
+    return getDefaultOtLandingPath(user);
+  }
   return '/my-dashboard';
 };
 
 const ProtectedRoute = ({ children, requiredPermissions = [], allowedRoles = [] }) => {
-  const { user, isAuthenticated, token } = useAuth();
+  const { user, token } = useAuth();
 
   // If no token and permissions are required, redirect to login
   if (!token && (requiredPermissions.length > 0 || allowedRoles.length > 0)) {
@@ -54,7 +58,7 @@ const ProtectedRoute = ({ children, requiredPermissions = [], allowedRoles = [] 
 
   // If user is authenticated, check permissions
   if (token && user) {
-    const userPermissions = user.permissions || [];
+    const userPermissions = getUserPermissionsList(user);
     const userRole = user.role || '';
 
     // Admin-level roles — always allowed for admin routes

@@ -110,6 +110,19 @@ const AdminRoles = () => {
             ]
         },
         {
+            category: "OT MANAGEMENT",
+            items: [
+                { key: 'ot:view', label: 'View OT Dashboard, Rooms & Schedules' },
+                { key: 'ot:surgery_plan', label: 'Create & View Planned Surgery Requests' },
+                { key: 'ot:schedule', label: 'Schedule, Reschedule & Assign OT Team / Anesthesia' },
+                { key: 'ot:cancel', label: 'Cancel Planned or Scheduled Surgeries' },
+                { key: 'ot:workflow', label: 'Manage Pre-Op, In-OT & Post-Op Workflow' },
+                { key: 'ot:rooms_manage', label: 'Configure & Manage OT Rooms' },
+                { key: 'ot:reports_view', label: 'View OT Reports & Utilization Analytics' },
+                { key: 'ot:manage', label: 'Full OT Module Management' }
+            ]
+        },
+        {
             category: "ABDM HIU",
             items: [
                 { key: 'abdm_hiu_view', label: 'View ABDM HIU Dashboard & Consents' },
@@ -148,7 +161,14 @@ const AdminRoles = () => {
         admin_view_stats: { label: 'Admin Dashboard', path: '/admin' },
         finance_view: { label: 'Finance & Accounting', path: '/accountant/dashboard' },
         billing_view: { label: 'Patient Billing', path: '/cashier/billing' },
-        billing_manage: { label: 'Patient Billing', path: '/cashier/billing' }
+        billing_manage: { label: 'Patient Billing', path: '/cashier/billing' },
+        'ot:view': { label: 'OT Dashboard', path: '/ot/dashboard' },
+        'ot:surgery_plan': { label: 'Planned Surgeries', path: '/ot/planned' },
+        'ot:schedule': { label: 'OT Schedule', path: '/ot/schedule' },
+        'ot:workflow': { label: 'In-OT Workflow', path: '/ot/in-progress' },
+        'ot:rooms_manage': { label: 'OT Rooms', path: '/ot/rooms/manage' },
+        'ot:reports_view': { label: 'OT Reports', path: '/ot/reports' },
+        'ot:manage': { label: 'OT Dashboard', path: '/ot/dashboard' }
     };
 
     const getAutoNavLinks = (permissions) => {

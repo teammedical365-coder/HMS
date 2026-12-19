@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { FiBox, FiClock, FiActivity, FiCheckCircle, FiAlertTriangle } from 'react-icons/fi';
 import { otAPI } from '../../utils/api';
 import { useAuth } from '../../store/hooks';
+import { hasAnyOtPermission, OT_ROOMS_MANAGE_PERMISSIONS } from '../../utils/otAccess';
 import socket from '../../utils/socket';
 import OTHeader from './OTHeader';
 import { SurgeryDetailsModal } from './OTModals';
@@ -11,6 +12,8 @@ const OTRoomsPage = () => {
     const { user } = useAuth();
     const roleClean = String(user?.role || '').toLowerCase().replace(/\s+/g, '');
     const isHospitalAdmin = ['hospitaladmin', 'centraladmin', 'superadmin', 'admin'].includes(roleClean);
+    const canManageRooms = isHospitalAdmin || hasAnyOtPermission(user, OT_ROOMS_MANAGE_PERMISSIONS);
+    const manageRoomsPath = isHospitalAdmin ? '/hospitaladmin?tab=otrooms' : '/ot/rooms/manage';
 
     const [rooms, setRooms] = useState([]);
     const [summary, setSummary] = useState({ available: 0, inOt: 0, delayed: 0, scheduled: 0, maintenance: 0, total: 0 });
@@ -164,12 +167,12 @@ const OTRoomsPage = () => {
                     ))}
                 </div>
 
-                {isHospitalAdmin && (
+                {canManageRooms && (
                     <Link
-                        to="/hospitaladmin?tab=otrooms"
+                        to={manageRoomsPath}
                         style={{ padding: '8px 14px', background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '0.82rem', fontWeight: 700, textDecoration: 'none' }}
                     >
-                        Manage OT Rooms in Hospital Admin →
+                        {isHospitalAdmin ? 'Manage OT Rooms in Hospital Admin →' : 'Configure OT Rooms →'}
                     </Link>
                 )}
             </div>
@@ -183,15 +186,15 @@ const OTRoomsPage = () => {
                     </h3>
                     <p style={{ margin: '0 0 16px', fontSize: '0.9rem', color: '#94a3b8' }}>
                         {rooms.length === 0
-                            ? 'OT Rooms are added and managed exclusively by Hospital Admin under Hospital Admin → OT Rooms.'
+                            ? 'OT Rooms must be added by Hospital Admin or an authorized OT Room Manager.'
                             : 'Try changing your filter or search query.'}
                     </p>
-                    {rooms.length === 0 && isHospitalAdmin && (
+                    {rooms.length === 0 && canManageRooms && (
                         <Link
-                            to="/hospitaladmin?tab=otrooms"
+                            to={manageRoomsPath}
                             style={{ padding: '10px 20px', background: '#7c3aed', color: '#fff', borderRadius: '10px', fontSize: '0.9rem', fontWeight: 700, textDecoration: 'none', display: 'inline-block' }}
                         >
-                            Open Hospital Admin → OT Rooms
+                            {isHospitalAdmin ? 'Open Hospital Admin → OT Rooms' : 'Open OT Room Configuration'}
                         </Link>
                     )}
                 </div>

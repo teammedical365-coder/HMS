@@ -2,6 +2,16 @@ import React, { useState, useEffect, useRef, useMemo, memo } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, useAppDispatch } from '../../store/hooks';
 import { canAccessM3HiuStaffRoute, safeReadStorageJson } from '../../utils/abdmAccess';
+import {
+    OT_PLANNED_ACCESS_PERMISSIONS,
+    OT_SCHEDULE_ACCESS_PERMISSIONS,
+    OT_ROOMS_ACCESS_PERMISSIONS,
+    OT_ROOMS_MANAGE_PERMISSIONS,
+    OT_WORKFLOW_ACCESS_PERMISSIONS,
+    OT_REPORTS_ACCESS_PERMISSIONS,
+    hasAnyOtPermission,
+    hasExplicitOtPermission,
+} from '../../utils/otAccess';
 import { logout } from '../../store/slices/authSlice';
 import { useBranding } from '../../context/BrandingContext';
 import { prefetchRoute } from '../../utils/prefetch';
@@ -29,20 +39,27 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
     const isCentralAdmin = (roleCleanGlobal === 'centraladmin' || roleCleanGlobal === 'superadmin');
     const isFreeDoctorOpd = (effectiveUser?.subscriptionPlan === 'free_doctor_opd');
     const canAccessHiuMenu = canAccessM3HiuStaffRoute(effectiveUser);
+    const hasCustomOtAccess = hasExplicitOtPermission(effectiveUser);
     
     // Memoized Categorized Menus with prefetch hooks
     const menuItems = useMemo(() => {
         const isOTRoute = location.pathname.startsWith('/ot') || location.pathname === '/ot-dashboard';
         const roleClean = role.replace(/[\s_-]+/g, '');
+        const isBuiltInOtOrAdminRole = ['otmanager', 'otstaff', 'hospitaladmin', 'centraladmin', 'superadmin', 'doctor', 'clinicdoctor', 'resident', 'residentdoctor'].includes(roleClean);
+        const isStandardNonOtBuiltInRole = isCentralAdmin || ['hospitaladmin', 'clinicadmin', 'hospitaladministrator', 'clinicadministrator', 'patient', 'accountant', 'cashier', 'billing', 'reception', 'receptionist', 'frontdesk', 'nurse', 'staffnurse', 'headnurse'].includes(roleClean) || roleClean.includes('pharmac') || roleClean.includes('lab') || roleClean.includes('pathologist') || roleClean.includes('phlebotomist') || roleClean.includes('assistant') || roleClean.includes('doctor');
 
-        if (roleClean === 'otmanager' || roleClean === 'otstaff' || (isOTRoute && (role === 'hospitaladmin' || role === 'centraladmin' || role === 'superadmin' || role === 'doctor'))) {
-            return [
-                { label: 'OT Dashboard', path: '/ot/dashboard', icon: <FiHome />, prefetchKey: 'ot_dash', prefetchFn: () => import('../../pages/ot/OTDashboard') },
-                { label: 'Planned Surgeries', path: '/ot/planned', icon: <FiClock />, prefetchKey: 'ot_planned', prefetchFn: () => import('../../pages/ot/OTPlannedSurgeries') },
-                { label: 'OT Schedule', path: '/ot/schedule', icon: <FiCalendar />, prefetchKey: 'ot_sched', prefetchFn: () => import('../../pages/ot/OTSchedulePage') },
-                { label: 'OT Rooms', path: '/ot/rooms', icon: <FiBox />, prefetchKey: 'ot_rooms', prefetchFn: () => import('../../pages/ot/OTRoomsPage') },
-                { label: 'OT Reports', path: '/ot/reports', icon: <FiFileText />, prefetchKey: 'ot_reports', prefetchFn: () => import('../../pages/ot/OTReportsPage') }
+        if (roleClean === 'otmanager' || roleClean === 'otstaff' || (isOTRoute && (role === 'hospitaladmin' || role === 'centraladmin' || role === 'superadmin' || role === 'doctor' || hasCustomOtAccess)) || (!isStandardNonOtBuiltInRole && hasCustomOtAccess)) {
+            const canSeeAllOtNav = isBuiltInOtOrAdminRole || hasAnyOtPermission(effectiveUser, ['ot:view', 'ot:manage', 'ot_manage']);
+            const otNav = [
+                { label: 'OT Dashboard', path: '/ot/dashboard', icon: <FiHome />, prefetchKey: 'ot_dash', prefetchFn: () => import('../../pages/ot/OTDashboard'), show: true },
+                { label: 'Planned Surgeries', path: '/ot/planned', icon: <FiClock />, prefetchKey: 'ot_planned', prefetchFn: () => import('../../pages/ot/OTPlannedSurgeries'), show: canSeeAllOtNav || hasAnyOtPermission(effectiveUser, OT_PLANNED_ACCESS_PERMISSIONS) },
+                { label: 'OT Schedule', path: '/ot/schedule', icon: <FiCalendar />, prefetchKey: 'ot_sched', prefetchFn: () => import('../../pages/ot/OTSchedulePage'), show: canSeeAllOtNav || hasAnyOtPermission(effectiveUser, OT_SCHEDULE_ACCESS_PERMISSIONS) },
+                { label: 'In-OT Workflow', path: '/ot/in-progress', icon: <FiActivity />, prefetchKey: 'ot_inprog', prefetchFn: () => import('../../pages/ot/OTInProgressPage'), show: !canSeeAllOtNav && hasAnyOtPermission(effectiveUser, OT_WORKFLOW_ACCESS_PERMISSIONS) },
+                { label: 'OT Rooms', path: '/ot/rooms', icon: <FiBox />, prefetchKey: 'ot_rooms', prefetchFn: () => import('../../pages/ot/OTRoomsPage'), show: canSeeAllOtNav || hasAnyOtPermission(effectiveUser, OT_ROOMS_ACCESS_PERMISSIONS) },
+                { label: 'Manage OT Rooms', path: '/ot/rooms/manage', icon: <FiSettings />, prefetchKey: 'ot_rooms_mgr', prefetchFn: () => import('../../pages/hospitaladmin/OTRoomManagement'), show: !isCentralAdmin && roleClean !== 'hospitaladmin' && hasAnyOtPermission(effectiveUser, OT_ROOMS_MANAGE_PERMISSIONS) },
+                { label: 'OT Reports', path: '/ot/reports', icon: <FiFileText />, prefetchKey: 'ot_reports', prefetchFn: () => import('../../pages/ot/OTReportsPage'), show: canSeeAllOtNav || hasAnyOtPermission(effectiveUser, OT_REPORTS_ACCESS_PERMISSIONS) }
             ];
+            return otNav.filter((item) => item.show).map(({ show: _show, ...item }) => item);
         }
 
         const isLabRoute = location.pathname.startsWith('/lab');
@@ -212,11 +229,14 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
         const fallbackNav = [
             { label: 'My Dashboard', path: '/my-dashboard', icon: <FiHome />, prefetchKey: 'my_dash', prefetchFn: () => import('../../pages/RoleDashboard') },
         ];
+        if (hasCustomOtAccess) {
+            fallbackNav.push({ label: 'OT Command Center', path: '/ot/dashboard', icon: <FiScissors />, prefetchKey: 'ot_dash', prefetchFn: () => import('../../pages/ot/OTDashboard') });
+        }
         if (canAccessHiuMenu) {
             fallbackNav.push({ label: 'ABDM → HIU / Health Information', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
         }
         return fallbackNav;
-    }, [role, isCentralAdmin, location.pathname, user?.clinicType, user?.subscriptionPlan, user?._roleData?.permissions, canAccessHiuMenu]);
+    }, [role, isCentralAdmin, location.pathname, user?.clinicType, user?.subscriptionPlan, user?._roleData?.permissions, canAccessHiuMenu, hasCustomOtAccess, effectiveUser]);
 
     const isPathActive = (itemPath) => {
         const currentPath = location.pathname;
@@ -537,6 +557,7 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
         if (pathname === '/ot/planned') return 'Planned Surgeries';
         if (pathname === '/ot/schedule') return 'OT Surgery Schedule';
         if (pathname === '/ot/rooms') return 'OT Rooms Live Suite Board';
+        if (pathname === '/ot/rooms/manage') return 'OT Room Configuration';
         if (pathname === '/ot/pre-op') return 'Pre-Op Clearance';
         if (pathname === '/ot/in-progress' || pathname === '/ot/in-ot') return 'In-OT Surgeries';
         if (pathname === '/ot/post-op') return 'Post-Op Recovery';

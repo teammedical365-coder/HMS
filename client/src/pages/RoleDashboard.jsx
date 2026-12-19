@@ -9,10 +9,12 @@ import './RoleDashboard.css';
 import './hospitaladmin/HospitalAdminDashboard.css';
 import { FiSearch, FiCalendar, FiUsers, FiActivity, FiTrash2, FiEdit2, FiLayers } from 'react-icons/fi';
 import { safeReadStorageJson } from '../utils/abdmAccess';
+import { hasExplicitOtPermission, getDefaultOtLandingPath } from '../utils/otAccess';
 
 // Icon mapping — maps common path keywords to emojis
 const getIconForPath = (path, label) => {
     const text = `${path} ${label}`.toLowerCase();
+    if (text.includes('/ot') || text.includes('surgery') || text.includes('surgeries') || text.includes('operation theatre')) return '🏥';
     if (text.includes('patient')) return '🩺';
     if (text.includes('doctor')) return '👨‍⚕️';
     if (text.includes('appointment')) return '📅';
@@ -135,8 +137,10 @@ const RoleDashboard = () => {
             navigate('/cashier/billing', { replace: true });
         } else if (cleanRole === 'patient') {
             navigate('/patient/dashboard', { replace: true });
+        } else if (hasExplicitOtPermission(user) && (!Array.isArray(user.navLinks) || user.navLinks.length === 0)) {
+            navigate(getDefaultOtLandingPath(user), { replace: true });
         }
-    }, [isReception, roleName, navigate]);
+    }, [isReception, roleName, navigate, user]);
 
     const fetchRecentPatients = async () => {
         setLoadingPatients(true);

@@ -7,6 +7,17 @@ import DashboardLayout from '../components/layouts/DashboardLayout';
 import ProtectedRoute from '../components/ProtectedRoute';
 import M3HiuRouteGuard from '../components/abdm/m3/M3HiuRouteGuard';
 import { safeReadStorageJson } from '../utils/abdmAccess';
+import {
+    OT_DASHBOARD_ACCESS_PERMISSIONS,
+    OT_PLANNED_ACCESS_PERMISSIONS,
+    OT_SCHEDULE_ACCESS_PERMISSIONS,
+    OT_ROOMS_ACCESS_PERMISSIONS,
+    OT_ROOMS_MANAGE_PERMISSIONS,
+    OT_WORKFLOW_ACCESS_PERMISSIONS,
+    OT_REPORTS_ACCESS_PERMISSIONS,
+    hasExplicitOtPermission,
+    getDefaultOtLandingPath,
+} from '../utils/otAccess';
 import LabProtectedRoute from '../components/lab/LabProtectedRoute';
 import PatientProtectedRoute from '../components/PatientProtectedRoute';
 import RouteLoadingFallback from '../components/common/RouteLoadingFallback';
@@ -160,6 +171,7 @@ const OTPostOpPage = lazy(() => import('../pages/ot/OTPostOpPage'));
 const OTCompletedPage = lazy(() => import('../pages/ot/OTCompletedPage'));
 const OTSurgeonsPage = lazy(() => import('../pages/ot/OTSurgeonsPage'));
 const OTReportsPage = lazy(() => import('../pages/ot/OTReportsPage'));
+const OTRoomManagement = lazy(() => import('../pages/hospitaladmin/OTRoomManagement'));
 
 // Accountant / Finance Pages
 const AccountantDashboard = lazy(() => import('../pages/accountant/AccountantDashboard'));
@@ -224,6 +236,16 @@ const SmartDashboardRedirector = () => {
     if (roleStr.includes('lab accountant')) return <Navigate to="/lab/billing" replace />;
     if (roleStr.includes('lab manager')) return <Navigate to="/lab/manager" replace />;
     if (roleStr.includes('lab admin') || roleStr === 'lab') return <Navigate to="/lab/dashboard" replace />;
+
+    const builtInLandingRoles = ['hospitaladmin', 'centraladmin', 'superadmin', 'doctor', 'clinic doctor', 'clinicdoctor', 'reception', 'receptionist', 'patient'];
+    if (!builtInLandingRoles.includes(roleStr)) {
+        if (u.dashboardPath && u.dashboardPath !== '/') {
+            return <Navigate to={u.dashboardPath} replace />;
+        }
+        if (hasExplicitOtPermission(u) && (!Array.isArray(u.navLinks) || u.navLinks.length === 0)) {
+            return <Navigate to={getDefaultOtLandingPath(u)} replace />;
+        }
+    }
 
     if (subdomain && !RESERVED_SUBDOMAINS.includes(subdomain)) {
         if (u.subscriptionPlan === 'starter' && roleStr === 'hospitaladmin') {
@@ -691,18 +713,19 @@ const MainRoutes = () => {
                                 <Route path="pharmacy/departments" element={<ProtectedRoute requiredPermissions={['pharmacy_view', 'pharmacy_manage']}><PharmacyDepartments /></ProtectedRoute>} />
 
                                 {/* OT Management Multi-Page System */}
-                                <Route path="ot-dashboard" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTDashboard /></ProtectedRoute>} />
-                                <Route path="ot/dashboard" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTDashboard /></ProtectedRoute>} />
-                                <Route path="ot/planned" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTPlannedSurgeries /></ProtectedRoute>} />
-                                <Route path="ot/schedule" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTSchedulePage /></ProtectedRoute>} />
-                                <Route path="ot/rooms" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTRoomsPage /></ProtectedRoute>} />
-                                <Route path="ot/pre-op" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTPreOpPage /></ProtectedRoute>} />
-                                <Route path="ot/in-progress" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTInProgressPage /></ProtectedRoute>} />
-                                <Route path="ot/in-ot" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTInProgressPage /></ProtectedRoute>} />
-                                <Route path="ot/post-op" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTPostOpPage /></ProtectedRoute>} />
-                                <Route path="ot/completed" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTCompletedPage /></ProtectedRoute>} />
-                                <Route path="ot/surgeons" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTSurgeonsPage /></ProtectedRoute>} />
-                                <Route path="ot/reports" element={<ProtectedRoute allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTReportsPage /></ProtectedRoute>} />
+                                <Route path="ot-dashboard" element={<ProtectedRoute requiredPermissions={OT_DASHBOARD_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTDashboard /></ProtectedRoute>} />
+                                <Route path="ot/dashboard" element={<ProtectedRoute requiredPermissions={OT_DASHBOARD_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTDashboard /></ProtectedRoute>} />
+                                <Route path="ot/planned" element={<ProtectedRoute requiredPermissions={OT_PLANNED_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTPlannedSurgeries /></ProtectedRoute>} />
+                                <Route path="ot/schedule" element={<ProtectedRoute requiredPermissions={OT_SCHEDULE_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTSchedulePage /></ProtectedRoute>} />
+                                <Route path="ot/rooms" element={<ProtectedRoute requiredPermissions={OT_ROOMS_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTRoomsPage /></ProtectedRoute>} />
+                                <Route path="ot/rooms/manage" element={<ProtectedRoute requiredPermissions={OT_ROOMS_MANAGE_PERMISSIONS} allowedRoles={['hospitaladmin', 'centraladmin', 'superadmin']}><OTRoomManagement /></ProtectedRoute>} />
+                                <Route path="ot/pre-op" element={<ProtectedRoute requiredPermissions={OT_WORKFLOW_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTPreOpPage /></ProtectedRoute>} />
+                                <Route path="ot/in-progress" element={<ProtectedRoute requiredPermissions={OT_WORKFLOW_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTInProgressPage /></ProtectedRoute>} />
+                                <Route path="ot/in-ot" element={<ProtectedRoute requiredPermissions={OT_WORKFLOW_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTInProgressPage /></ProtectedRoute>} />
+                                <Route path="ot/post-op" element={<ProtectedRoute requiredPermissions={OT_WORKFLOW_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTPostOpPage /></ProtectedRoute>} />
+                                <Route path="ot/completed" element={<ProtectedRoute requiredPermissions={OT_WORKFLOW_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTCompletedPage /></ProtectedRoute>} />
+                                <Route path="ot/surgeons" element={<ProtectedRoute requiredPermissions={OT_DASHBOARD_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTSurgeonsPage /></ProtectedRoute>} />
+                                <Route path="ot/reports" element={<ProtectedRoute requiredPermissions={OT_REPORTS_ACCESS_PERMISSIONS} allowedRoles={['hospitaladmin', 'otmanager', 'otstaff', 'doctor', 'centraladmin', 'superadmin']}><OTReportsPage /></ProtectedRoute>} />
 
                                 {/* Reception Pages */}
                                 <Route path="reception/dashboard" element={<ProtectedRoute requiredPermissions={['appointment_manage']}><ReceptionDashboard /></ProtectedRoute>} />

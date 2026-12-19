@@ -256,26 +256,54 @@ async function populateSurgeryPlans(plans, req) {
     return isArray ? populated : populated[0];
 }
 
-// Middleware for Admin / OT access
-const verifyAdminAccess = async (req, res, next) => {
+const OT_ALL_PERMISSIONS = [
+    'ot:view',
+    'ot:surgery_plan',
+    'ot:schedule',
+    'ot:cancel',
+    'ot:workflow',
+    'ot:rooms_manage',
+    'ot:reports_view',
+    'ot:manage',
+    'ot_manage',
+];
+
+const OT_STANDARD_ROLES = [
+    'hospitaladmin', 'centraladmin', 'superadmin', 'admin',
+    'otmanager', 'otstaff', 'nurse', 'staffnurse', 'headnurse',
+    'doctor', 'clinicdoctor', 'clinic doctor', 'surgeon', 'consultant',
+    'doctorassistant', 'assistant', 'physician', 'clinicalassistant',
+];
+
+const OT_ROOM_ADMIN_ROLES = ['hospitaladmin', 'centraladmin', 'superadmin', 'admin'];
+
+const hasOtPermission = (perms = [], requiredPerms = OT_ALL_PERMISSIONS) => {
+    if (!Array.isArray(perms) || perms.length === 0) return false;
+    if (perms.includes('*') || perms.includes('ot:manage') || perms.includes('ot_manage')) return true;
+    return requiredPerms.some((perm) => perms.includes(perm));
+};
+
+const createOtAccessMiddleware = ({
+    allowedRoles = OT_STANDARD_ROLES,
+    requiredPerms = OT_ALL_PERMISSIONS,
+    allowDoctorAccessPerm = true,
+    deniedMessage = 'Access denied',
+} = {}) => async (req, res, next) => {
     try {
         await verifyToken(req, res, async () => {
             const roleName = (req.user._roleData?.name || String(req.user.role || '')).toLowerCase().replace(/\s+/g, '');
             const perms = req.user._roleData?.permissions || [];
-            const allowed = [
-                'hospitaladmin', 'centraladmin', 'superadmin', 'admin',
-                'otmanager', 'otstaff', 'nurse', 'staffnurse', 'headnurse',
-                'doctor', 'clinicdoctor', 'clinic doctor', 'surgeon', 'consultant',
-                'doctorassistant', 'assistant', 'physician', 'clinicalassistant'
-            ];
-            if (allowed.includes(roleName) || perms.includes('ot_manage') || perms.includes('doctor_access') || perms.includes('*')) {
+            const hasRole = allowedRoles.includes(roleName);
+            const hasPerm = hasOtPermission(perms, requiredPerms) || (allowDoctorAccessPerm && perms.includes('doctor_access'));
+
+            if (hasRole || hasPerm) {
                 if (isPlatformAdminUser(req.user)) {
                     await require('../middleware/tenantMiddleware').resolveTenant(req, res, next);
                 } else {
                     await requireTenant(req, res, next);
                 }
             } else {
-                res.status(403).json({ success: false, message: 'Admin / OT access required for OT Dashboard' });
+                res.status(403).json({ success: false, message: deniedMessage });
             }
         });
     } catch (err) {
@@ -283,32 +311,35 @@ const verifyAdminAccess = async (req, res, next) => {
     }
 };
 
-// Middleware for Doctor or Admin access
-const verifyDoctorOrAdminAccess = async (req, res, next) => {
-    try {
-        await verifyToken(req, res, async () => {
-            const roleName = (req.user._roleData?.name || String(req.user.role || '')).toLowerCase().replace(/\s+/g, '');
-            const perms = req.user._roleData?.permissions || [];
-            const allowed = [
-                'hospitaladmin', 'centraladmin', 'superadmin', 'admin',
-                'otmanager', 'otstaff', 'nurse', 'staffnurse', 'headnurse',
-                'doctor', 'clinicdoctor', 'clinic doctor', 'surgeon', 'consultant',
-                'doctorassistant', 'assistant', 'physician', 'clinicalassistant'
-            ];
-            if (allowed.includes(roleName) || perms.includes('ot_manage') || perms.includes('doctor_access') || perms.includes('*')) {
-                if (isPlatformAdminUser(req.user)) {
-                    await require('../middleware/tenantMiddleware').resolveTenant(req, res, next);
-                } else {
-                    await requireTenant(req, res, next);
-                }
-            } else {
-                res.status(403).json({ success: false, message: 'Access denied' });
-            }
-        });
-    } catch (err) {
-        res.status(500).json({ success: false, message: 'Internal error' });
-    }
-};
+// Middleware for Admin / OT read access
+const verifyAdminAccess = createOtAccessMiddleware({
+    deniedMessage: 'Admin / OT access required for OT Dashboard',
+});
+
+// Middleware for Doctor, Admin, or OT read access
+const verifyDoctorOrAdminAccess = createOtAccessMiddleware({
+    deniedMessage: 'Access denied',
+});
+
+const verifyOtSurgeryPlanWriteAccess = createOtAccessMiddleware({
+    requiredPerms: ['ot:surgery_plan', 'ot:manage', 'ot_manage'],
+    deniedMessage: 'OT Surgery Plan creation permission required',
+});
+
+const verifyOtScheduleWriteAccess = createOtAccessMiddleware({
+    requiredPerms: ['ot:schedule', 'ot:manage', 'ot_manage'],
+    deniedMessage: 'OT Scheduling permission required',
+});
+
+const verifyOtCancelAccess = createOtAccessMiddleware({
+    requiredPerms: ['ot:cancel', 'ot:schedule', 'ot:manage', 'ot_manage'],
+    deniedMessage: 'OT Surgery Cancellation permission required',
+});
+
+const verifyOtWorkflowWriteAccess = createOtAccessMiddleware({
+    requiredPerms: ['ot:workflow', 'ot:manage', 'ot_manage'],
+    deniedMessage: 'OT Workflow management permission required',
+});
 
 // GET /api/ot/dashboard-stats
 router.get('/dashboard-stats', verifyAdminAccess, async (req, res) => {
@@ -405,27 +436,13 @@ router.get('/dashboard-stats', verifyAdminAccess, async (req, res) => {
 });
 
 
-// Middleware strictly for configuring OT Rooms (Hospital Admin / OT Manager / Central Admin)
-const verifyRoomManageAccess = async (req, res, next) => {
-    try {
-        await verifyToken(req, res, async () => {
-            const roleName = (req.user._roleData?.name || String(req.user.role || '')).toLowerCase().replace(/\s+/g, '');
-            const perms = req.user._roleData?.permissions || [];
-            const allowed = ['hospitaladmin', 'centraladmin', 'superadmin', 'admin'];
-            if (allowed.includes(roleName) || perms.includes('*')) {
-                if (isPlatformAdminUser(req.user)) {
-                    await require('../middleware/tenantMiddleware').resolveTenant(req, res, next);
-                } else {
-                    await requireTenant(req, res, next);
-                }
-            } else {
-                res.status(403).json({ success: false, message: 'Only Hospital Admin can add or configure OT Rooms' });
-            }
-        });
-    } catch (err) {
-        res.status(500).json({ success: false, message: 'Internal error' });
-    }
-};
+// Middleware strictly for configuring OT Rooms (Hospital Admin / Central Admin / custom roles with ot:rooms_manage or ot:manage)
+const verifyRoomManageAccess = createOtAccessMiddleware({
+    allowedRoles: OT_ROOM_ADMIN_ROLES,
+    requiredPerms: ['ot:rooms_manage', 'ot:manage', 'ot_manage'],
+    allowDoctorAccessPerm: false,
+    deniedMessage: 'OT Room configuration permission required',
+});
 
 // GET /api/ot/anesthesiologists — Eligible anesthesiology doctors/staff for the current hospital
 router.get('/anesthesiologists', verifyDoctorOrAdminAccess, async (req, res) => {
@@ -1234,7 +1251,7 @@ const generatePlanId = async (SurgeryPlan, hospitalId) => {
 };
 
 // POST /api/ot/surgery-plans — Create a new clinical surgery plan
-router.post('/surgery-plans', verifyDoctorOrAdminAccess, async (req, res) => {
+router.post('/surgery-plans', verifyOtSurgeryPlanWriteAccess, async (req, res) => {
     try {
         const { patientId, appointmentId, surgeonId, surgery, diagnosis, preferredDate, preferredTime, admissionRequired, admissionDate, preOpRequired, notes, referralId, referringDoctorId } = req.body;
         let hospitalId = req.hospitalId || req.user.hospitalId || req.user.tenantId;
@@ -2079,11 +2096,11 @@ const handleScheduleSurgery = async (req, res) => {
     }
 };
 
-router.post('/surgery-plans/:id/schedule', verifyDoctorOrAdminAccess, handleScheduleSurgery);
-router.put('/surgery-plans/:id/schedule', verifyDoctorOrAdminAccess, handleScheduleSurgery);
+router.post('/surgery-plans/:id/schedule', verifyOtScheduleWriteAccess, handleScheduleSurgery);
+router.put('/surgery-plans/:id/schedule', verifyOtScheduleWriteAccess, handleScheduleSurgery);
 
 // PUT /api/ot/surgery-plans/:id/cancel
-router.put('/surgery-plans/:id/cancel', verifyDoctorOrAdminAccess, async (req, res) => {
+router.put('/surgery-plans/:id/cancel', verifyOtCancelAccess, async (req, res) => {
     try {
         const { id } = req.params;
         const hospitalId = req.hospitalId || req.user?.hospitalId;
@@ -2142,7 +2159,7 @@ router.put('/surgery-plans/:id/cancel', verifyDoctorOrAdminAccess, async (req, r
 });
 
 // PUT /api/ot/surgery-plans/:id/workflow
-router.put('/surgery-plans/:id/workflow', verifyDoctorOrAdminAccess, async (req, res) => {
+router.put('/surgery-plans/:id/workflow', verifyOtWorkflowWriteAccess, async (req, res) => {
     try {
         const { id } = req.params;
         const { status } = req.body;
