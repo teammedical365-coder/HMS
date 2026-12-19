@@ -302,6 +302,46 @@ const CentralAdminDashboard = () => {
 
     const currentUser = JSON.parse(localStorage.getItem('user') || '{}');
     const location = useLocation();
+    const tabsScrollRef = useRef(null);
+    const [tabScrollState, setTabScrollState] = useState({ canScrollLeft: false, canScrollRight: false });
+
+    const updateTabScrollState = () => {
+        const el = tabsScrollRef.current;
+        if (!el) return;
+        const maxScroll = el.scrollWidth - el.clientWidth;
+        const canScrollLeft = el.scrollLeft > 4;
+        const canScrollRight = maxScroll > 4 && el.scrollLeft < maxScroll - 4;
+        setTabScrollState(prev =>
+            prev.canScrollLeft === canScrollLeft && prev.canScrollRight === canScrollRight
+                ? prev
+                : { canScrollLeft, canScrollRight }
+        );
+    };
+
+    const scrollTabs = (direction) => {
+        const el = tabsScrollRef.current;
+        if (!el) return;
+        el.scrollBy({ left: direction * 250, behavior: 'smooth' });
+    };
+
+    useEffect(() => {
+        const el = tabsScrollRef.current;
+        if (!el) return;
+        updateTabScrollState();
+        const handleResize = () => updateTabScrollState();
+        window.addEventListener('resize', handleResize);
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined') {
+            ro = new ResizeObserver(updateTabScrollState);
+            ro.observe(el);
+        }
+        const timer = setTimeout(updateTabScrollState, 120);
+        return () => {
+            window.removeEventListener('resize', handleResize);
+            if (ro) ro.disconnect();
+            clearTimeout(timer);
+        };
+    }, [selectedHospital, selectedClinic]);
 
     const getBaseHost = () => {
         let host = window.location.host;
@@ -3020,7 +3060,24 @@ const CentralAdminDashboard = () => {
 
                 {/* 2. Category / Plan Navigation Tabs */}
                 <div className="cad-tabs-nav-container">
-                    <div className="cad-tabs-scroll-wrapper">
+                    {tabScrollState.canScrollLeft && (
+                        <button
+                            type="button"
+                            className="cad-tabs-arrow-btn cad-tabs-arrow-left"
+                            onClick={() => scrollTabs(-1)}
+                            aria-label="Scroll tabs left"
+                            title="Scroll tabs left"
+                        >
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="15 18 9 12 15 6" />
+                            </svg>
+                        </button>
+                    )}
+                    <div
+                        ref={tabsScrollRef}
+                        className="cad-tabs-scroll-wrapper"
+                        onScroll={updateTabScrollState}
+                    >
                         {tabs.map((tab, tIdx) => {
                             const tabThemes = ['tab-theme-green', 'tab-theme-blue', 'tab-theme-indigo', 'tab-theme-pink', 'tab-theme-amber', 'tab-theme-teal', 'tab-theme-purple'];
                             return (
@@ -3035,6 +3092,19 @@ const CentralAdminDashboard = () => {
                             );
                         })}
                     </div>
+                    {tabScrollState.canScrollRight && (
+                        <button
+                            type="button"
+                            className="cad-tabs-arrow-btn cad-tabs-arrow-right"
+                            onClick={() => scrollTabs(1)}
+                            aria-label="Scroll tabs right"
+                            title="Scroll tabs right"
+                        >
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="9 18 15 12 9 6" />
+                            </svg>
+                        </button>
+                    )}
                 </div>
 
                 {/* ========== 3. HOSPITALS TAB (Enterprise, Multi-Speciality, Clinic Basic) ========== */}

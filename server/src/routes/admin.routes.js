@@ -271,33 +271,79 @@ router.put('/roles/:roleId', verifyAdminOrSuperAdmin, async (req, res) => {
     }
 });
 
-// Delete a Role
+// Delete a Role (supports both custom and System roles; protects caller's active role and unassigns users safely)
 router.delete('/roles/:roleId', verifyAdminOrSuperAdmin, async (req, res) => {
     try {
         const { roleId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(roleId)) {
+            return res.status(400).json({ success: false, message: 'Invalid role ID' });
+        }
+
         const roleDoc = await Role.findById(roleId);
         if (!roleDoc) return res.status(404).json({ success: false, message: 'Role not found' });
 
-        if (roleDoc.isSystemRole) {
-            return res.status(403).json({ success: false, message: 'Cannot delete system roles' });
-        }
+        const callerRoleNameNorm = (
+            typeof req.user?.role === 'string'
+                ? req.user.role
+                : (req.user?._roleData?.name || '')
+        ).toLowerCase().trim().replace(/[\s_-]+/g, '');
+        const isCentral = callerRoleNameNorm === 'centraladmin' || callerRoleNameNorm === 'superadmin';
 
-        const isCentral = req.user.role === 'centraladmin' || req.user.role === 'superadmin';
+        // Non-central (hospital) admins can only delete roles scoped to their own hospital
         if (!isCentral && (!req.user.hospitalId || !roleDoc.hospitalId || String(roleDoc.hospitalId) !== String(req.user.hospitalId))) {
             return res.status(403).json({ success: false, message: 'Cannot delete global or other-hospital roles' });
         }
 
-        const userCount = await User.countDocuments({ role: roleId });
-        if (userCount > 0) {
-            return res.status(400).json({
+        // Prevent accidental self-lockout by blocking deletion of the caller's own active role
+        const callerRoleId = req.user?._roleData?._id
+            ? String(req.user._roleData._id)
+            : (mongoose.Types.ObjectId.isValid(req.user?.role) ? String(req.user.role) : null);
+        const targetRoleNameNorm = String(roleDoc.name || '').toLowerCase().trim().replace(/[\s_-]+/g, '');
+
+        if (
+            (callerRoleId && callerRoleId === String(roleDoc._id)) ||
+            (isCentral && (targetRoleNameNorm === 'superadmin' || targetRoleNameNorm === 'centraladmin')) ||
+            (!isCentral && callerRoleNameNorm && callerRoleNameNorm === targetRoleNameNorm && roleDoc.hospitalId && String(roleDoc.hospitalId) === String(req.user.hospitalId))
+        ) {
+            return res.status(403).json({
                 success: false,
-                message: `Cannot delete role. ${userCount} user(s) still assigned to it.`
+                message: 'Cannot delete the role currently assigned to your own active account.'
             });
+        }
+
+        // Gracefully unassign any users currently referencing the deleted role so no orphan ObjectIds remain
+        const roleObjectId = new mongoose.Types.ObjectId(roleId);
+        const userFilter = {
+            $or: [
+                { role: roleObjectId },
+                { role: String(roleId) }
+            ]
+        };
+        const assignedUsers = await User.find(userFilter).select('_id').lean();
+        let unassignedCount = 0;
+
+        if (assignedUsers.length > 0) {
+            const updateResult = await User.updateMany(userFilter, { $set: { role: null } });
+            unassignedCount = updateResult.modifiedCount ?? assignedUsers.length;
+            for (const assignedUser of assignedUsers) {
+                invalidateAuthCache({ userId: assignedUser._id });
+            }
         }
 
         await Role.findByIdAndDelete(roleId);
         invalidateAuthCache({ roleId });
-        res.json({ success: true, message: 'Role deleted successfully' });
+
+        res.json({
+            success: true,
+            message: unassignedCount > 0
+                ? `Role "${roleDoc.name}" deleted. ${unassignedCount} assigned user(s) have been unassigned.`
+                : `Role "${roleDoc.name}" deleted successfully`,
+            data: {
+                deletedRoleId: roleId,
+                roleName: roleDoc.name,
+                unassignedUsers: unassignedCount
+            }
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: 'An internal error occurred' });
     }

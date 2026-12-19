@@ -1,8 +1,19 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { adminAPI } from '../../utils/api';
-import confirmToast, { toast } from '../../utils/confirmToast';
-import { FaPlus, FaFolder, FaTrash, FaPenToSquare, FaXmark, FaShieldHalved } from 'react-icons/fa6';
+import { toast } from '../../utils/confirmToast';
+import { FaPlus, FaFolder, FaTrash, FaPenToSquare, FaXmark, FaTriangleExclamation } from 'react-icons/fa6';
 import './AdminRoles.css';
+
+const normalizeRoleKey = (val) => String(val || '').toLowerCase().trim().replace(/[\s_-]+/g, '');
+
+const getLoggedInUser = () => {
+    try {
+        return JSON.parse(localStorage.getItem('user') || 'null');
+    } catch {
+        return null;
+    }
+};
 
 const AdminRoles = () => {
     const [roles, setRoles] = useState([]);
@@ -15,6 +26,8 @@ const AdminRoles = () => {
     });
     const [editingRoleId, setEditingRoleId] = useState(null);
     const [loading, setLoading] = useState(false);
+    const [roleToDelete, setRoleToDelete] = useState(null);
+    const [deletingRole, setDeletingRole] = useState(false);
 
     // Organized Permissions List
     const PERMISSIONS = [
@@ -154,10 +167,6 @@ const AdminRoles = () => {
         return links;
     };
 
-    useEffect(() => {
-        fetchRoles();
-    }, []);
-
     const fetchRoles = async () => {
         try {
             const res = await adminAPI.getRoles();
@@ -165,6 +174,55 @@ const AdminRoles = () => {
         } catch (err) {
             console.error("Error fetching roles", err);
         }
+    };
+
+    useEffect(() => {
+        let active = true;
+        adminAPI.getRoles()
+            .then((res) => {
+                if (active && res.success) setRoles(res.data);
+            })
+            .catch((err) => {
+                console.error("Error fetching roles", err);
+            });
+        return () => {
+            active = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!roleToDelete) return;
+        const prevOverflow = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+        const onKeyDown = (e) => {
+            if (e.key === 'Escape' && !deletingRole) {
+                setRoleToDelete(null);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => {
+            document.body.style.overflow = prevOverflow;
+            window.removeEventListener('keydown', onKeyDown);
+        };
+    }, [roleToDelete, deletingRole]);
+
+    const currentUser = getLoggedInUser();
+    const isCurrentUsersRole = (role) => {
+        if (!currentUser || !role) return false;
+        const userRoleId = currentUser.roleId ? String(currentUser.roleId) : null;
+        if (userRoleId && userRoleId === String(role._id)) return true;
+
+        const userRoleNorm = normalizeRoleKey(currentUser.role);
+        const targetRoleNorm = normalizeRoleKey(role.name);
+        if (!userRoleNorm || !targetRoleNorm) return false;
+
+        if (userRoleNorm === targetRoleNorm) {
+            if (userRoleNorm === 'superadmin' || userRoleNorm === 'centraladmin') return true;
+            if (currentUser.hospitalId && role.hospitalId && String(currentUser.hospitalId) === String(role.hospitalId)) {
+                return true;
+            }
+        }
+        return false;
     };
 
     const handlePermissionToggle = (key) => {
@@ -279,19 +337,32 @@ const AdminRoles = () => {
         }
     };
 
-    const handleDelete = async (id, roleName) => {
-        const confirmed = await confirmToast(
-            `Are you sure you want to permanently delete the role "${roleName}"?`,
-            { title: 'Delete Role', confirmText: 'Delete Role' }
-        );
-        if (!confirmed) return;
+    const handleDeleteClick = (role) => {
+        if (isCurrentUsersRole(role)) {
+            toast.error('Cannot delete the role currently assigned to your own active account.');
+            return;
+        }
+        setRoleToDelete(role);
+    };
+
+    const handleConfirmDelete = async () => {
+        if (!roleToDelete || deletingRole) return;
+        const target = roleToDelete;
+        setDeletingRole(true);
 
         try {
-            await adminAPI.deleteRole(id);
-            fetchRoles();
-            toast.success(`Role "${roleName}" deleted successfully!`);
+            const res = await adminAPI.deleteRole(target._id);
+            if (editingRoleId === target._id) {
+                resetForm();
+            }
+            setRoles(prev => prev.filter(r => r._id !== target._id));
+            setRoleToDelete(null);
+            await fetchRoles();
+            toast.success(res?.message || `Role "${target.name}" deleted successfully!`);
         } catch (err) {
             toast.error(err.response?.data?.message || 'Failed to delete role');
+        } finally {
+            setDeletingRole(false);
         }
     };
 
@@ -482,22 +553,24 @@ const AdminRoles = () => {
                                     className={`rpm-role-card ${isSelected ? 'highlight' : ''}`}
                                 >
                                     <div className="rpm-card-actions">
-                                        <span
+                                        <button
+                                            type="button"
                                             className="rpm-action-btn edit"
                                             onClick={() => handleEdit(role)}
                                             title="Edit Role"
+                                            aria-label={`Edit ${role.name}`}
                                         >
                                             <FaPenToSquare />
-                                        </span>
-                                        {!role.isSystemRole && (
-                                            <span
-                                                className="rpm-action-btn delete"
-                                                onClick={() => handleDelete(role._id, role.name)}
-                                                title="Delete Role"
-                                            >
-                                                <FaTrash />
-                                            </span>
-                                        )}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="rpm-action-btn delete"
+                                            onClick={() => handleDeleteClick(role)}
+                                            title={isCurrentUsersRole(role) ? 'Cannot delete your active role' : 'Delete Role'}
+                                            aria-label={`Delete ${role.name}`}
+                                        >
+                                            <FaTrash />
+                                        </button>
                                     </div>
 
                                     <div className="rpm-role-card-top">
@@ -537,6 +610,82 @@ const AdminRoles = () => {
                     </div>
                 </div>
             </div>
+
+            {roleToDelete && createPortal(
+                <div
+                    className="rpm-modal-overlay"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="rpm-delete-modal-title"
+                    onClick={() => !deletingRole && setRoleToDelete(null)}
+                >
+                    <div className="rpm-modal-card" onClick={(e) => e.stopPropagation()}>
+                        <button
+                            type="button"
+                            className="rpm-modal-close"
+                            onClick={() => !deletingRole && setRoleToDelete(null)}
+                            disabled={deletingRole}
+                            aria-label="Close confirmation dialog"
+                        >
+                            <FaXmark />
+                        </button>
+
+                        <div className="rpm-modal-header">
+                            <div className="rpm-modal-icon">
+                                <FaTrash />
+                            </div>
+                            <div className="rpm-modal-header-text">
+                                <h3 id="rpm-delete-modal-title" className="rpm-modal-title">
+                                    Delete Role
+                                </h3>
+                                <p className="rpm-modal-subtitle">
+                                    Are you sure you want to delete{' '}
+                                    <strong>&ldquo;{roleToDelete.name}&rdquo;</strong>
+                                    {roleToDelete.isSystemRole ? ' (System role)' : ''}?
+                                </p>
+                            </div>
+                        </div>
+
+                        {roleToDelete.userCount > 0 ? (
+                            <div className="rpm-modal-warning">
+                                <FaTriangleExclamation className="rpm-modal-warning-icon" />
+                                <div>
+                                    <strong>
+                                        {roleToDelete.userCount} user{roleToDelete.userCount !== 1 ? 's' : ''}
+                                    </strong>{' '}
+                                    currently assigned to this role. Deleting it will remove the role permanently and unassign those users until they are given a new role.
+                                </div>
+                            </div>
+                        ) : (
+                            <p className="rpm-modal-note">
+                                This action cannot be undone. Any navigation and permission rules for this role will be permanently removed.
+                            </p>
+                        )}
+
+                        <div className="rpm-modal-actions">
+                            <button
+                                type="button"
+                                className="rpm-modal-btn-cancel"
+                                onClick={() => setRoleToDelete(null)}
+                                disabled={deletingRole}
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                className="rpm-modal-btn-delete"
+                                onClick={handleConfirmDelete}
+                                disabled={deletingRole}
+                                autoFocus
+                            >
+                                <FaTrash style={{ fontSize: '12px' }} />
+                                {deletingRole ? 'Deleting...' : 'Delete Role'}
+                            </button>
+                        </div>
+                    </div>
+                </div>,
+                document.body
+            )}
         </div>
     );
 };

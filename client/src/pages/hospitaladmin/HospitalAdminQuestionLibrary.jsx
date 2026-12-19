@@ -583,7 +583,7 @@ const HospitalAdminQuestionLibrary = () => {
                             <span className="ql-question-type-badge">{getTypeLabel(item.type)}</span>
                             {item.parentQ && (
                                 <span className="ql-condition-badge">
-                                    <FaBolt /> {getUIText('onlyShownIf', currentLang).replace('{parentQ}', getTranslatedClinicalText(item.parentQ, currentLang)).replace('{condition}', item.condition)}
+                                    <FaBolt /> {getUIText('onlyShownIf', currentLang).replace('{parentQ}', getTranslatedClinicalText(item.parentQ, currentLang)).replace('{condition}', getTranslatedClinicalText(item.condition, currentLang))}
                                 </span>
                             )}
                         </div>
