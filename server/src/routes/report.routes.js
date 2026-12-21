@@ -274,7 +274,10 @@ function buildSummarySearchText(summary, reportBasedSuggestions = []) {
   if (Array.isArray(summary.AbnormalValues)) {
     summary.AbnormalValues.forEach((a) => {
       if (a && typeof a === 'object') {
-        lines.push(`${a.parameter || a.name || 'Parameter'}: ${a.value || ''} (${a.interpretation || ''})`.trim());
+        const valUnit = [a.value, a.unit].filter(Boolean).join(' ');
+        const refPart = a.referenceRange || a.refRange || a.interpretation || '';
+        const statusPart = a.status || a.severity || '';
+        lines.push(`${a.parameter || a.name || 'Parameter'}: ${valUnit} ${refPart ? `(Ref: ${refPart})` : ''} ${statusPart}`.replace(/\s+/g, ' ').trim());
       } else if (a) {
         lines.push(String(a));
       }

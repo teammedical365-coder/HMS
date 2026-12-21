@@ -214,12 +214,46 @@ class AIService {
         return rawSuggestions
             .filter(item => item && typeof item === 'object')
             .map(item => ({
-                finding: (item.finding || item.Finding || item.name || item.parameter || '').trim(),
-                suggestedStep: (item.suggestedStep || item.SuggestedNextStep || item.suggested_step || item.suggestion || item.nextStep || '').trim(),
-                why: (item.why || item.Why || item.reason || item.Reason || item.basedOn || item.BasedOn || '').trim()
+                finding: String(item.finding || item.Finding || item.name || item.Name || item.parameter || item.Parameter || '').trim(),
+                suggestedStep: String(item.suggestedStep || item.SuggestedStep || item.SuggestedNextStep || item.suggested_step || item.suggestion || item.Suggestion || item.nextStep || item.NextStep || '').trim(),
+                why: String(item.why || item.Why || item.reason || item.Reason || item.basedOn || item.BasedOn || '').trim()
             }))
             .filter(item => item.finding || item.suggestedStep)
-            .slice(0, 3);
+            .slice(0, 5);
+    }
+
+    _pickCaseInsensitiveField(obj, candidateKeys) {
+        if (!obj || typeof obj !== 'object') return undefined;
+        const lowerMap = new Map(Object.keys(obj).map(k => [k.toLowerCase(), obj[k]]));
+        for (const key of candidateKeys) {
+            if (obj[key] !== undefined && obj[key] !== null) return obj[key];
+            const found = lowerMap.get(key.toLowerCase());
+            if (found !== undefined && found !== null) return found;
+        }
+        return undefined;
+    }
+
+    _normalizeSummaryObject(parsed) {
+        if (!parsed || typeof parsed !== 'object') return parsed;
+        const overall = this._pickCaseInsensitiveField(parsed, ['OverallSummary', 'overallSummary', 'summary', 'clinicalSummary']);
+        const reportType = this._pickCaseInsensitiveField(parsed, ['ReportType', 'reportType', 'DocumentType', 'documentType']);
+        const contentType = this._pickCaseInsensitiveField(parsed, ['ContentType', 'contentType']);
+        const importantFindings = this._pickCaseInsensitiveField(parsed, ['ImportantFindings', 'importantFindings', 'KeyFindings', 'keyFindings', 'findings']);
+        const abnormalValues = this._pickCaseInsensitiveField(parsed, ['AbnormalValues', 'abnormalValues', 'AbnormalParameters', 'abnormalParameters', 'abnormalResults']);
+        const visibleObservations = this._pickCaseInsensitiveField(parsed, ['VisibleObservations', 'visibleObservations', 'observations']);
+        const notableFindings = this._pickCaseInsensitiveField(parsed, ['NotableFindings', 'notableFindings']);
+        const rawSuggestions = this._pickCaseInsensitiveField(parsed, ['ReportBasedSuggestions', 'reportBasedSuggestions', 'suggestions', 'ReportSuggestions', 'clinicalSuggestions']);
+
+        const normalized = { ...parsed };
+        if (contentType !== undefined) normalized.ContentType = contentType;
+        if (reportType !== undefined) normalized.ReportType = reportType;
+        if (overall !== undefined) normalized.OverallSummary = overall;
+        if (Array.isArray(importantFindings)) normalized.ImportantFindings = importantFindings;
+        if (Array.isArray(abnormalValues)) normalized.AbnormalValues = abnormalValues;
+        if (Array.isArray(visibleObservations)) normalized.VisibleObservations = visibleObservations;
+        if (Array.isArray(notableFindings)) normalized.NotableFindings = notableFindings;
+        normalized.ReportBasedSuggestions = this._sanitizeSuggestions(rawSuggestions || []);
+        return normalized;
     }
 
     /**
@@ -319,7 +353,7 @@ class AIService {
         const meaningfulExtracted = String(extractedText || '').replace(/<<<PAGE:\d+>>>/g, '').trim();
         const useTextFastPath = meaningfulExtracted.length >= 100 && mimeType === 'application/pdf';
 
-        const compressedText = useTextFastPath ? this.compressClinicalText(extractedText, 7500) : '';
+        const compressedText = useTextFastPath ? this.compressClinicalText(extractedText, 9500) : '';
         const prompt = useTextFastPath
             ? buildTextSummaryPrompt(compressedText, fileName, contentClass)
             : buildAnalysisPrompt(contentClass, mimeType);
@@ -328,9 +362,10 @@ class AIService {
 
         try {
             const summaryGenConfig = {
-                maxOutputTokens: 2000,
+                maxOutputTokens: 2400,
                 temperature: 0.2,
-                responseMimeType: 'application/json'
+                responseMimeType: 'application/json',
+                thinkingConfig: { thinkingBudget: 0 }
             };
             const { text, usage, finishReason } = useTextFastPath
                 ? await this._provider.generateText(prompt, undefined, summaryGenConfig)
@@ -352,23 +387,23 @@ class AIService {
             const { parsed, raw, recovered } = this._parseJsonResponse(text);
 
             if (parsed && typeof parsed === 'object') {
-                const rawSuggestions = parsed.ReportBasedSuggestions || parsed.reportBasedSuggestions || parsed.suggestions || parsed.ReportSuggestions || [];
-                const reportBasedSuggestions = this._sanitizeSuggestions(rawSuggestions);
+                const normalized = this._normalizeSummaryObject(parsed);
 
                 // Ensure nested OverallSummary never contains unparsed JSON text
-                if (typeof parsed.OverallSummary === 'string' && this._looksLikeJsonPayload(parsed.OverallSummary)) {
-                    const nested = this._parseJsonResponse(parsed.OverallSummary);
-                    if (nested.parsed && typeof nested.parsed.OverallSummary === 'string') {
-                        parsed.OverallSummary = nested.parsed.OverallSummary;
+                if (typeof normalized.OverallSummary === 'string' && this._looksLikeJsonPayload(normalized.OverallSummary)) {
+                    const nested = this._parseJsonResponse(normalized.OverallSummary);
+                    if (nested.parsed && typeof nested.parsed === 'object') {
+                        const innerNorm = this._normalizeSummaryObject(nested.parsed);
+                        Object.assign(normalized, innerNorm);
                     } else {
-                        parsed.OverallSummary = 'Clinical report analyzed. Review structured findings and abnormal parameters below.';
+                        normalized.OverallSummary = 'Clinical report analyzed. Review structured findings and abnormal parameters below.';
                     }
                 }
 
-                parsed.ReportBasedSuggestions = reportBasedSuggestions;
+                const reportBasedSuggestions = Array.isArray(normalized.ReportBasedSuggestions) ? normalized.ReportBasedSuggestions : [];
 
                 return {
-                    summary: parsed,
+                    summary: normalized,
                     reportBasedSuggestions,
                     usage: billingUsage,
                     truncated: Boolean(isMaxTokens || recovered),
@@ -501,10 +536,19 @@ class AIService {
      */
     async chatWithAssistant(messages, userContext = {}) {
         const trimmedMessages = this._trimChatMessages(messages, 6);
-        const systemPrompt = `You are Medical365 AI Assistant for clinicians. Give concise, factual Markdown answers grounded strictly in provided records (never fabricate values). When asked about management/treatment ("ilaj / management"), list 2-3 brief evidence-based options for the clinician's review. End management replies with: "Clinical decisions should be confirmed by the treating doctor."`;
+        const systemPrompt = `You are Medical365 AI Assistant, a knowledgeable clinical decision-support partner for doctors.
+Provide clear, well-structured, genuinely helpful responses in clean Markdown (use ## headings, organized bullet points, and concise comparison tables for numeric lab parameters when appropriate).
+- Explain abnormal findings, clinical patterns, and reference ranges thoroughly based strictly on the provided patient/report records (never fabricate lab values).
+- When asked about clinical management, differential workup, or treatment ("ilaj / management"), outline 2 to 4 clear, evidence-based clinical management considerations or further investigations for the treating physician to evaluate.
+- Keep language direct, medically accurate, and scannable without unnecessary filler.
+- End management/treatment responses with: "Final clinical decisions and diagnosis should be confirmed by the treating physician."`;
 
         try {
-            const { text, usage } = await this._provider.chatCompletion(systemPrompt, trimmedMessages, undefined, { maxOutputTokens: 550, temperature: 0.3 });
+            const { text, usage } = await this._provider.chatCompletion(systemPrompt, trimmedMessages, undefined, {
+                maxOutputTokens: 1800,
+                temperature: 0.3,
+                thinkingConfig: { thinkingBudget: 0 }
+            });
             const billingUsage = await this._processBilling('CLINICAL_CHAT', { ...usage, fallbackCharCount: (text || '').length }, userContext, { messageCount: trimmedMessages.length });
             return { reply: text, usage: billingUsage };
         } catch (err) {
@@ -518,10 +562,16 @@ class AIService {
      */
     async chatWithMedia(messages, mediaInputs, userContext = {}) {
         const trimmedMessages = this._trimChatMessages(messages, 6);
-        const systemPrompt = `You are Medical365 AI Assistant for clinicians. Give concise, factual Markdown answers strictly from visible report/image content (never fabricate). When asked about management, list 2-3 brief evidence-based clinical options for doctor review.`;
+        const systemPrompt = `You are Medical365 AI Assistant, a clinical decision-support partner for doctors.
+Provide clear, thorough, well-structured Markdown answers (headings, bullet points, and parameter tables where helpful) strictly grounded in the visible report/image content (never fabricate unseen values).
+When asked about clinical management or further workup, present 2 to 4 structured evidence-based considerations for physician review, noting that final clinical decisions remain with the treating doctor.`;
 
         try {
-            const { text, usage } = await this._provider.chatWithMedia(systemPrompt, trimmedMessages, mediaInputs, undefined, { maxOutputTokens: 550, temperature: 0.3 });
+            const { text, usage } = await this._provider.chatWithMedia(systemPrompt, trimmedMessages, mediaInputs, undefined, {
+                maxOutputTokens: 1800,
+                temperature: 0.3,
+                thinkingConfig: { thinkingBudget: 0 }
+            });
             const billingUsage = await this._processBilling('CLINICAL_CHAT_MEDIA', { ...usage, fallbackCharCount: (text || '').length }, userContext, {
                 messageCount: trimmedMessages.length,
                 mediaCount: mediaInputs ? mediaInputs.length : 0

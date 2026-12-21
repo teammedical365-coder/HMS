@@ -132,22 +132,60 @@ class GeminiProvider {
     }
 
     async _generateContentWithConfig(genAI, model, generationConfig, parts) {
-        const buildModelOpts = (cfg) => ({
-            model,
-            ...(cfg ? { generationConfig: cfg } : {})
-        });
-        try {
-            const generativeModel = genAI.getGenerativeModel(buildModelOpts(generationConfig));
+        const invoke = async (cfg) => {
+            const generativeModel = genAI.getGenerativeModel({
+                model,
+                ...(cfg ? { generationConfig: cfg } : {})
+            });
             return await generativeModel.generateContent(parts);
+        };
+
+        try {
+            return await invoke(generationConfig);
         } catch (err) {
             const msg = String(err?.message || '').toLowerCase();
-            if (
-                generationConfig?.responseMimeType &&
-                (err?.status === 400 || err?.statusCode === 400 || msg.includes('responsemimetype') || msg.includes('response_mime_type') || msg.includes('json'))
-            ) {
-                const { responseMimeType: _omitted, ...fallbackConfig } = generationConfig;
-                const fallbackModel = genAI.getGenerativeModel(buildModelOpts(fallbackConfig));
-                return await fallbackModel.generateContent(parts);
+            const isCfgRejected = err?.status === 400 || err?.statusCode === 400 || msg.includes('thinking') || msg.includes('responsemime') || msg.includes('response_mime_type');
+            if (isCfgRejected && generationConfig) {
+                const { thinkingConfig: _tc, ...withoutThinking } = generationConfig;
+                if (generationConfig.thinkingConfig) {
+                    try {
+                        return await invoke(withoutThinking);
+                    } catch (err2) {
+                        const msg2 = String(err2?.message || '').toLowerCase();
+                        if (withoutThinking.responseMimeType && (err2?.status === 400 || msg2.includes('json') || msg2.includes('mime'))) {
+                            const { responseMimeType: _rm, ...basicCfg } = withoutThinking;
+                            return await invoke(basicCfg);
+                        }
+                        throw err2;
+                    }
+                }
+                if (generationConfig.responseMimeType) {
+                    const { responseMimeType: _omitted, ...fallbackConfig } = generationConfig;
+                    return await invoke(fallbackConfig);
+                }
+            }
+            throw err;
+        }
+    }
+
+    async _sendChatWithConfig(genAI, model, systemPrompt, generationConfig, history, messagePayload) {
+        const invoke = async (cfg) => {
+            const generativeModel = genAI.getGenerativeModel({
+                model,
+                systemInstruction: systemPrompt,
+                ...(cfg ? { generationConfig: cfg } : {})
+            });
+            const chat = generativeModel.startChat({ history });
+            return await chat.sendMessage(messagePayload);
+        };
+
+        try {
+            return await invoke(generationConfig);
+        } catch (err) {
+            const msg = String(err?.message || '').toLowerCase();
+            if (generationConfig?.thinkingConfig && (err?.status === 400 || err?.statusCode === 400 || msg.includes('thinking'))) {
+                const { thinkingConfig: _tc, ...fallbackConfig } = generationConfig;
+                return await invoke(fallbackConfig);
             }
             throw err;
         }
@@ -241,7 +279,7 @@ class GeminiProvider {
     /**
      * Text-only prompt generation (used when compact extracted text replaces binary PDF/document).
      */
-    async generateText(prompt, modelName, generationConfig = { maxOutputTokens: 2000, temperature: 0.2 }) {
+    async generateText(prompt, modelName, generationConfig = { maxOutputTokens: 2400, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('generateText', async (genAI, model) => {
             return await this._generateContentWithConfig(genAI, model, generationConfig, [prompt]);
         }, modelName);
@@ -256,7 +294,7 @@ class GeminiProvider {
     /**
      * Analyze a single image/document with a text prompt.
      */
-    async analyzeImage(prompt, base64Image, mimeType, modelName, generationConfig = { maxOutputTokens: 2000, temperature: 0.2 }) {
+    async analyzeImage(prompt, base64Image, mimeType, modelName, generationConfig = { maxOutputTokens: 2400, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('analyzeImage', async (genAI, model) => {
             const imageParts = [{
                 inlineData: {
@@ -326,7 +364,7 @@ class GeminiProvider {
     /**
      * Compare two images/documents.
      */
-    async compareImages(prompt, img1Base64, mime1, img2Base64, mime2, modelName, generationConfig = { maxOutputTokens: 1800, temperature: 0.2 }) {
+    async compareImages(prompt, img1Base64, mime1, img2Base64, mime2, modelName, generationConfig = { maxOutputTokens: 2000, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('compareImages', async (genAI, model) => {
             const imageParts = [
                 { inlineData: { data: img1Base64, mimeType: mime1 || 'application/pdf' } },
@@ -372,38 +410,27 @@ class GeminiProvider {
     /**
      * Text-only chat completion.
      */
-    async chatCompletion(systemPrompt, messages, modelName, generationConfig = { maxOutputTokens: 550, temperature: 0.3 }) {
+    async chatCompletion(systemPrompt, messages, modelName, generationConfig = { maxOutputTokens: 1800, temperature: 0.3 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('chatCompletion', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({
-                model,
-                systemInstruction: systemPrompt,
-                ...(generationConfig ? { generationConfig } : {})
-            });
             const formattedHistory = this._formatHistory(messages);
-            const chat = generativeModel.startChat({ history: formattedHistory });
             const latestMsgObj = messages[messages.length - 1];
             const latestMessage = typeof latestMsgObj === 'string' ? latestMsgObj : (latestMsgObj.content || latestMsgObj.text || '');
-            return await chat.sendMessage(latestMessage);
+            return await this._sendChatWithConfig(genAI, model, systemPrompt, generationConfig, formattedHistory, latestMessage);
         }, modelName);
 
         return {
             text: result.response.text(),
-            usage: this._extractUsage(result, resolvedModel)
+            usage: this._extractUsage(result, resolvedModel),
+            finishReason: this._extractFinishReason(result)
         };
     }
 
     /**
      * Chat with media attachments.
      */
-    async chatWithMedia(systemPrompt, messages, mediaInputs, modelName, generationConfig = { maxOutputTokens: 550, temperature: 0.3 }) {
+    async chatWithMedia(systemPrompt, messages, mediaInputs, modelName, generationConfig = { maxOutputTokens: 1800, temperature: 0.3 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('chatWithMedia', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({
-                model,
-                systemInstruction: systemPrompt,
-                ...(generationConfig ? { generationConfig } : {})
-            });
             const formattedHistory = this._formatHistory(messages);
-            const chat = generativeModel.startChat({ history: formattedHistory });
             const latestMsgObj = messages[messages.length - 1];
             const latestText = typeof latestMsgObj === 'string' ? latestMsgObj : (latestMsgObj.content || latestMsgObj.text || '');
             const messageParts = [latestText];
@@ -419,12 +446,13 @@ class GeminiProvider {
                 });
             }
 
-            return await chat.sendMessage(messageParts);
+            return await this._sendChatWithConfig(genAI, model, systemPrompt, generationConfig, formattedHistory, messageParts);
         }, modelName);
 
         return {
             text: result.response.text(),
-            usage: this._extractUsage(result, resolvedModel)
+            usage: this._extractUsage(result, resolvedModel),
+            finishReason: this._extractFinishReason(result)
         };
     }
 }

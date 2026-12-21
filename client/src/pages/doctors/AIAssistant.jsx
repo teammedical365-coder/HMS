@@ -85,6 +85,17 @@ const tryParseJsonSafe = (text) => {
     }
 };
 
+const pickObjectField = (obj, candidateKeys) => {
+    if (!obj || typeof obj !== 'object') return undefined;
+    const lowerMap = new Map(Object.keys(obj).map(k => [k.toLowerCase(), obj[k]]));
+    for (const key of candidateKeys) {
+        if (obj[key] !== undefined && obj[key] !== null) return obj[key];
+        const lowerHit = lowerMap.get(key.toLowerCase());
+        if (lowerHit !== undefined && lowerHit !== null) return lowerHit;
+    }
+    return undefined;
+};
+
 const formatSummaryPayload = (rawSummary, fallbackSuggestions = []) => {
     let s = rawSummary;
     if (typeof s === 'string') {
@@ -115,33 +126,55 @@ const formatSummaryPayload = (rawSummary, fallbackSuggestions = []) => {
     }
 
     // Unwrap nested raw JSON if OverallSummary itself held a serialized JSON object
-    if (typeof s.OverallSummary === 'string' && stripJsonCodeFences(s.OverallSummary).startsWith('{')) {
-        const inner = tryParseJsonSafe(s.OverallSummary);
+    const rawOverallField = pickObjectField(s, ['OverallSummary', 'overallSummary', 'summary', 'clinicalSummary']);
+    if (typeof rawOverallField === 'string' && stripJsonCodeFences(rawOverallField).startsWith('{')) {
+        const inner = tryParseJsonSafe(rawOverallField);
         if (inner) {
             s = { ...s, ...inner };
-        } else {
-            s = { ...s, OverallSummary: '' };
         }
     }
 
+    const reportType = pickObjectField(s, ['ReportType', 'reportType', 'DocumentType', 'documentType']);
+    const overallSummary = pickObjectField(s, ['OverallSummary', 'overallSummary', 'summary', 'clinicalSummary']);
+    const importantFindings = pickObjectField(s, ['ImportantFindings', 'importantFindings', 'KeyFindings', 'keyFindings', 'findings']);
+    const abnormalValues = pickObjectField(s, ['AbnormalValues', 'abnormalValues', 'AbnormalParameters', 'abnormalParameters', 'abnormalResults']);
+    const visibleObservations = pickObjectField(s, ['VisibleObservations', 'visibleObservations', 'observations']);
+    const notableFindings = pickObjectField(s, ['NotableFindings', 'notableFindings']);
+    const rawObjSuggestions = pickObjectField(s, ['ReportBasedSuggestions', 'reportBasedSuggestions', 'suggestions', 'ReportSuggestions', 'clinicalSuggestions']);
+
     let formattedMd = '';
-    if (s.OverallSummary && !stripJsonCodeFences(s.OverallSummary).startsWith('{')) {
-        formattedMd += `${s.OverallSummary}\n\n`;
+    if (reportType && typeof reportType === 'string' && !/^unknown$/i.test(reportType.trim())) {
+        formattedMd += `**Report Type:** ${reportType.trim()}\n\n`;
     }
-    if (Array.isArray(s.ImportantFindings) && s.ImportantFindings.length > 0) {
-        formattedMd += `### Key Findings\n` + s.ImportantFindings.map(item => `- ${typeof item === 'string' ? item : JSON.stringify(item)}`).join('\n') + `\n\n`;
+    if (overallSummary && typeof overallSummary === 'string' && !stripJsonCodeFences(overallSummary).startsWith('{')) {
+        formattedMd += `${overallSummary.trim()}\n\n`;
     }
-    if (Array.isArray(s.AbnormalValues) && s.AbnormalValues.length > 0) {
-        formattedMd += `### Abnormal Parameters\n` + s.AbnormalValues.map(item => {
-            if (typeof item === 'string') return `- ${item}`;
-            return `- **${item.parameter || item.name || 'Value'}**: ${item.value || ''} (${item.status || item.severity || 'Abnormal'})`;
-        }).join('\n') + `\n\n`;
+    if (Array.isArray(importantFindings) && importantFindings.length > 0) {
+        formattedMd += `### Key Findings\n` + importantFindings.map(item => `- ${typeof item === 'string' ? item : (item?.finding || item?.description || JSON.stringify(item))}`).join('\n') + `\n\n`;
     }
-    if (Array.isArray(s.VisibleObservations) && s.VisibleObservations.length > 0) {
-        formattedMd += `### Observations\n` + s.VisibleObservations.map(item => `- ${item}`).join('\n') + `\n\n`;
+    if (Array.isArray(abnormalValues) && abnormalValues.length > 0) {
+        const hasStructuredObjects = abnormalValues.some(item => item && typeof item === 'object');
+        if (hasStructuredObjects) {
+            const tableRows = abnormalValues.map(item => {
+                if (typeof item === 'string') {
+                    return `| ${item.replace(/\|/g, '/')} | - | - | Abnormal |`;
+                }
+                const param = String(item.parameter || item.Parameter || item.name || item.Name || item.test || 'Parameter').replace(/\|/g, '/').trim();
+                const val = [item.value ?? item.Value ?? item.result ?? '', item.unit ?? item.Unit ?? ''].filter(Boolean).join(' ').replace(/\|/g, '/').trim() || '-';
+                const ref = String(item.referenceRange || item.ReferenceRange || item.refRange || item.normalRange || item.range || '-').replace(/\|/g, '/').trim();
+                const status = String(item.status || item.Status || item.severity || item.flag || 'Abnormal').replace(/\|/g, '/').trim();
+                return `| **${param}** | ${val} | ${ref} | ${status} |`;
+            });
+            formattedMd += `### Abnormal Parameters\n| Parameter | Value | Reference Range | Status |\n| --- | --- | --- | --- |\n${tableRows.join('\n')}\n\n`;
+        } else {
+            formattedMd += `### Abnormal Parameters\n` + abnormalValues.map(item => `- ${String(item)}`).join('\n') + `\n\n`;
+        }
     }
-    if ((!Array.isArray(s.ImportantFindings) || s.ImportantFindings.length === 0) && Array.isArray(s.NotableFindings) && s.NotableFindings.length > 0) {
-        formattedMd += `### Notable Findings\n` + s.NotableFindings.map(item => `- ${item}`).join('\n') + `\n\n`;
+    if (Array.isArray(visibleObservations) && visibleObservations.length > 0) {
+        formattedMd += `### Observations\n` + visibleObservations.map(item => `- ${typeof item === 'string' ? item : JSON.stringify(item)}`).join('\n') + `\n\n`;
+    }
+    if ((!Array.isArray(importantFindings) || importantFindings.length === 0) && Array.isArray(notableFindings) && notableFindings.length > 0) {
+        formattedMd += `### Notable Findings\n` + notableFindings.map(item => `- ${typeof item === 'string' ? item : JSON.stringify(item)}`).join('\n') + `\n\n`;
     }
 
     if (!formattedMd.trim()) {
@@ -150,14 +183,14 @@ const formatSummaryPayload = (rawSummary, fallbackSuggestions = []) => {
 
     const suggestionsSource = Array.isArray(fallbackSuggestions) && fallbackSuggestions.length > 0
         ? fallbackSuggestions
-        : (Array.isArray(s.ReportBasedSuggestions) ? s.ReportBasedSuggestions : []);
+        : (Array.isArray(rawObjSuggestions) ? rawObjSuggestions : []);
 
     const cleanSuggestions = suggestionsSource
         .filter(item => item && typeof item === 'object')
         .map(item => ({
-            finding: String(item.finding || item.Finding || item.name || '').trim(),
-            suggestedStep: String(item.suggestedStep || item.SuggestedNextStep || item.suggestion || '').trim(),
-            why: String(item.why || item.Why || item.reason || '').trim()
+            finding: String(item.finding || item.Finding || item.name || item.Name || item.parameter || '').trim(),
+            suggestedStep: String(item.suggestedStep || item.SuggestedStep || item.SuggestedNextStep || item.suggested_step || item.suggestion || item.nextStep || '').trim(),
+            why: String(item.why || item.Why || item.reason || item.Reason || item.basedOn || item.BasedOn || '').trim()
         }))
         .filter(item => item.finding || item.suggestedStep);
 
