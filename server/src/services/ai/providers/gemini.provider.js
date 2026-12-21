@@ -127,6 +127,32 @@ class GeminiProvider {
         };
     }
 
+    _extractFinishReason(result) {
+        return result?.response?.candidates?.[0]?.finishReason || null;
+    }
+
+    async _generateContentWithConfig(genAI, model, generationConfig, parts) {
+        const buildModelOpts = (cfg) => ({
+            model,
+            ...(cfg ? { generationConfig: cfg } : {})
+        });
+        try {
+            const generativeModel = genAI.getGenerativeModel(buildModelOpts(generationConfig));
+            return await generativeModel.generateContent(parts);
+        } catch (err) {
+            const msg = String(err?.message || '').toLowerCase();
+            if (
+                generationConfig?.responseMimeType &&
+                (err?.status === 400 || err?.statusCode === 400 || msg.includes('responsemimetype') || msg.includes('response_mime_type') || msg.includes('json'))
+            ) {
+                const { responseMimeType: _omitted, ...fallbackConfig } = generationConfig;
+                const fallbackModel = genAI.getGenerativeModel(buildModelOpts(fallbackConfig));
+                return await fallbackModel.generateContent(parts);
+            }
+            throw err;
+        }
+    }
+
     /**
      * Formats error to provide crystal-clear guidance to the user.
      */
@@ -215,42 +241,36 @@ class GeminiProvider {
     /**
      * Text-only prompt generation (used when compact extracted text replaces binary PDF/document).
      */
-    async generateText(prompt, modelName, generationConfig = { maxOutputTokens: 900, temperature: 0.2 }) {
+    async generateText(prompt, modelName, generationConfig = { maxOutputTokens: 2000, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('generateText', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({
-                model,
-                ...(generationConfig ? { generationConfig } : {})
-            });
-            return await generativeModel.generateContent([prompt]);
+            return await this._generateContentWithConfig(genAI, model, generationConfig, [prompt]);
         }, modelName);
 
         return {
             text: result.response.text(),
-            usage: this._extractUsage(result, resolvedModel)
+            usage: this._extractUsage(result, resolvedModel),
+            finishReason: this._extractFinishReason(result)
         };
     }
 
     /**
      * Analyze a single image/document with a text prompt.
      */
-    async analyzeImage(prompt, base64Image, mimeType, modelName, generationConfig = { maxOutputTokens: 900, temperature: 0.2 }) {
+    async analyzeImage(prompt, base64Image, mimeType, modelName, generationConfig = { maxOutputTokens: 2000, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('analyzeImage', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({
-                model,
-                ...(generationConfig ? { generationConfig } : {})
-            });
             const imageParts = [{
                 inlineData: {
                     data: base64Image,
                     mimeType: mimeType || 'application/pdf'
                 }
             }];
-            return await generativeModel.generateContent([prompt, ...imageParts]);
+            return await this._generateContentWithConfig(genAI, model, generationConfig, [prompt, ...imageParts]);
         }, modelName);
 
         return {
             text: result.response.text(),
-            usage: this._extractUsage(result, resolvedModel)
+            usage: this._extractUsage(result, resolvedModel),
+            finishReason: this._extractFinishReason(result)
         };
     }
 
@@ -306,19 +326,19 @@ class GeminiProvider {
     /**
      * Compare two images/documents.
      */
-    async compareImages(prompt, img1Base64, mime1, img2Base64, mime2, modelName) {
+    async compareImages(prompt, img1Base64, mime1, img2Base64, mime2, modelName, generationConfig = { maxOutputTokens: 1800, temperature: 0.2 }) {
         const { result, modelName: resolvedModel } = await this._executeWithRetry('compareImages', async (genAI, model) => {
-            const generativeModel = genAI.getGenerativeModel({ model });
             const imageParts = [
                 { inlineData: { data: img1Base64, mimeType: mime1 || 'application/pdf' } },
                 { inlineData: { data: img2Base64, mimeType: mime2 || 'application/pdf' } }
             ];
-            return await generativeModel.generateContent([prompt, ...imageParts]);
+            return await this._generateContentWithConfig(genAI, model, generationConfig, [prompt, ...imageParts]);
         }, modelName);
 
         return {
             text: result.response.text(),
-            usage: this._extractUsage(result, resolvedModel)
+            usage: this._extractUsage(result, resolvedModel),
+            finishReason: this._extractFinishReason(result)
         };
     }
 

@@ -49,6 +49,121 @@ const isPdfMime = (mime, url = '') => {
     return false;
 };
 
+const stripJsonCodeFences = (raw) =>
+    String(raw || '')
+        .replace(/^\uFEFF/, '')
+        .replace(/```(?:json)?\s*/gi, '')
+        .replace(/```/g, '')
+        .trim();
+
+const tryParseJsonSafe = (text) => {
+    const cleaned = stripJsonCodeFences(text);
+    if (!cleaned.startsWith('{')) return null;
+    try {
+        const parsed = JSON.parse(cleaned);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        const lastBrace = cleaned.lastIndexOf('}');
+        if (lastBrace > 0) {
+            try {
+                const parsed = JSON.parse(cleaned.slice(0, lastBrace + 1));
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+            } catch {
+                // fall through to safe partial string extraction
+            }
+        }
+        // Recover readable OverallSummary if truncated mid-JSON (never dump raw JSON)
+        const summaryMatch = cleaned.match(/"OverallSummary"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/);
+        if (summaryMatch && summaryMatch[1]) {
+            const unescaped = summaryMatch[1]
+                .replace(/\\"/g, '"')
+                .replace(/\\n/g, '\n')
+                .trim();
+            return unescaped ? { OverallSummary: unescaped } : null;
+        }
+        return null;
+    }
+};
+
+const formatSummaryPayload = (rawSummary, fallbackSuggestions = []) => {
+    let s = rawSummary;
+    if (typeof s === 'string') {
+        const cleaned = stripJsonCodeFences(s);
+        if (cleaned.startsWith('{')) {
+            const recovered = tryParseJsonSafe(cleaned);
+            if (recovered) {
+                s = recovered;
+            } else {
+                return {
+                    formattedMd: 'Summary response could not be formatted cleanly. Please click **Generate Summary** to regenerate.',
+                    suggestions: Array.isArray(fallbackSuggestions) ? fallbackSuggestions : []
+                };
+            }
+        } else {
+            return {
+                formattedMd: cleaned,
+                suggestions: Array.isArray(fallbackSuggestions) ? fallbackSuggestions : []
+            };
+        }
+    }
+
+    if (!s || typeof s !== 'object') {
+        return {
+            formattedMd: 'Summary could not be generated for this report.',
+            suggestions: []
+        };
+    }
+
+    // Unwrap nested raw JSON if OverallSummary itself held a serialized JSON object
+    if (typeof s.OverallSummary === 'string' && stripJsonCodeFences(s.OverallSummary).startsWith('{')) {
+        const inner = tryParseJsonSafe(s.OverallSummary);
+        if (inner) {
+            s = { ...s, ...inner };
+        } else {
+            s = { ...s, OverallSummary: '' };
+        }
+    }
+
+    let formattedMd = '';
+    if (s.OverallSummary && !stripJsonCodeFences(s.OverallSummary).startsWith('{')) {
+        formattedMd += `${s.OverallSummary}\n\n`;
+    }
+    if (Array.isArray(s.ImportantFindings) && s.ImportantFindings.length > 0) {
+        formattedMd += `### Key Findings\n` + s.ImportantFindings.map(item => `- ${typeof item === 'string' ? item : JSON.stringify(item)}`).join('\n') + `\n\n`;
+    }
+    if (Array.isArray(s.AbnormalValues) && s.AbnormalValues.length > 0) {
+        formattedMd += `### Abnormal Parameters\n` + s.AbnormalValues.map(item => {
+            if (typeof item === 'string') return `- ${item}`;
+            return `- **${item.parameter || item.name || 'Value'}**: ${item.value || ''} (${item.status || item.severity || 'Abnormal'})`;
+        }).join('\n') + `\n\n`;
+    }
+    if (Array.isArray(s.VisibleObservations) && s.VisibleObservations.length > 0) {
+        formattedMd += `### Observations\n` + s.VisibleObservations.map(item => `- ${item}`).join('\n') + `\n\n`;
+    }
+    if ((!Array.isArray(s.ImportantFindings) || s.ImportantFindings.length === 0) && Array.isArray(s.NotableFindings) && s.NotableFindings.length > 0) {
+        formattedMd += `### Notable Findings\n` + s.NotableFindings.map(item => `- ${item}`).join('\n') + `\n\n`;
+    }
+
+    if (!formattedMd.trim()) {
+        formattedMd = 'Clinical report analyzed. See **Report-Based Suggestions** below or regenerate if details appear incomplete.';
+    }
+
+    const suggestionsSource = Array.isArray(fallbackSuggestions) && fallbackSuggestions.length > 0
+        ? fallbackSuggestions
+        : (Array.isArray(s.ReportBasedSuggestions) ? s.ReportBasedSuggestions : []);
+
+    const cleanSuggestions = suggestionsSource
+        .filter(item => item && typeof item === 'object')
+        .map(item => ({
+            finding: String(item.finding || item.Finding || item.name || '').trim(),
+            suggestedStep: String(item.suggestedStep || item.SuggestedNextStep || item.suggestion || '').trim(),
+            why: String(item.why || item.Why || item.reason || '').trim()
+        }))
+        .filter(item => item.finding || item.suggestedStep);
+
+    return { formattedMd: formattedMd.trim(), suggestions: cleanSuggestions };
+};
+
 const normalizePatientObj = (p) => ({
     _id: p._id,
     name: p.name || 'Patient',
@@ -221,8 +336,9 @@ const AIAssistant = () => {
                 docType: item.docType || ''
             }
         );
-        setSummary(item.summaryMarkdown || '');
-        setReportSuggestions(Array.isArray(item.reportSuggestions) ? item.reportSuggestions : []);
+        const { formattedMd, suggestions } = formatSummaryPayload(item.summaryMarkdown || '', item.reportSuggestions || []);
+        setSummary(formattedMd);
+        setReportSuggestions(suggestions);
         setSummaryError(null);
         if (summaryPanelRef.current) {
             summaryPanelRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -558,26 +674,8 @@ const AIAssistant = () => {
             );
 
             if (res && res.success && res.summary) {
-                const s = res.summary;
-                let formattedMd = '';
-                if (typeof s === 'string') {
-                    formattedMd = s;
-                } else {
-                    if (s.OverallSummary) formattedMd += `${s.OverallSummary}\n\n`;
-                    if (Array.isArray(s.ImportantFindings) && s.ImportantFindings.length > 0) {
-                        formattedMd += `### Key Findings\n` + s.ImportantFindings.map(item => `- ${item}`).join('\n') + `\n\n`;
-                    }
-                    if (Array.isArray(s.AbnormalValues) && s.AbnormalValues.length > 0) {
-                        formattedMd += `### Abnormal Parameters\n` + s.AbnormalValues.map(item => {
-                            if (typeof item === 'string') return `- ${item}`;
-                            return `- **${item.parameter || item.name || 'Value'}**: ${item.value || ''} (${item.status || item.severity || 'Abnormal'})`;
-                        }).join('\n') + `\n\n`;
-                    }
-                    if (!formattedMd) formattedMd = JSON.stringify(s, null, 2);
-                }
+                const { formattedMd, suggestions: cleanSuggestions } = formatSummaryPayload(res.summary, res.reportBasedSuggestions);
                 setSummary(formattedMd);
-                const suggestions = res.reportBasedSuggestions || (typeof s === 'object' && s?.ReportBasedSuggestions) || [];
-                const cleanSuggestions = Array.isArray(suggestions) ? suggestions : [];
                 setReportSuggestions(cleanSuggestions);
                 saveSummaryToHistory(selectedPatient._id, selectedReport, formattedMd, cleanSuggestions);
 

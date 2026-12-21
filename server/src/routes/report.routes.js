@@ -898,22 +898,29 @@ router.post('/summary', verifyToken, resolveTenant, async (req, res) => {
     }
 
     // 4. Generate AI Summary with content-aware prompt routing and atomic wallet deduction
-    const { summary, reportBasedSuggestions = [], usage } = await aiService.generateReportSummary(base64Data, validation.mimeType, userContext, fileName || '', pdfExtracted);
+    const { summary, reportBasedSuggestions = [], usage, truncated = false, finishReason = null } = await aiService.generateReportSummary(base64Data, validation.mimeType, userContext, fileName || '', pdfExtracted);
 
-    // 5. Persist searchable AI summary text (+ free PDF text if applicable) back onto report record
-    const summaryText = buildSummarySearchText(summary, reportBasedSuggestions);
-    await cacheSearchableReportContent({
-      hospitalId,
-      patientId,
-      fileUrl,
-      extractedText: pdfExtracted,
-      aiSummaryText: summaryText
-    });
+    // 5. Persist searchable AI summary text (+ free PDF text if applicable) ONLY when summary wasn't truncated into raw/broken text
+    const rawOverall = typeof summary === 'string' ? summary : String(summary?.OverallSummary || '');
+    const isBrokenJsonFallback = rawOverall.trim().startsWith('{') || rawOverall.trim().startsWith('[') || rawOverall.includes('truncated structured output');
+    const summaryText = !isBrokenJsonFallback ? buildSummarySearchText(summary, reportBasedSuggestions) : '';
+
+    if (!truncated || summaryText) {
+      await cacheSearchableReportContent({
+        hospitalId,
+        patientId,
+        fileUrl,
+        extractedText: pdfExtracted,
+        aiSummaryText: isBrokenJsonFallback ? '' : summaryText
+      });
+    }
 
     res.status(200).json({
       success: true,
       summary,
       reportBasedSuggestions,
+      truncated,
+      finishReason,
       usage,
       wallet: usage.wallet || null
     });

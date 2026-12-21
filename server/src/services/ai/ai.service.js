@@ -77,27 +77,149 @@ class AIService {
     }
 
     /**
-     * Parse Gemini response text as JSON, with graceful fallback.
-     * Handles markdown code fences, partial JSON, and non-JSON responses.
+     * Strip markdown code fences and parse JSON safely, including recovery of truncated JSON objects.
      */
-    _parseJsonResponse(text) {
-        let cleanedText = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+    _stripCodeFences(text) {
+        return String(text || '')
+            .replace(/^\uFEFF/, '')
+            .replace(/```(?:json)?\s*/gi, '')
+            .replace(/```/g, '')
+            .trim();
+    }
 
-        try {
-            return { parsed: JSON.parse(cleanedText), raw: null };
-        } catch (e) {
-            // Try to extract JSON from mixed content
-            const jsonMatch = cleanedText.match(/\{[\s\S]*\}/);
-            if (jsonMatch) {
-                try {
-                    return { parsed: JSON.parse(jsonMatch[0]), raw: null };
-                } catch (e2) {
-                    // Fall through
+    _looksLikeJsonPayload(text) {
+        const s = String(text || '').trim();
+        return s.startsWith('{') || s.startsWith('[');
+    }
+
+    /**
+     * Safely attempt to close a truncated JSON string cut off by MAX_TOKENS,
+     * preserving complete fields and trimming an incomplete trailing word inside an open string.
+     */
+    _tryRecoverTruncatedJson(text) {
+        const s = String(text || '').trim();
+        if (!s.startsWith('{')) return null;
+
+        const stack = [];
+        let inString = false;
+        let escaped = false;
+        let lastSafeStringPos = -1;
+
+        for (let i = 0; i < s.length; i++) {
+            const ch = s[i];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (ch === '\\' && inString) {
+                escaped = true;
+                continue;
+            }
+            if (ch === '"') {
+                inString = !inString;
+                if (inString) lastSafeStringPos = i;
+                continue;
+            }
+            if (!inString) {
+                if (ch === '{' || ch === '[') stack.push(ch);
+                else if (ch === '}' || ch === ']') {
+                    if (stack.length > 0) stack.pop();
                 }
             }
-            // Return raw text if JSON parsing fails entirely
-            return { parsed: null, raw: cleanedText };
         }
+
+        // Strip trailing incomplete escape, close open string (trimming mid-token word fragment if needed), remove dangling comma/colon
+        let repaired = s.replace(/\\+$/, '');
+        if (inString) {
+            // Trim incomplete trailing word if cut inside a sentence after the opening quote
+            const openQuoteIdx = lastSafeStringPos;
+            const afterQuote = repaired.slice(openQuoteIdx + 1);
+            if (afterQuote.length > 20 && /\w$/.test(afterQuote)) {
+                const lastSpace = afterQuote.lastIndexOf(' ');
+                if (lastSpace > 10) {
+                    repaired = repaired.slice(0, openQuoteIdx + 1 + lastSpace).replace(/[,;:\-\(\s]+$/, '') + '...';
+                }
+            }
+            repaired += '"';
+        }
+
+        // Remove dangling key without value (e.g. `, "ImportantFindings":` or `, "key"`) and trailing commas
+        repaired = repaired
+            .replace(/,\s*"[^"]*"\s*:\s*$/s, '')
+            .replace(/,\s*"[^"]*"\s*$/s, '')
+            .replace(/,\s*$/s, '');
+
+        // Recompute unclosed delimiters on cleaned string and close in reverse order
+        const closeStack = [];
+        let strFlag = false;
+        let escFlag = false;
+        for (let i = 0; i < repaired.length; i++) {
+            const ch = repaired[i];
+            if (escFlag) { escFlag = false; continue; }
+            if (ch === '\\' && strFlag) { escFlag = true; continue; }
+            if (ch === '"') { strFlag = !strFlag; continue; }
+            if (!strFlag) {
+                if (ch === '{' || ch === '[') closeStack.push(ch);
+                else if (ch === '}' || ch === ']') closeStack.pop();
+            }
+        }
+        while (closeStack.length > 0) {
+            const opener = closeStack.pop();
+            repaired += opener === '{' ? '}' : ']';
+        }
+
+        try {
+            const parsed = JSON.parse(repaired);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Parse Gemini response text as JSON, with graceful fallback and truncation recovery.
+     */
+    _parseJsonResponse(text) {
+        const cleanedText = this._stripCodeFences(text);
+
+        try {
+            const parsed = JSON.parse(cleanedText);
+            return { parsed, raw: null, recovered: false };
+        } catch {
+            // Try to extract balanced JSON object from mixed content
+            const startIdx = cleanedText.indexOf('{');
+            const endIdx = cleanedText.lastIndexOf('}');
+            if (startIdx !== -1 && endIdx > startIdx) {
+                try {
+                    const parsed = JSON.parse(cleanedText.slice(startIdx, endIdx + 1));
+                    return { parsed, raw: null, recovered: false };
+                } catch {
+                    // Fall through to truncated recovery
+                }
+            }
+
+            if (startIdx !== -1) {
+                const recoveredObj = this._tryRecoverTruncatedJson(cleanedText.slice(startIdx));
+                if (recoveredObj) {
+                    return { parsed: recoveredObj, raw: null, recovered: true };
+                }
+            }
+
+            return { parsed: null, raw: cleanedText, recovered: false };
+        }
+    }
+
+    _sanitizeSuggestions(rawSuggestions) {
+        if (!Array.isArray(rawSuggestions)) return [];
+        return rawSuggestions
+            .filter(item => item && typeof item === 'object')
+            .map(item => ({
+                finding: (item.finding || item.Finding || item.name || item.parameter || '').trim(),
+                suggestedStep: (item.suggestedStep || item.SuggestedNextStep || item.suggested_step || item.suggestion || item.nextStep || '').trim(),
+                why: (item.why || item.Why || item.reason || item.Reason || item.basedOn || item.BasedOn || '').trim()
+            }))
+            .filter(item => item.finding || item.suggestedStep)
+            .slice(0, 3);
     }
 
     /**
@@ -205,41 +327,64 @@ class AIService {
         console.log(`\x1b[36m[AI Analysis]\x1b[0m Content: \x1b[33m${contentClass}\x1b[0m | Mode: ${useTextFastPath ? 'text-compact' : 'multimodal'} | MIME: ${mimeType} | File: ${fileName || '(unnamed)'}`);
 
         try {
-            const summaryGenConfig = { maxOutputTokens: 900, temperature: 0.2 };
-            const { text, usage } = useTextFastPath
+            const summaryGenConfig = {
+                maxOutputTokens: 2000,
+                temperature: 0.2,
+                responseMimeType: 'application/json'
+            };
+            const { text, usage, finishReason } = useTextFastPath
                 ? await this._provider.generateText(prompt, undefined, summaryGenConfig)
                 : await this._provider.analyzeImage(prompt, base64Image, mimeType, undefined, summaryGenConfig);
-            const billingUsage = await this._processBilling('REPORT_SUMMARY', { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType, contentClass, fileName, mode: useTextFastPath ? 'text' : 'multimodal' });
-            
-            const { parsed, raw } = this._parseJsonResponse(text);
 
-            let reportBasedSuggestions = [];
-
-            if (parsed) {
-                const rawSuggestions = parsed.ReportBasedSuggestions || parsed.reportBasedSuggestions || parsed.suggestions || parsed.ReportSuggestions || [];
-                if (Array.isArray(rawSuggestions)) {
-                    reportBasedSuggestions = rawSuggestions
-                        .filter(item => item && typeof item === 'object')
-                        .map(item => ({
-                            finding: (item.finding || item.Finding || item.name || item.parameter || '').trim(),
-                            suggestedStep: (item.suggestedStep || item.SuggestedNextStep || item.suggested_step || item.suggestion || item.nextStep || '').trim(),
-                            why: (item.why || item.Why || item.reason || item.Reason || item.basedOn || item.BasedOn || '').trim()
-                        }))
-                        .filter(item => item.finding || item.suggestedStep)
-                        .slice(0, 3);
-                }
-
-                // Attach sanitized suggestions into summary object as well for backward compatibility
-                parsed.ReportBasedSuggestions = reportBasedSuggestions;
-
-                return { summary: parsed, reportBasedSuggestions, usage: billingUsage };
+            const isMaxTokens = finishReason === 'MAX_TOKENS';
+            if (isMaxTokens) {
+                console.warn(`[AI Summary] Model hit MAX_TOKENS (model=${usage?.modelName || 'unknown'}, file=${fileName || 'report'}). Applying safe JSON recovery.`);
             }
 
-            // Fallback: wrap raw text in a structured response
+            const billingUsage = await this._processBilling('REPORT_SUMMARY', { ...usage, fallbackCharCount: (text || '').length }, userContext, {
+                mimeType,
+                contentClass,
+                fileName,
+                mode: useTextFastPath ? 'text' : 'multimodal',
+                finishReason: finishReason || 'UNKNOWN'
+            });
+
+            const { parsed, raw, recovered } = this._parseJsonResponse(text);
+
+            if (parsed && typeof parsed === 'object') {
+                const rawSuggestions = parsed.ReportBasedSuggestions || parsed.reportBasedSuggestions || parsed.suggestions || parsed.ReportSuggestions || [];
+                const reportBasedSuggestions = this._sanitizeSuggestions(rawSuggestions);
+
+                // Ensure nested OverallSummary never contains unparsed JSON text
+                if (typeof parsed.OverallSummary === 'string' && this._looksLikeJsonPayload(parsed.OverallSummary)) {
+                    const nested = this._parseJsonResponse(parsed.OverallSummary);
+                    if (nested.parsed && typeof nested.parsed.OverallSummary === 'string') {
+                        parsed.OverallSummary = nested.parsed.OverallSummary;
+                    } else {
+                        parsed.OverallSummary = 'Clinical report analyzed. Review structured findings and abnormal parameters below.';
+                    }
+                }
+
+                parsed.ReportBasedSuggestions = reportBasedSuggestions;
+
+                return {
+                    summary: parsed,
+                    reportBasedSuggestions,
+                    usage: billingUsage,
+                    truncated: Boolean(isMaxTokens || recovered),
+                    finishReason: finishReason || null
+                };
+            }
+
+            // Never leak raw truncated JSON starting with '{' or '[' into OverallSummary
+            const safeRawSummary = (raw && !this._looksLikeJsonPayload(raw))
+                ? raw
+                : 'Summary generation was incomplete due to truncated structured output. Please click Generate Summary again.';
+
             const fallbackSummary = {
                 ContentType: 'General Analysis',
                 ReportType: 'Unknown',
-                OverallSummary: raw || 'Unable to generate a structured summary for this content.',
+                OverallSummary: safeRawSummary,
                 ImportantFindings: [],
                 AbnormalValues: [],
                 VisibleObservations: [],
@@ -250,7 +395,9 @@ class AIService {
             return {
                 summary: fallbackSummary,
                 reportBasedSuggestions: [],
-                usage: billingUsage
+                usage: billingUsage,
+                truncated: true,
+                finishReason: finishReason || null
             };
         } catch (err) {
             await this._recordFailure('REPORT_SUMMARY', userContext, err.message, { mimeType, contentClass, fileName });
@@ -269,7 +416,15 @@ class AIService {
         console.log(`\x1b[36m[AI Media Analysis]\x1b[0m Class: \x1b[33m${contentClass}\x1b[0m | MIME: ${mimeType} | Question: ${userQuestion ? 'Yes' : 'No'}`);
 
         try {
-            const { text, usage } = await this._provider.analyzeImage(prompt, base64Data, mimeType);
+            const mediaGenConfig = {
+                maxOutputTokens: 1800,
+                temperature: 0.2,
+                responseMimeType: 'application/json'
+            };
+            const { text, usage, finishReason } = await this._provider.analyzeImage(prompt, base64Data, mimeType, undefined, mediaGenConfig);
+            if (finishReason === 'MAX_TOKENS') {
+                console.warn(`[AI Media Analysis] Model hit MAX_TOKENS (file=${fileName || 'media'}).`);
+            }
             const billingUsage = await this._processBilling(operation, { ...usage, fallbackCharCount: (text || '').length }, userContext, { mimeType, contentClass, fileName, hasQuestion: !!userQuestion });
 
             const { parsed, raw } = this._parseJsonResponse(text);
@@ -278,10 +433,14 @@ class AIService {
                 return { analysis: parsed, usage: billingUsage };
             }
 
+            const safeMediaSummary = (raw && !this._looksLikeJsonPayload(raw))
+                ? raw
+                : 'Media analysis output was truncated. Please retry.';
+
             return {
                 analysis: {
                     ContentType: 'General Analysis',
-                    OverallSummary: raw || 'Unable to analyze the provided content.',
+                    OverallSummary: safeMediaSummary,
                     VisibleObservations: [],
                     NotableFindings: []
                 },
@@ -301,7 +460,15 @@ class AIService {
         const prompt = buildComparisonPrompt(contentClass);
         
         try {
-            const { text, usage } = await this._provider.compareImages(prompt, latestBase64, latestMime, prevBase64, prevMime);
+            const compareGenConfig = {
+                maxOutputTokens: 1800,
+                temperature: 0.2,
+                responseMimeType: 'application/json'
+            };
+            const { text, usage, finishReason } = await this._provider.compareImages(prompt, latestBase64, latestMime, prevBase64, prevMime, undefined, compareGenConfig);
+            if (finishReason === 'MAX_TOKENS') {
+                console.warn('[AI Report Comparison] Model hit MAX_TOKENS during comparison.');
+            }
             const billingUsage = await this._processBilling('REPORT_COMPARISON', { ...usage, fallbackCharCount: (text || '').length }, userContext, { latestMime, prevMime, contentClass });
             
             const { parsed, raw } = this._parseJsonResponse(text);
@@ -310,12 +477,16 @@ class AIService {
                 return { comparison: parsed, usage: billingUsage };
             }
 
+            const safeChange = (raw && !this._looksLikeJsonPayload(raw))
+                ? raw
+                : 'Comparison output was truncated. Please retry.';
+
             return {
                 comparison: {
                     NewFindings: [],
                     RemovedFindings: [],
                     ChangedFindings: [],
-                    OverallChange: raw || 'Unable to compare the provided files.'
+                    OverallChange: safeChange
                 },
                 usage: billingUsage
             };
