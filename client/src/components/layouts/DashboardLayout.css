@@ -751,6 +751,32 @@
   overflow: hidden !important;
 }
 
+.erp-layout:has(.cca-exact-page-container.is-chat-tab-locked) {
+  height: 100vh;
+  max-height: 100vh;
+  overflow: hidden;
+}
+
+.erp-main-area:has(.cca-exact-page-container.is-chat-tab-locked) {
+  height: 100vh;
+  max-height: 100vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.erp-page-content:has(.cca-exact-page-container.is-chat-tab-locked) {
+  flex: 1 1 0%;
+  min-height: 0;
+  padding: 10px 14px !important;
+  height: calc(100vh - var(--topbar-height, 64px));
+  max-height: calc(100vh - var(--topbar-height, 64px));
+  overflow: hidden !important;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
 /* Animation */
 @keyframes fadeIn {
   from {

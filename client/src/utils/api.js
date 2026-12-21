@@ -951,7 +951,20 @@ export const reportAPI = {
         const response = await apiClient.post('/api/reports/compare', { latestFileUrl, latestMimeType, previousFileUrl, previousMimeType, patientId });
         return response.data;
     },
-    chatWithAssistant: async (messages, mediaUrls, reportContext = '') => {
+    chatWithAssistant: async (messages, mediaUrls, reportContext = '', attachmentFiles = []) => {
+        if (Array.isArray(attachmentFiles) && attachmentFiles.length > 0) {
+            const formData = new FormData();
+            formData.append('messages', JSON.stringify(messages));
+            formData.append('mediaUrls', JSON.stringify(mediaUrls || []));
+            if (reportContext) formData.append('reportContext', reportContext);
+            attachmentFiles.forEach((file) => {
+                formData.append('attachments', file);
+            });
+            const response = await apiClient.post('/api/reports/chat', formData, {
+                headers: { 'Content-Type': 'multipart/form-data' }
+            });
+            return response.data;
+        }
         const response = await apiClient.post('/api/reports/chat', { messages, mediaUrls, reportContext });
         return response.data;
     },

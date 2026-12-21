@@ -1461,10 +1461,30 @@ router.post('/search', verifyToken, resolveTenant, async (req, res) => {
   }
 });
 
-// Route: POST /api/reports/chat — supports optional media attachments
-router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
+const chatAttachmentUpload = (req, res, next) => {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (!ct.includes('multipart/form-data')) return next();
+  upload.array('attachments', 5)(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.message || 'Invalid attachment upload.'
+      });
+    }
+    next();
+  });
+};
+
+// Route: POST /api/reports/chat — supports optional mediaUrls and multipart file attachments
+router.post('/chat', verifyToken, resolveTenant, chatAttachmentUpload, async (req, res) => {
   try {
-    const { messages, mediaUrls, reportContext } = req.body;
+    let { messages, mediaUrls, reportContext } = req.body || {};
+    if (typeof messages === 'string') {
+      try { messages = JSON.parse(messages); } catch { messages = null; }
+    }
+    if (typeof mediaUrls === 'string') {
+      try { mediaUrls = JSON.parse(mediaUrls); } catch { mediaUrls = []; }
+    }
     if (!messages || !Array.isArray(messages)) {
       return res.status(400).json({ success: false, message: "messages array is required." });
     }
@@ -1501,6 +1521,29 @@ router.post('/chat', verifyToken, resolveTenant, async (req, res) => {
     }
 
     const mediaInputs = [];
+
+    // Process direct multipart uploaded chat attachments first
+    if (Array.isArray(req.files) && req.files.length > 0) {
+      for (const file of req.files.slice(0, 5)) {
+        const validation = validateMedia(file.buffer, file.mimetype, file.originalname);
+        if (!validation.valid) {
+          return res.status(400).json({ success: false, message: validation.error || 'Unsupported attachment file format.' });
+        }
+        if (validation.mimeType === 'application/pdf') {
+          const pdfText = await extractPdfTextWithPages(file.buffer);
+          const cleanPdfText = String(pdfText || '').replace(/<<<PAGE:\d+>>>/g, '').trim();
+          if (cleanPdfText.length >= 100) {
+            extractedParts.push(`Attached PDF (${file.originalname}):\n${aiService.compressClinicalText(pdfText, 3500)}`);
+            continue;
+          }
+        }
+        mediaInputs.push({
+          data: file.buffer.toString('base64'),
+          mimeType: validation.mimeType
+        });
+      }
+    }
+
     if (mediaUrls && Array.isArray(mediaUrls) && mediaUrls.length > 0) {
       for (const media of mediaUrls.slice(0, 2)) {
         try {

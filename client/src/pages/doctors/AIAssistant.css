@@ -2945,23 +2945,25 @@
 }
 
 
-/* ── Chat Tab Locked 100% Viewport Layout (Patient Strip Hidden on Chat Tab) ── */
+/* ── Chat Tab Locked Single-Viewport Layout (Header Hidden, No Outer Page Scroll) ── */
 .cca-exact-page-container.is-chat-tab-locked {
-    height: calc(100vh - var(--topbar-height, 64px) - 20px);
-    max-height: calc(100vh - var(--topbar-height, 64px) - 20px);
+    flex: 1 1 0%;
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
     overflow: hidden !important;
     display: flex;
     flex-direction: column;
     padding: 0 !important;
 }
 
-.cca-exact-page-container.is-chat-tab-locked .cca-exact-top-header-card,
 .cca-exact-page-container.is-chat-tab-locked .cca-controls-top-row {
     flex-shrink: 0;
+    margin-bottom: 10px;
 }
 
 .cca-exact-page-container.is-chat-tab-locked .cca-workspace-tab-content {
-    flex: 1;
+    flex: 1 1 0%;
     min-height: 0;
     display: flex;
     flex-direction: column;
@@ -2969,13 +2971,18 @@
 }
 
 .cca-exact-page-container.is-chat-tab-locked .cca-chat-workspace-shell {
-    flex: 1;
+    flex: 1 1 0%;
     min-height: 0;
     height: 100%;
+    display: flex;
+    gap: 14px;
+    align-items: stretch;
     overflow: hidden;
 }
 
 .cca-exact-page-container.is-chat-tab-locked .cca-chat-history-sidebar {
+    width: 268px;
+    flex-shrink: 0;
     height: 100%;
     min-height: 0;
     max-height: 100%;
@@ -2990,13 +2997,19 @@
 }
 
 .cca-exact-page-container.is-chat-tab-locked .cca-chat-history-list {
-    flex: 1;
+    flex: 1 1 0%;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
+    scroll-behavior: auto !important;
+    -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
 }
 
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-main-empty,
 .cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-card.cca-chat-dedicated {
+    flex: 1 1 0%;
+    min-width: 0;
     height: 100%;
     min-height: 0;
     max-height: 100%;
@@ -3007,13 +3020,169 @@
 
 .cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-header,
 .cca-exact-page-container.is-chat-tab-locked .cca-chat-quick-chips,
+.cca-exact-page-container.is-chat-tab-locked .cca-chat-attachments-bar,
 .cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-input-box {
     flex-shrink: 0;
 }
 
 .cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-stream.dedicated {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
+    flex: 1 1 0%;
+    min-height: 0 !important;
+    max-height: none;
+    overflow-y: auto !important;
+    overflow-x: hidden;
+    scroll-behavior: auto !important;
+    -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
+    padding: 14px 16px 24px;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-msg-row,
+.cca-exact-page-container.is-chat-tab-locked .cca-msg-bubble,
+.cca-exact-page-container.is-chat-tab-locked .ai-markdown-body {
+    flex-shrink: 0;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .ai-markdown-table-wrapper {
+    overflow-x: auto;
+    overflow-y: visible;
+}
+
+.cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-input {
+    resize: none;
+    line-height: 1.45;
+    max-height: 96px;
+    overflow-y: auto;
+    font-family: inherit;
+    padding: 6px 4px;
+}
+
+/* Attachment Preview Chips above Chat Input */
+.cca-chat-attachments-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px 2px;
+    background: #ffffff;
+    border-top: 1px solid #f1f5f9;
+}
+
+.cca-chat-attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px 4px 10px;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: #312e81;
+    max-width: 260px;
+}
+
+.cca-chat-attachment-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cca-chat-attachment-size {
+    font-size: 10.5px;
+    color: #6366f1;
+    flex-shrink: 0;
+}
+
+.cca-chat-attachment-remove {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(79, 70, 229, 0.14);
+    color: #4338ca;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    transition: all 0.14s ease;
+}
+
+.cca-chat-attachment-remove:hover {
+    background: #dc2626;
+    color: #ffffff;
+}
+
+/* Mic Listening Visual Feedback */
+.cca-chat-ico-btn.mic-active {
+    background: #fee2e2;
+    color: #dc2626;
+    border-radius: 50%;
+    width: 30px;
+    height: 30px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    animation: ccaMicPulse 1.3s ease-in-out infinite;
+}
+
+@keyframes ccaMicPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.35); }
+    50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
+}
+
+.cca-mic-listening-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #dc2626;
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    border-radius: 999px;
+    padding: 2px 8px;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.cca-mic-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #dc2626;
+    animation: ccaMicPulse 1.1s infinite;
+}
+
+@media (max-width: 960px) {
+    .erp-layout:has(.cca-exact-page-container.is-chat-tab-locked),
+    .erp-main-area:has(.cca-exact-page-container.is-chat-tab-locked),
+    .erp-page-content:has(.cca-exact-page-container.is-chat-tab-locked) {
+        height: auto !important;
+        max-height: none !important;
+        overflow: visible !important;
+    }
+    .cca-exact-page-container.is-chat-tab-locked {
+        height: auto;
+        max-height: none;
+        overflow: visible !important;
+    }
+    .cca-exact-page-container.is-chat-tab-locked .cca-chat-workspace-shell {
+        flex-direction: column;
+        height: auto;
+        overflow: visible;
+    }
+    .cca-exact-page-container.is-chat-tab-locked .cca-chat-history-sidebar {
+        width: 100%;
+        height: auto;
+        max-height: 220px;
+    }
+    .cca-exact-page-container.is-chat-tab-locked .cca-exact-chat-card.cca-chat-dedicated {
+        height: 70vh;
+        min-height: 440px;
+    }
 }

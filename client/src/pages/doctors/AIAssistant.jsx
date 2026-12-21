@@ -8,6 +8,7 @@ import {
 import { useLocation, useNavigate } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import toast from 'react-hot-toast';
 import { reportAPI, patientAPI, doctorAPI, aiWalletAPI } from '../../utils/api';
 import socket from '../../utils/socket';
 import AIResponseRenderer from '../../components/AIResponseRenderer';
@@ -299,7 +300,14 @@ const AIAssistant = () => {
     const [chatMessages, setChatMessages] = useState([buildWelcomeMessage()]);
     const [chatInput, setChatInput] = useState('');
     const [isChatLoading, setIsChatLoading] = useState(false);
+    const [chatAttachments, setChatAttachments] = useState([]);
+    const [isMicListening, setIsMicListening] = useState(false);
+    const chatStreamRef = useRef(null);
     const chatEndRef = useRef(null);
+    const chatFileInputRef = useRef(null);
+    const speechRecognitionRef = useRef(null);
+    const speechBaseTextRef = useRef('');
+    const speechFinalTextRef = useRef('');
 
     const persistSessions = (nextSessions) => {
         const trimmed = nextSessions.slice(0, 50);
@@ -416,12 +424,51 @@ const AIAssistant = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // Scroll chat to bottom
+    // Scroll inner chat messages container smoothly to bottom without scrolling outer viewport
     useEffect(() => {
-        if (chatEndRef.current) {
-            chatEndRef.current.scrollIntoView({ behavior: 'smooth' });
+        if (activeTab !== 'chat') return;
+        const streamEl = chatStreamRef.current;
+        if (streamEl) {
+            requestAnimationFrame(() => {
+                streamEl.scrollTo({
+                    top: streamEl.scrollHeight,
+                    behavior: 'smooth'
+                });
+            });
+        } else if (chatEndRef.current) {
+            chatEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
         }
-    }, [chatMessages, isChatLoading, activeTab]);
+    }, [chatMessages, isChatLoading, activeTab, activeSessionId]);
+
+    // Pause global Lenis smooth-wheel while full-viewport Chat tab is active so native inner scroll never lags
+    useEffect(() => {
+        const lenis = typeof window !== 'undefined' ? window.__lenis : null;
+        if (!lenis) return;
+        if (activeTab === 'chat') {
+            lenis.stop();
+        } else if (!document.body.classList.contains('modal-open')) {
+            lenis.start();
+        }
+        return () => {
+            if (typeof window !== 'undefined' && window.__lenis && !document.body.classList.contains('modal-open')) {
+                window.__lenis.start();
+            }
+        };
+    }, [activeTab]);
+
+    // Clean up any active speech recognition on unmount
+    useEffect(() => {
+        return () => {
+            if (speechRecognitionRef.current) {
+                try {
+                    speechRecognitionRef.current.stop();
+                } catch {
+                    // ignore cleanup error
+                }
+                speechRecognitionRef.current = null;
+            }
+        };
+    }, []);
 
     // ── Socket.IO: Real-time AI Tokens sync across all hospital doctors ──
     useEffect(() => {
@@ -828,23 +875,169 @@ const AIAssistant = () => {
         }
     };
 
+    const stopSpeechRecognition = () => {
+        if (speechRecognitionRef.current) {
+            try {
+                speechRecognitionRef.current.stop();
+            } catch {
+                // ignore stop errors
+            }
+            speechRecognitionRef.current = null;
+        }
+        setIsMicListening(false);
+    };
+
+    const handleToggleMic = () => {
+        if (chatDisabled) return;
+        if (isMicListening) {
+            stopSpeechRecognition();
+            return;
+        }
+
+        const SpeechRecognitionCtor = typeof window !== 'undefined'
+            ? (window.SpeechRecognition || window.webkitSpeechRecognition)
+            : null;
+        if (!SpeechRecognitionCtor) {
+            toast.error('Voice dictation is not supported in this browser. Please use Google Chrome or Microsoft Edge.');
+            return;
+        }
+
+        try {
+            const recognition = new SpeechRecognitionCtor();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            recognition.lang = 'en-IN';
+            recognition.maxAlternatives = 1;
+
+            speechBaseTextRef.current = chatInput.trim();
+            speechFinalTextRef.current = '';
+            speechRecognitionRef.current = recognition;
+
+            recognition.onstart = () => {
+                setIsMicListening(true);
+            };
+
+            recognition.onresult = (event) => {
+                let interim = '';
+                let finalDelta = '';
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    const res = event.results[i];
+                    const spoken = res[0]?.transcript || '';
+                    if (res.isFinal) {
+                        finalDelta += spoken + ' ';
+                    } else {
+                        interim += spoken;
+                    }
+                }
+                if (finalDelta) {
+                    speechFinalTextRef.current = (speechFinalTextRef.current + ' ' + finalDelta).trim();
+                }
+                const combined = [
+                    speechBaseTextRef.current,
+                    speechFinalTextRef.current,
+                    interim.trim()
+                ].filter(Boolean).join(' ');
+                setChatInput(combined);
+            };
+
+            recognition.onerror = (event) => {
+                const errCode = event?.error || '';
+                if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+                    toast.error('Microphone access denied. Please allow microphone permission in your browser.');
+                } else if (errCode === 'audio-capture') {
+                    toast.error('No microphone device found.');
+                } else if (errCode !== 'aborted' && errCode !== 'no-speech') {
+                    toast.error(`Voice dictation error: ${errCode}`);
+                }
+                speechRecognitionRef.current = null;
+                setIsMicListening(false);
+            };
+
+            recognition.onend = () => {
+                speechRecognitionRef.current = null;
+                setIsMicListening(false);
+            };
+
+            recognition.start();
+        } catch (err) {
+            toast.error(err?.message || 'Unable to start voice dictation.');
+            speechRecognitionRef.current = null;
+            setIsMicListening(false);
+        }
+    };
+
+    const handleChatFileSelect = (e) => {
+        const files = Array.from(e.target?.files || []);
+        if (e.target) e.target.value = '';
+        if (files.length === 0) return;
+
+        const allowedMimes = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
+        const allowedExtRegex = /\.(pdf|png|jpg|jpeg|webp)$/i;
+        const maxBytes = 20 * 1024 * 1024;
+        const accepted = [];
+
+        for (const file of files) {
+            const mimeOk = allowedMimes.has((file.type || '').toLowerCase()) || allowedExtRegex.test(file.name || '');
+            if (!mimeOk) {
+                toast.error(`Unsupported file format (${file.name}). Upload PDF, PNG, JPG, or WEBP.`);
+                continue;
+            }
+            if (file.size > maxBytes) {
+                toast.error(`${file.name} exceeds the 20MB limit.`);
+                continue;
+            }
+            accepted.push(file);
+        }
+
+        if (accepted.length === 0) return;
+
+        setChatAttachments((prev) => {
+            const merged = [...prev];
+            for (const f of accepted) {
+                if (merged.length >= 5) {
+                    toast.error('You can attach up to 5 files per message.');
+                    break;
+                }
+                const alreadyExists = merged.some(m => m.name === f.name && m.size === f.size);
+                if (!alreadyExists) merged.push(f);
+            }
+            return merged;
+        });
+    };
+
+    const handleRemoveChatAttachment = (indexToRemove) => {
+        setChatAttachments((prev) => prev.filter((_, idx) => idx !== indexToRemove));
+    };
+
     const handleChatSend = async (overridePrompt = null) => {
-        const text = (overridePrompt || chatInput).trim();
+        if (isMicListening) {
+            stopSpeechRecognition();
+        }
+        const pendingAttachments = overridePrompt ? [] : [...chatAttachments];
+        const rawText = (overridePrompt || chatInput).trim();
+        const text = rawText || (pendingAttachments.length > 0 ? 'Please analyze the attached report/file in detail.' : '');
         if (!text || !selectedPatient || isTokensExhausted) return;
 
         const targetSessionId = activeSessionId || `chat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         if (!activeSessionId) setActiveSessionId(targetSessionId);
 
+        const attachmentNote = pendingAttachments.length > 0
+            ? `\n\n📎 Attached: ${pendingAttachments.map(f => f.name).join(', ')}`
+            : '';
+
         const doctorMsg = {
             role: 'doctor',
-            text,
+            text: `${text}${attachmentNote}`,
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         };
         const withUserMessages = [...chatMessages, doctorMsg];
         setChatMessages(withUserMessages);
         upsertSessionMessages(targetSessionId, withUserMessages, text);
 
-        if (!overridePrompt) setChatInput('');
+        if (!overridePrompt) {
+            setChatInput('');
+            setChatAttachments([]);
+        }
         setIsChatLoading(true);
 
         try {
@@ -890,7 +1083,12 @@ const AIAssistant = () => {
                 mimeType: selectedReport.mimeType || 'application/pdf'
             }] : [];
 
-            const res = await reportAPI.chatWithAssistant(apiMessages, mediaUrls, compactSummaryContext);
+            const res = await reportAPI.chatWithAssistant(
+                apiMessages,
+                mediaUrls,
+                compactSummaryContext,
+                pendingAttachments
+            );
             if (shouldAttachMedia && res?.success) {
                 sentMediaUrlsRef.current.add(reportKey);
             }
@@ -911,6 +1109,10 @@ const AIAssistant = () => {
             }
         } catch (err) {
             console.error('Chat error:', err);
+            const backendErrMsg = err.response?.data?.message || err.message || 'Unable to process this query right now.';
+            if (pendingAttachments.length > 0) {
+                toast.error(backendErrMsg);
+            }
             let aiMsg;
             if (err.response?.status === 402 || err.response?.status === 403) {
                 if (err.response?.data?.wallet) setWallet(prev => ({ ...prev, ...err.response.data.wallet }));
@@ -972,9 +1174,13 @@ const AIAssistant = () => {
     );
 
     return (
-        <div className={`cca-exact-page-container ${activeTab === 'chat' ? 'is-chat-tab-locked' : ''}`}>
+        <div
+            className={`cca-exact-page-container ${activeTab === 'chat' ? 'is-chat-tab-locked' : ''}`}
+            data-lenis-prevent={activeTab === 'chat' ? 'true' : undefined}
+        >
 
-            {/* ── Top Header Card with Title & Clean AI Tokens Status Indicator ── */}
+            {/* ── Top Header Card (hidden on AI Assistant Chat tab for full-viewport chat focus) ── */}
+            {activeTab !== 'chat' && (
             <div className="cca-exact-top-header-card">
                 <div className="cca-exact-header-left">
                     <div className="cca-exact-title-wrap">
@@ -1016,6 +1222,7 @@ const AIAssistant = () => {
                     <div className="cca-tsi-sub">of {formatTokens(totalTokens)} hospital quota</div>
                 </div>
             </div>
+            )}
 
             {/* ── Compact Top Row: Search Bar (Left) + 3 Segmented Tabs (Right) Side-by-Side ── */}
             <div className="cca-controls-top-row">
@@ -1811,8 +2018,9 @@ const AIAssistant = () => {
                                 </div>
 
                                 <div
+                                    ref={chatStreamRef}
                                     className="cca-exact-chat-stream dedicated"
-                                    data-lenis-prevent
+                                    data-lenis-prevent="true"
                                 >
                                     {chatMessages.map((msg, i) => (
                                         <AIResponseRenderer
@@ -1860,28 +2068,90 @@ const AIAssistant = () => {
                                     </button>
                                 </div>
 
+                                {chatAttachments.length > 0 && (
+                                    <div className="cca-chat-attachments-bar">
+                                        {chatAttachments.map((file, idx) => (
+                                            <div key={`${file.name}-${file.size}-${idx}`} className="cca-chat-attachment-chip">
+                                                <span>{file.type === 'application/pdf' || /\.pdf$/i.test(file.name) ? '📄' : '🖼️'}</span>
+                                                <span className="cca-chat-attachment-name" title={file.name}>{file.name}</span>
+                                                <span className="cca-chat-attachment-size">
+                                                    {file.size >= 1024 * 1024
+                                                        ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+                                                        : `${Math.max(1, Math.round(file.size / 1024))} KB`}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    className="cca-chat-attachment-remove"
+                                                    onClick={() => handleRemoveChatAttachment(idx)}
+                                                    title="Remove attachment"
+                                                    aria-label={`Remove ${file.name}`}
+                                                >
+                                                    <FiX size={11} />
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+
                                 <div className="cca-exact-chat-input-box">
+                                    <input
+                                        ref={chatFileInputRef}
+                                        type="file"
+                                        accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+                                        multiple
+                                        style={{ display: 'none' }}
+                                        onChange={handleChatFileSelect}
+                                    />
                                     <div className="cca-exact-chat-input-row">
                                         <div className="cca-chat-input-actions-left">
-                                            <button type="button" className="cca-chat-ico-btn" title="Attach report / media"><FiPaperclip size={17} /></button>
-                                            <button type="button" className="cca-chat-ico-btn" title="Voice dictation"><FiMic size={17} /></button>
+                                            <button
+                                                type="button"
+                                                className="cca-chat-ico-btn"
+                                                title={chatDisabled ? chatPlaceholder : 'Attach PDF or image report'}
+                                                onClick={() => !chatDisabled && chatFileInputRef.current?.click()}
+                                                disabled={chatDisabled || isChatLoading}
+                                            >
+                                                <FiPaperclip size={17} />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={`cca-chat-ico-btn ${isMicListening ? 'mic-active' : ''}`}
+                                                title={isMicListening ? 'Stop voice dictation (Listening...)' : 'Voice dictation'}
+                                                onClick={handleToggleMic}
+                                                disabled={chatDisabled}
+                                            >
+                                                <FiMic size={17} />
+                                            </button>
                                         </div>
 
-                                        <input
-                                            type="text"
+                                        <textarea
+                                            rows={1}
                                             className="cca-exact-chat-input"
                                             placeholder={chatPlaceholder}
                                             value={chatInput}
                                             onChange={(e) => setChatInput(e.target.value)}
-                                            onKeyDown={(e) => e.key === 'Enter' && !chatDisabled && handleChatSend()}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter' && !e.shiftKey) {
+                                                    e.preventDefault();
+                                                    if (!chatDisabled && (chatInput.trim() || chatAttachments.length > 0) && !isChatLoading) {
+                                                        handleChatSend();
+                                                    }
+                                                }
+                                            }}
                                             disabled={chatDisabled}
                                         />
+
+                                        {isMicListening && (
+                                            <span className="cca-mic-listening-pill">
+                                                <span className="cca-mic-dot" /> Listening
+                                            </span>
+                                        )}
 
                                         <button
                                             type="button"
                                             className="cca-exact-btn-send"
                                             onClick={() => handleChatSend()}
-                                            disabled={!chatInput.trim() || isChatLoading || chatDisabled}
+                                            disabled={(!chatInput.trim() && chatAttachments.length === 0) || isChatLoading || chatDisabled}
                                             title={chatDisabled ? chatPlaceholder : 'Send message'}
                                         >
                                             <FiSend size={15} />
