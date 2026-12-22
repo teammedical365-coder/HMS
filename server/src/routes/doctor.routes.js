@@ -31,6 +31,9 @@ const {
     computeDueDateFromStart,
     computeNextDueDateFromInterval
 } = require('../models/vaccinationRecord.model');
+const { toIstDayNumber } = require('../services/vaccinationCron.service');
+
+const normalizeVaccineKey = (name) => String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
 
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
@@ -1055,33 +1058,43 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
 
                 if (effectiveHospitalId && targetPatientObjId) {
                     const todayAnchor = computeDueDateFromStart(new Date());
+                    const existingPendingRecords = await TenantVaxModel.find({
+                        hospitalId: effectiveHospitalId,
+                        patientId: targetPatientObjId,
+                        status: { $ne: 'completed' }
+                    }).select('_id appointmentId vaccineName doseNumber dueDate').lean();
+
                     for (const vItem of parsedVaccines) {
                         const vName = String(vItem?.vaccineName || vItem?.name || '').trim();
                         if (!vName) continue;
+                        const vKey = normalizeVaccineKey(vName);
                         const vCategory = String(vItem?.category || '').trim();
                         const doseNum = Math.max(1, Number(vItem.doseNumber) || 1);
-
-                        const alreadyExists = await TenantVaxModel.findOne({
-                            hospitalId: effectiveHospitalId,
-                            patientId: targetPatientObjId,
-                            appointmentId: appointment._id,
-                            vaccineName: vName,
-                            doseNumber: doseNum
-                        }).select('_id').lean();
-                        if (alreadyExists) continue;
 
                         const rawDueInput = vItem.scheduledDate || vItem.dueDate;
                         let dueDt = rawDueInput ? computeDueDateFromStart(rawDueInput) : todayAnchor;
                         if (dueDt < todayAnchor) {
                             dueDt = todayAnchor;
                         }
+                        const targetDueDay = toIstDayNumber(dueDt);
+
+                        // Prevent duplicate pending records for the same patient, normalized vaccine name & date (or same appointment/dose)
+                        const alreadyExists = existingPendingRecords.some((existing) => {
+                            if (normalizeVaccineKey(existing.vaccineName) !== vKey) return false;
+                            const sameDueDay = targetDueDay !== null && toIstDayNumber(existing.dueDate) === targetDueDay;
+                            const sameApptDose = String(existing.appointmentId || '') === String(appointment._id)
+                                && Number(existing.doseNumber) === doseNum;
+                            return sameDueDay || sameApptDose;
+                        });
+                        if (alreadyExists) continue;
+
                         const { nextDate, intervalDays, intervalLabel } = computeNextDueDateFromInterval(
                             dueDt,
                             vItem.nextInterval || vItem.interval || '',
                             vItem.customNextDate || null
                         );
 
-                        await TenantVaxModel.create({
+                        const createdVax = await TenantVaxModel.create({
                             hospitalId: effectiveHospitalId,
                             patientId: targetPatientObjId,
                             patientName: pName,
@@ -1105,6 +1118,7 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
                             },
                             notes: String(vItem.notes || '').trim()
                         });
+                        existingPendingRecords.push(createdVax.toObject ? createdVax.toObject() : createdVax);
                         vaccinationRecordsCreated += 1;
                     }
                 }

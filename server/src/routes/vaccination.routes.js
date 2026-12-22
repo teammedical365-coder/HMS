@@ -17,6 +17,8 @@ const {
 const { sendVaccinationConfirmationEmail } = require('../services/vaccinationEmail.service');
 const { toIstDayNumber, runDailyVaccinationReminders } = require('../services/vaccinationCron.service');
 
+const normalizeVaccineKey = (name) => String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+
 const CLINICAL_ROLES = new Set([
     'doctor', 'clinic doctor', 'clinicdoctor', 'resident', 'resident doctor', 'residentdoctor',
     'doctor_assistant', 'doctor assistant', 'doctorassistant', 'assistant', 'clinical assistant', 'clinicalassistant',
@@ -254,6 +256,7 @@ router.get('/dashboard', verifyToken, resolveTenant, async (req, res) => {
         const upcoming = [];
         const overdue = [];
         const completed = [];
+        const seenPendingKeys = new Set();
 
         for (const rawRec of records) {
             const p = patientMap.get(String(rawRec.patientId));
@@ -277,6 +280,12 @@ router.get('/dashboard', verifyToken, resolveTenant, async (req, res) => {
             }
 
             const dueNum = toIstDayNumber(rec.dueDate);
+            const dedupeKey = `${String(rec.patientId || rec.patientMrn || rec._id)}|${normalizeVaccineKey(rec.vaccineName)}|${dueNum ?? 'nodate'}`;
+            if (seenPendingKeys.has(dedupeKey)) {
+                continue;
+            }
+            seenPendingKeys.add(dedupeKey);
+
             if (rec.status === 'missed' || (dueNum !== null && todayNum !== null && dueNum < todayNum)) {
                 overdue.push({ ...rec, isOverdue: true, daysOverdue: todayNum && dueNum ? todayNum - dueNum : 0 });
             } else if (dueNum !== null && todayNum !== null && dueNum === todayNum) {
@@ -539,30 +548,62 @@ router.post('/:id/complete', verifyToken, resolveTenant, async (req, res) => {
             if (trimmedNextName && nextDoseDate) {
                 // Assistant explicitly picked next vaccine (same or different) and next due date
                 const explicitNext = computeDueDateFromStart(nextDoseDate);
+                const explicitNextDay = toIstDayNumber(explicitNext);
+                const targetKey = normalizeVaccineKey(trimmedNextName);
                 effectiveNextDate = explicitNext;
                 effectiveNextVaccine = trimmedNextName;
-                const sameVaccine = trimmedNextName.toLowerCase() === String(record.vaccineName || '').trim().toLowerCase();
+                const sameVaccine = targetKey === normalizeVaccineKey(record.vaccineName);
                 const nextDoseNum = sameVaccine ? (Number(record.doseNumber) || 1) + 1 : 1;
 
-                const createdNext = await VaccinationRecord.create({
+                // Reuse any existing pending record for the same patient & normalized vaccine (on the same due date or appointment)
+                const pendingForPatient = await VaccinationRecord.find({
                     hospitalId,
                     patientId: record.patientId,
-                    patientName: record.patientName || patient?.name || '',
-                    patientMrn: record.patientMrn || patient?.patientId || patient?.mrn || '',
-                    parentEmail: effectiveEmail,
-                    patientPhone: record.patientPhone || patient?.phone || '',
-                    category: String(nextVaccineCategory || record.category || '').trim(),
-                    vaccineName: trimmedNextName,
-                    doseNumber: nextDoseNum,
-                    scheduleTemplate: 'ASSISTANT_FOLLOWUP',
-                    status: 'pending',
-                    dueDate: explicitNext,
-                    prescribedBy: record.prescribedBy || undefined,
-                    appointmentId: record.appointmentId || null,
-                    notes: `Follow-up scheduled after ${record.vaccineName} (Dose #${record.doseNumber})`
+                    _id: { $ne: record._id },
+                    status: 'pending'
+                }).sort({ dueDate: 1, doseNumber: 1 }).lean();
+
+                const matchingPending = pendingForPatient.find((cand) => {
+                    if (normalizeVaccineKey(cand.vaccineName) !== targetKey) return false;
+                    const candDay = toIstDayNumber(cand.dueDate);
+                    const sameDate = explicitNextDay !== null && candDay === explicitNextDay;
+                    const sameAppt = record.appointmentId && cand.appointmentId && String(cand.appointmentId) === String(record.appointmentId);
+                    return sameDate || sameAppt;
                 });
-                nextPendingDose = createdNext.toObject();
-                nextVaccineLabel = createdNext.vaccineName;
+
+                if (matchingPending) {
+                    const updatedFields = {
+                        dueDate: explicitNext,
+                        ...(effectiveEmail ? { parentEmail: effectiveEmail } : {}),
+                        ...(nextVaccineCategory ? { category: String(nextVaccineCategory).trim() } : {})
+                    };
+                    await VaccinationRecord.updateOne(
+                        { _id: matchingPending._id },
+                        { $set: updatedFields }
+                    );
+                    nextPendingDose = { ...matchingPending, ...updatedFields };
+                    nextVaccineLabel = matchingPending.vaccineName;
+                } else {
+                    const createdNext = await VaccinationRecord.create({
+                        hospitalId,
+                        patientId: record.patientId,
+                        patientName: record.patientName || patient?.name || '',
+                        patientMrn: record.patientMrn || patient?.patientId || patient?.mrn || '',
+                        parentEmail: effectiveEmail,
+                        patientPhone: record.patientPhone || patient?.phone || '',
+                        category: String(nextVaccineCategory || record.category || '').trim(),
+                        vaccineName: trimmedNextName,
+                        doseNumber: nextDoseNum,
+                        scheduleTemplate: 'ASSISTANT_FOLLOWUP',
+                        status: 'pending',
+                        dueDate: explicitNext,
+                        prescribedBy: record.prescribedBy || undefined,
+                        appointmentId: record.appointmentId || null,
+                        notes: `Follow-up scheduled after ${record.vaccineName} (Dose #${record.doseNumber})`
+                    });
+                    nextPendingDose = createdNext.toObject();
+                    nextVaccineLabel = createdNext.vaccineName;
+                }
             } else if (scheduleNext === undefined) {
                 // Backward compatibility (e.g., PatientVaccinationCard quick-complete or pre-scheduled UIP series)
                 let existingPending = await VaccinationRecord.findOne({

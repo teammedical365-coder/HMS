@@ -365,10 +365,10 @@ router.post('/send', emailOtpSendLimiter, async (req, res) => {
                             user = fallbackUser;
                         } else {
                             console.log(`[Auth] User '${normalizedEmail}' belongs to hospital '${fallbackUser.hospitalId}', not requested tenant '${resolvedHospitalId}'.`);
-                            return res.status(404).json({ success: false, message: 'User not found in this hospital tenant.' });
+                            return res.status(404).json({ success: false, message: 'No account found with this email or Practitioner ID.' });
                         }
                     } else {
-                        return res.status(404).json({ success: false, message: 'User not found' });
+                        return res.status(404).json({ success: false, message: 'No account found with this email or Practitioner ID.' });
                     }
                 }
             } else {
@@ -377,7 +377,7 @@ router.post('/send', emailOtpSendLimiter, async (req, res) => {
         }
 
         if (!user) {
-            return res.status(404).json({ success: false, message: 'User not found' });
+            return res.status(404).json({ success: false, message: 'No account found with this email or Practitioner ID.' });
         }
 
         // ── Login-type–specific validation ────────────────────────────────────
@@ -471,7 +471,7 @@ router.post('/send', emailOtpSendLimiter, async (req, res) => {
         // ── Verify password ───────────────────────────────────────────────────
         const isPasswordValid = await user.comparePassword(password);
         if (!isPasswordValid) {
-            return res.status(401).json({ success: false, message: 'Invalid email or password' });
+            return res.status(401).json({ success: false, message: 'Incorrect password. Please try again.' });
         }
 
         // ── PREDEFINED DEMO USERS (SERVER-SIDE OTP BYPASS) ───────────────────────

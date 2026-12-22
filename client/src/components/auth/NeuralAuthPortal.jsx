@@ -47,6 +47,7 @@ const NeuralAuthPortal = ({
   const shouldShowUnderline = !isSuperAdminPortal && (showUnderline || title === 'Sign In');
 
   const [credentials, setCredentials] = useState({ id: initialId || '', password: '' });
+  const [validationError, setValidationError] = useState('');
 
   useEffect(() => {
     if (initialId && !credentials.id) {
@@ -72,13 +73,29 @@ const NeuralAuthPortal = ({
   }, [otpStep, resendTimer]);
 
   const handleCredentialChange = (e) => {
+    if (validationError) setValidationError('');
     setCredentials((prev) => ({ ...prev, [e.target.name]: e.target.value }));
   };
 
   const handleLoginSubmit = (e) => {
     e.preventDefault();
+    const trimmedId = String(credentials.id || '').trim();
+    const pwd = String(credentials.password || '');
+    if (!trimmedId && !pwd) {
+      setValidationError(`Please enter your ${idLabel.toLowerCase()} and ${passkeyLabel.toLowerCase()}.`);
+      return;
+    }
+    if (!trimmedId) {
+      setValidationError(`Please enter your ${idLabel.toLowerCase()}.`);
+      return;
+    }
+    if (!pwd) {
+      setValidationError(`Please enter your ${passkeyLabel.toLowerCase()}.`);
+      return;
+    }
+    setValidationError('');
     if (onLoginSubmit) {
-      onLoginSubmit(credentials);
+      onLoginSubmit({ ...credentials, id: trimmedId });
     }
   };
 
@@ -202,8 +219,8 @@ const NeuralAuthPortal = ({
                 <i className="fa-solid fa-shield-halved" />
               </div>
               <div className="med-feature-info">
-                <h4>Secure & Compliant</h4>
-                <p>256-bit encryption & HIPAA compliant</p>
+                <h4>Secure & Protected</h4>
+                <p>Encrypted connections & role-based access control</p>
               </div>
               <div className="med-feature-status">
                 <span className="med-status-pulse pulse-teal" />
@@ -318,10 +335,10 @@ const NeuralAuthPortal = ({
               </div>
             )}
 
-            {error && (
+            {(validationError || error) && (
               <div className="med-alert med-alert-error">
                 <RiAlertLine style={{ fontSize: '18px', flexShrink: 0 }} />
-                <span>{error}</span>
+                <span>{validationError || error}</span>
               </div>
             )}
 
@@ -347,7 +364,7 @@ const NeuralAuthPortal = ({
                     <span>CONCURRENT SESSION ACTIVE</span>
                   </div>
                   <span className="med-session-shield-tag">
-                    <i className="fa-solid fa-shield-halved" /> HIPAA Security
+                    <i className="fa-solid fa-shield-halved" /> Session Security
                   </span>
                 </div>
 
@@ -425,7 +442,7 @@ const NeuralAuthPortal = ({
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.25 }}
                 >
-                  <form onSubmit={handleLoginSubmit}>
+                  <form onSubmit={handleLoginSubmit} noValidate>
                     {/* Identifier Input */}
                     <div className="med-input-group">
                       <label className="med-label-email">{idLabel}</label>
@@ -490,7 +507,7 @@ const NeuralAuthPortal = ({
                     <button
                       type="submit"
                       className="med-btn-primary"
-                      disabled={loading || !credentials.id || !credentials.password}
+                      disabled={loading}
                     >
                       {loading ? (
                         <>

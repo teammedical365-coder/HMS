@@ -139,7 +139,6 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                 { label: 'Immunization Tracker', path: '/assistant/immunization', icon: <FiShield />, prefetchKey: 'asst_vax', prefetchFn: () => import('../../pages/assistant/DoctorAssistantImmunization') },
                 { label: 'Patient Queue', path: '/assistant/queue', icon: <FiUsers />, prefetchKey: 'asst_queue', prefetchFn: () => import('../../pages/assistant/DoctorAssistantQueue') },
                 { label: 'IPD Clinical Records', path: '/doctor/ipd-patients', icon: <FiActivity />, prefetchKey: 'asst_ipd', prefetchFn: () => import('../../pages/doctors/DoctorIPDPatients') },
-                { label: 'Question Library', path: '/assistant/question-library', icon: <FiFileText />, prefetchKey: 'asst_ql', prefetchFn: () => import('../../pages/assistant/DoctorAssistantQuestionLibrary') },
             ];
         }
         const uLocal = safeReadStorageJson('user', {});

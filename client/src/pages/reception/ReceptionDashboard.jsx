@@ -2281,7 +2281,12 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                     y += 5;
                     doc.text('Thank you for choosing ' + hName, 105, y, { align: 'center' });
                     const receiptPatientId = bookingRes.appointment?.patientId || 'Patient';
-                    setPendingDownload({ doc, filename: `Receipt_${receiptPatientId}.pdf`, title: 'Registration Receipt' });
+                    const isRebookingAction = Boolean(selectedPatientId) && !isPatientPortal;
+                    if (isRebookingAction) {
+                        setPendingDownload(null);
+                    } else {
+                        setPendingDownload({ doc, filename: `Receipt_${receiptPatientId}.pdf`, title: 'Registration Receipt' });
+                    }
 
                     setPaymentScreenshot(null);
                     setPolicyDraft({ ...EMPTY_POLICY_DRAFT });
@@ -2316,9 +2321,9 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                         return;
                     } else {
                         const successMsg = selectedPatientId
-                            ? `Appointment Booked Successfully!${tokenMsg}`
+                            ? `Appointment rebooked successfully${tokenMsg}`
                             : `Patient Registered & Assigned to Doctor!${tokenMsg}`;
-                        toast.success(successMsg);
+                        toast.success(successMsg, { duration: 3000 });
                         setSelectedPatientId(null);
                         navigate('/reception/patient-desk', { replace: true });
                     }

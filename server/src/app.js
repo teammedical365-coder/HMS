@@ -75,6 +75,7 @@ app.use(compression({
 const ALLOWED_EXACT_ORIGINS = new Set([
     'https://medical365.in',
     'https://www.medical365.in',
+    'https://hms.vatsalyavns.co.in',
     'https://hms-react-native-app-alpha.vercel.app'
 ]);
 
@@ -142,30 +143,28 @@ function setDomainCache(domain, val) {
     verifiedDomainCache.set(domain, val);
 }
 
-// Preflight & CORS Header Fallback (Guarantees preflight OPTIONS 204 response with proper CORS headers)
+// Preflight & CORS Header Fallback (Guarantees preflight OPTIONS 204 response for fast-path allowlisted origins,
+// while letting unrecognized custom domains flow through to cors(corsOptions) for DB/cache verification)
 app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin) {
-        const allowed = isAllowedOrigin(origin);
-        if (allowed) {
-            res.setHeader('Access-Control-Allow-Origin', origin);
-            res.setHeader('Access-Control-Allow-Credentials', 'true');
-            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
-            const requestHeaders = req.headers['access-control-request-headers'];
-            const defaultAllowedHeaders = 'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-tenant-subdomain, x-hospital-id, x-client-version, x-portal-type, x-app-type, x-offline-ping, X-Offline-Ping, x-client-operation-id, X-Client-Operation-Id, Cache-Control, Pragma, Expires';
+    const allowed = !origin || isAllowedOrigin(origin);
 
-            res.setHeader(
-                'Access-Control-Allow-Headers',
-                requestHeaders ? `${defaultAllowedHeaders}, ${requestHeaders}` : defaultAllowedHeaders
-            );
-            res.setHeader('Access-Control-Max-Age', '86400');
-        } else if (req.method === 'OPTIONS') {
-            return res.status(403).json({ success: false, message: 'CORS origin not allowed' });
-        }
+    if (origin && allowed) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
+        const requestHeaders = req.headers['access-control-request-headers'];
+        const defaultAllowedHeaders = 'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-tenant-subdomain, x-hospital-id, x-client-version, x-portal-type, x-app-type, x-offline-ping, X-Offline-Ping, x-client-operation-id, X-Client-Operation-Id, Cache-Control, Pragma, Expires';
+
+        res.setHeader(
+            'Access-Control-Allow-Headers',
+            requestHeaders ? `${defaultAllowedHeaders}, ${requestHeaders}` : defaultAllowedHeaders
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
     }
 
-    // Instant response to OPTIONS preflight
-    if (req.method === 'OPTIONS') {
+    // Instant 204 response ONLY when fast-path allowed (unrecognized origins fall through to corsOptions)
+    if (req.method === 'OPTIONS' && allowed) {
         return res.status(204).end();
     }
     next();

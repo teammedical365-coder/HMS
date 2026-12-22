@@ -1079,15 +1079,6 @@ const DoctorPatientDetails = () => {
             // Immediately lock UI and update appointment status locally
             setIsLocked(true);
 
-            // Transition check to Reception
-            if (await confirmToast("Consultation Completed. Do you want to transition to the Reception Desk to Admit/Hospitalize this patient?", { title: "Admit Patient?", danger: false, confirmText: "Go to Reception", cancelText: "Stay Here" })) {
-                const patientData = appointment?.userId || appointment?.clinicPatientId || appointment;
-                navigate('/reception/dashboard?view=intake', { state: { patient: patientData } });
-                return;
-            } else {
-                toast.success("Consultation completed successfully!");
-            }
-
             setAppointment(prev => ({
                 ...prev,
                 status: 'completed',
@@ -1108,9 +1099,13 @@ const DoctorPatientDetails = () => {
                 }
             }));
 
-            // 3. Generate & download official Prescription PDF with toast notification
-            generatePrescriptionPDF(true);
-            toast.success("Official Prescription PDF downloaded successfully!", { duration: 3000 });
+            await confirmToast("Consultation saved successfully.", {
+                title: "Prescription Completed",
+                danger: false,
+                confirmText: "OK",
+                hideCancel: true
+            });
+            toast.success("Prescription completed successfully!");
         } catch (err) {
             toast.error("Error: " + (err.response?.data?.message || err.message));
         } finally { setSaving(false); }

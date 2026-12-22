@@ -255,9 +255,8 @@ router.post('/login', loginLimiter, async (req, res) => {
     if (!user) {
       if (resolvedHospitalId) {
           console.log(`[Auth] User '${normalizedEmail}' not found in hospital tenant '${resolvedHospitalId}'.`);
-          return res.status(401).json({ success: false, message: 'User not found in this hospital tenant.' });
       }
-      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+      return res.status(404).json({ success: false, message: 'No account found with this email or Practitioner ID.' });
     }
 
     // Central admins must use their dedicated login pages — use generic message to avoid enumeration
@@ -269,7 +268,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     // Validate password FIRST to fail-fast on bad attempts without hitting Role DB queries
     const isPasswordValid = await user.comparePassword(password);
     if (!isPasswordValid) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+      return res.status(401).json({ success: false, message: 'Incorrect password. Please try again.' });
     }
 
     // Dynamic validation: user must have a valid role assigned

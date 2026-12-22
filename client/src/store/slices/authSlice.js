@@ -16,6 +16,40 @@ const persistAuthSession = (token, user) => {
 // OTP-Based Login Thunks
 // ══════════════════════════════════════════════════════════════════════════════
 
+/** Map Axios / HTTP auth failures to clean, non-technical messages for end users */
+export const formatSignInError = (error, fallback = 'Unable to sign in right now. Please try again.') => {
+  const status = error?.response?.status;
+  const serverMsg = String(error?.response?.data?.message || '').trim();
+  const rawMsg = String(error?.message || '').trim();
+
+  if (
+    error?._offline ||
+    !error?.response ||
+    error?.code === 'ERR_NETWORK' ||
+    error?.code === 'ECONNABORTED' ||
+    /network error|requires an internet connection|failed to fetch|timeout of/i.test(rawMsg)
+  ) {
+    return 'Unable to connect. Please check your internet connection and try again.';
+  }
+
+  if (status === 404 || /user not found|no account found/i.test(serverMsg)) {
+    return 'No account found with this email or Practitioner ID.';
+  }
+
+  if (status === 401) {
+    if (/invalid email or password|incorrect password/i.test(serverMsg)) {
+      return 'Incorrect password. Please try again.';
+    }
+    return serverMsg || 'Incorrect password. Please try again.';
+  }
+
+  if (status >= 500) {
+    return 'Something went wrong while signing in. Please try again in a moment.';
+  }
+
+  return serverMsg || fallback;
+};
+
 /** Pacific Hospital Interactive Demo One-Click Login (OTP-free for Pacific Hospital ONLY) */
 export const pacificDemoLogin = createAsyncThunk(
   'auth/pacificDemoLogin',
@@ -31,7 +65,7 @@ export const pacificDemoLogin = createAsyncThunk(
       }
       return rejectWithValue(response.message || 'Pacific Demo login failed');
     } catch (error) {
-      return rejectWithValue(error.response?.data?.message || error.message || 'Pacific Demo login failed');
+      return rejectWithValue(formatSignInError(error, 'Pacific Demo login failed'));
     }
   }
 );
@@ -51,7 +85,7 @@ export const pacificDemoSwitchRole = createAsyncThunk(
       }
       return rejectWithValue(response.message || 'Account switch failed');
     } catch (error) {
-      return rejectWithValue(error.response?.data?.message || error.message || 'Account switch failed');
+      return rejectWithValue(formatSignInError(error, 'Account switch failed'));
     }
   }
 );
@@ -69,12 +103,10 @@ export const sendOtp = createAsyncThunk(
         }
         return response;
       }
-      return rejectWithValue(response.message || 'Failed to send OTP');
+      return rejectWithValue(response.message || 'Unable to sign in right now. Please try again.');
     } catch (error) {
       console.error('[authSlice] sendOtp error caught:', error);
-      const errMsg = error.response?.data?.message || error.message || 'Failed to send OTP';
-      const networkCode = error.code ? ` (${error.code})` : '';
-      return rejectWithValue(errMsg + networkCode);
+      return rejectWithValue(formatSignInError(error));
     }
   }
 );
@@ -96,7 +128,7 @@ export const verifyOtp = createAsyncThunk(
     } catch (error) {
       const data = error.response?.data;
       return rejectWithValue({
-        message: data?.message || 'OTP verification failed',
+        message: formatSignInError(error, 'OTP verification failed'),
         otpExpired: data?.otpExpired || false,
         attemptsRemaining: data?.attemptsRemaining,
       });
@@ -113,7 +145,7 @@ export const resendOtp = createAsyncThunk(
       if (response.success) return response;
       return rejectWithValue(response.message || 'Failed to resend OTP');
     } catch (error) {
-      return rejectWithValue(error.response?.data?.message || 'Failed to resend OTP');
+      return rejectWithValue(formatSignInError(error, 'Failed to resend OTP'));
     }
   }
 );
@@ -130,7 +162,7 @@ export const forceLogin = createAsyncThunk(
       }
       return rejectWithValue(response.message || 'Failed to complete login');
     } catch (error) {
-      return rejectWithValue(error.response?.data?.message || 'Failed to complete login');
+      return rejectWithValue(formatSignInError(error, 'Failed to complete login'));
     }
   }
 );
@@ -150,7 +182,7 @@ export const loginUser = createAsyncThunk(
       }
       return rejectWithValue(response.message || 'Login failed');
     } catch (error) {
-      return rejectWithValue(error.response?.data?.message || 'Login failed');
+      return rejectWithValue(formatSignInError(error, 'Login failed'));
     }
   }
 );

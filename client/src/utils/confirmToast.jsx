@@ -28,6 +28,7 @@ export const confirmToast = (message, options = {}) => {
     const confirmLabel = (typeof options === 'object' && options.confirmText) || 'Delete';
     const cancelLabel = (typeof options === 'object' && options.cancelText) || 'Cancel';
     const isDanger = typeof options === 'object' && options.danger !== undefined ? options.danger : true;
+    const hideCancel = Boolean(typeof options === 'object' && options.hideCancel);
     const title = (typeof options === 'object' && options.title) || (isDanger ? 'Confirm Deletion' : 'Please Confirm');
 
     const handleConfirm = () => {
@@ -52,6 +53,7 @@ export const confirmToast = (message, options = {}) => {
       confirmLabel,
       cancelLabel,
       isDanger,
+      hideCancel,
       onConfirm: handleConfirm,
       onCancel: handleCancel,
     };
@@ -240,13 +242,15 @@ export const ConfirmModalHost = () => {
 
         {modal.type !== 'prompt' && (
           <div className="confirm-modal-actions">
-            <button
-              type="button"
-              className="confirm-btn-cancel"
-              onClick={modal.onCancel}
-            >
-              {modal.cancelLabel}
-            </button>
+            {!modal.hideCancel && (
+              <button
+                type="button"
+                className="confirm-btn-cancel"
+                onClick={modal.onCancel}
+              >
+                {modal.cancelLabel}
+              </button>
+            )}
             <button
               type="button"
               className={modal.isDanger ? 'confirm-btn-danger' : 'confirm-btn-primary'}

@@ -703,7 +703,7 @@
 
 /* Content Area */
 .erp-page-content {
-  padding: 16px 20px;
+  padding: 10px 14px;
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -712,6 +712,7 @@
 
 .erp-page-content.erp-fullbleed-content,
 .erp-page-content:has(.dpd-page-wrapper),
+.erp-page-content:has(.da-container),
 .erp-page-content:has(.rtm-page),
 .erp-page-content:has(.centraladmin-page),
 .erp-page-content:has(.ha-billing-page),

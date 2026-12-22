@@ -228,14 +228,28 @@ const ImmunizationTrackerPanel = () => {
             return mrn && r.patientMrn && String(r.patientMrn) === mrn;
         };
 
-        const dueAndOverdue = [
+        const dedupeByVaccineAndDate = (items) => {
+            const seen = new Set();
+            return items.filter((item) => {
+                const nameKey = String(item.vaccineName || '').toLowerCase().replace(/\s+/g, ' ').trim();
+                const dateKey = toDateInput(item.dueDate) || 'nodate';
+                const key = `${nameKey}|${dateKey}`;
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
+        };
+
+        const dueAndOverdue = dedupeByVaccineAndDate([
             ...(dashboard.overdue || []).filter(belongsToPatient),
             ...(dashboard.dueToday || []).filter(belongsToPatient)
-        ].sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate));
+        ].sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate)));
 
-        const upcoming = (dashboard.upcoming || [])
-            .filter(belongsToPatient)
-            .sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate));
+        const upcoming = dedupeByVaccineAndDate(
+            (dashboard.upcoming || [])
+                .filter(belongsToPatient)
+                .sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate))
+        );
 
         const completed = (dashboard.completed || [])
             .filter(belongsToPatient)
