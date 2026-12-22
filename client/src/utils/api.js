@@ -2308,4 +2308,16 @@ export const patientPolicyAPI = {
     }
 };
 
+// ── CHILD IMMUNIZATION & VACCINATION TRACKER API ─────────────────────────────
+export const vaccinationAPI = {
+    getScheduleTemplate: async () => (await apiClient.get('/api/vaccinations/schedule-template')).data,
+    searchPatients: async (q = '') => (await apiClient.get(`/api/vaccinations/patients/search?q=${encodeURIComponent(q)}`)).data,
+    getPatientTimeline: async (patientId) => (await apiClient.get(`/api/vaccinations/patient/${patientId}`)).data,
+    getDashboard: async (search = '') => (await apiClient.get(`/api/vaccinations/dashboard${search ? `?search=${encodeURIComponent(search)}` : ''}`)).data,
+    assignSchedule: async (payload) => (await apiClient.post('/api/vaccinations/assign-schedule', payload)).data,
+    completeDose: async (id, payload) => (await apiClient.post(`/api/vaccinations/${id}/complete`, payload)).data,
+    deleteDose: async (id) => (await apiClient.delete(`/api/vaccinations/${id}`)).data,
+    triggerReminders: async () => (await apiClient.post('/api/vaccinations/trigger-reminders')).data,
+};
+
 

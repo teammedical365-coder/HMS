@@ -274,6 +274,14 @@ server.listen(PORT, '0.0.0.0', () => {
             console.warn('⚠️ [ABDM M3 Worker Warning]:', m3WorkerErr.message);
         }
 
+        // 6c. Start daily 09:00 AM IST Child Immunization Email Reminder Cron
+        try {
+            const { startVaccinationReminderCron } = require('./src/services/vaccinationCron.service');
+            startVaccinationReminderCron();
+        } catch (vaccCronErr) {
+            console.warn('⚠️ [Vaccination Cron Warning]:', vaccCronErr.message);
+        }
+
         if (DEPLOYMENT_MODE === 'local') {
             // Start sync service — pushes stats to cloud every 15 min
             const syncService = require('./src/utils/syncService');

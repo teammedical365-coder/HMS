@@ -58,6 +58,7 @@ const otRoutes = require('./routes/ot.routes');
 const compression = require('compression');
 const referralRoutes = require('./routes/referral.routes');
 const vialRoutes = require('./routes/vial.routes');
+const vaccinationRoutes = require('./routes/vaccination.routes');
 
 const app = express();
 
@@ -460,6 +461,7 @@ app.use('/api/beds', bedRoutes);
 app.use('/api/ot', otRoutes);
 app.use('/api/referrals', referralRoutes);
 app.use('/api/vials', vialRoutes);
+app.use('/api/vaccinations', vaccinationRoutes);
 app.use('/api/assistant', require('./routes/assistant.routes'));
 app.use('/api/ipd-clinical', require('./routes/ipdClinical.routes'));
 app.use('/api/ipd-nursing', require('./routes/ipdNursing.routes'));

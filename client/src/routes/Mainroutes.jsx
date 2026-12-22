@@ -197,6 +197,7 @@ const RealTimeMonitoring = lazy(() => import('../pages/monitoring/RealTimeMonito
 
 // Doctor Assistant / Clinical Assistant Pages
 const DoctorAssistantDashboard = lazy(() => import('../pages/assistant/DoctorAssistantDashboard'));
+const DoctorAssistantImmunization = lazy(() => import('../pages/assistant/DoctorAssistantImmunization'));
 const DoctorAssistantQueue = lazy(() => import('../pages/assistant/DoctorAssistantQueue'));
 const DoctorAssistantQuestionLibrary = lazy(() => import('../pages/assistant/DoctorAssistantQuestionLibrary'));
 const DoctorAssistantPreparation = lazy(() => import('../pages/assistant/DoctorAssistantPreparation'));
@@ -748,6 +749,7 @@ const MainRoutes = () => {
 
                                 {/* Doctor Assistant / Clinical Assistant Pages */}
                                 <Route path="assistant/dashboard" element={<ProtectedRoute allowedRoles={['doctor_assistant', 'doctor assistant', 'doctorassistant', 'assistant', 'clinical assistant', 'clinicalassistant', 'hospitaladmin', 'centraladmin', 'superadmin']}><DoctorAssistantDashboard /></ProtectedRoute>} />
+                                <Route path="assistant/immunization" element={<ProtectedRoute allowedRoles={['doctor_assistant', 'doctor assistant', 'doctorassistant', 'assistant', 'clinical assistant', 'clinicalassistant', 'hospitaladmin', 'centraladmin', 'superadmin']}><DoctorAssistantImmunization /></ProtectedRoute>} />
                                 <Route path="assistant/queue" element={<ProtectedRoute allowedRoles={['doctor_assistant', 'doctor assistant', 'doctorassistant', 'assistant', 'clinical assistant', 'clinicalassistant', 'hospitaladmin', 'centraladmin', 'superadmin']}><DoctorAssistantQueue /></ProtectedRoute>} />
                                 <Route path="assistant/question-library" element={<ProtectedRoute allowedRoles={['doctor_assistant', 'doctor assistant', 'doctorassistant', 'assistant', 'clinical assistant', 'clinicalassistant', 'hospitaladmin', 'centraladmin', 'superadmin']}><DoctorAssistantQuestionLibrary /></ProtectedRoute>} />
                                 <Route path="assistant/preparation/:appointmentId" element={<ProtectedRoute allowedRoles={['doctor_assistant', 'doctor assistant', 'doctorassistant', 'assistant', 'clinical assistant', 'clinicalassistant', 'hospitaladmin', 'centraladmin', 'superadmin']}><DoctorAssistantPreparation /></ProtectedRoute>} />

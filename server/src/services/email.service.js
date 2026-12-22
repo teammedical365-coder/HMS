@@ -645,6 +645,7 @@ Powered by Medical365`;
 }
 
 module.exports = {
+    transporter,
     sendAppointmentConfirmationEmail,
     sendLoginOtpEmail,
     sendStaffWelcomeEmail,

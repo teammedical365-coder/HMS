@@ -26,6 +26,11 @@ const {
     stripVitalsKeys,
     hasActualVitalsChange,
 } = require('../utils/clinicalAuthorization');
+const {
+    VaccinationRecord: MasterVaccinationRecord,
+    computeDueDateFromStart,
+    computeNextDueDateFromInterval
+} = require('../models/vaccinationRecord.model');
 
 const ALLOWED_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
 const upload = multer({
@@ -578,12 +583,24 @@ router.get('/appointments/:id', verifyToken, requireClinicalStaff, async (req, r
 
         if (!appointment) return res.status(404).json({ success: false, message: 'Not found or unauthorized' });
 
-        // Fetch doctor's specific departments, fallback to hospital departments
+        // Fetch doctor's specific departments (User.departments -> Doctor profile specialty/departments -> hospital fallback)
         const doctorUser = await User.findOne({ _id: req.user.id || req.user.userId, hospitalId }).populate('hospitalId');
+        const doctorProfile = doctorUser
+            ? await Doctor.findOne({
+                hospitalId,
+                $or: [{ userId: doctorUser._id }, ...(doctorUser.email ? [{ email: doctorUser.email }] : [])]
+            }).select('specialty departments').lean()
+            : null;
         let departments = [];
-        if (doctorUser && doctorUser.departments && doctorUser.departments.length > 0) {
+        if (doctorUser && Array.isArray(doctorUser.departments) && doctorUser.departments.length > 0) {
             departments = doctorUser.departments;
-        } else if (doctorUser && doctorUser.hospitalId && doctorUser.hospitalId.departments && doctorUser.hospitalId.departments.length > 0) {
+        } else if (doctorProfile && Array.isArray(doctorProfile.departments) && doctorProfile.departments.length > 0) {
+            departments = doctorProfile.departments;
+        } else if (doctorProfile && doctorProfile.specialty) {
+            departments = [doctorProfile.specialty];
+        } else if (doctorUser && doctorUser.specialty) {
+            departments = [doctorUser.specialty];
+        } else if (doctorUser && doctorUser.hospitalId && Array.isArray(doctorUser.hospitalId.departments) && doctorUser.hospitalId.departments.length > 0) {
             departments = doctorUser.hospitalId.departments;
         } else if (doctorUser && doctorUser.hospitalId && doctorUser.hospitalId.clinicType === 'clinic') {
             departments = ['General'];
@@ -718,6 +735,7 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
         const hasClinicalPrescriptionPayload = Boolean(
             req.file ||
             req.body?.pharmacy !== undefined ||
+            req.body?.vaccines !== undefined ||
             req.body?.diagnosis !== undefined ||
             req.body?.labTests !== undefined ||
             req.body?.dietPlan !== undefined ||
@@ -768,7 +786,7 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
                 return res.status(500).json({ success: false, message: 'File upload failed. Save prescription without file or try again.' });
             }
         }
-        const { status, diagnosis, labTests, dietPlan, pharmacy, notes, labId } = req.body;
+        const { status, diagnosis, labTests, dietPlan, pharmacy, vaccines, notes, labId } = req.body;
         const findQuery = { _id: req.params.id };
         if (req.user.hospitalId) findQuery.hospitalId = req.user.hospitalId;
         const appointment = await Appointment.findOne(findQuery);
@@ -997,7 +1015,105 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
             }
         }
 
-        res.json({ success: true, message: 'Saved', appointment });
+        // Auto-create pending VaccinationRecord entries whenever vaccines are prescribed during consultation
+        let vaccinationRecordsCreated = 0;
+        let parsedVaccines = vaccines;
+        if (typeof parsedVaccines === 'string') {
+            try { parsedVaccines = JSON.parse(parsedVaccines); } catch { parsedVaccines = []; }
+        }
+        if (Array.isArray(parsedVaccines) && parsedVaccines.length > 0) {
+            try {
+                const effectiveHospitalId = req.hospitalId || req.user.hospitalId || appointment.hospitalId;
+                const tenantModels = req.tenantDb ? getTenantModels(req.tenantDb) : null;
+                const TenantVaxModel = tenantModels?.VaccinationRecord || MasterVaccinationRecord;
+                const TenantUserModel = tenantModels?.User || User;
+
+                const targetPatientObjId = appointment.clinicPatientId || appointment.userId;
+                let pName = appointment.patientName || 'Patient';
+                let pMrn = appointment.patientId || '';
+                let pEmail = appointment.patientEmail || '';
+                let pPhone = appointment.patientPhone || '';
+
+                if (appointment.clinicPatientId) {
+                    const cp = await ClinicPatient.findOne({ _id: appointment.clinicPatientId }).select('name email phone patientUid').lean();
+                    if (cp) {
+                        pName = cp.name || pName;
+                        pEmail = cp.email || pEmail;
+                        pPhone = cp.phone || pPhone;
+                        pMrn = cp.patientUid || pMrn;
+                    }
+                } else if (appointment.userId) {
+                    const pu = await TenantUserModel.findOne({ _id: appointment.userId }).select('name email phone patientId mrn').lean()
+                        || await User.findOne({ _id: appointment.userId }).select('name email phone patientId mrn').lean();
+                    if (pu) {
+                        pName = pu.name || pName;
+                        pEmail = pu.email || pEmail;
+                        pPhone = pu.phone || pPhone;
+                        pMrn = pu.patientId || pu.mrn || pMrn;
+                    }
+                }
+
+                if (effectiveHospitalId && targetPatientObjId) {
+                    const todayAnchor = computeDueDateFromStart(new Date());
+                    for (const vItem of parsedVaccines) {
+                        const vName = String(vItem?.vaccineName || vItem?.name || '').trim();
+                        if (!vName) continue;
+                        const vCategory = String(vItem?.category || '').trim();
+                        const doseNum = Math.max(1, Number(vItem.doseNumber) || 1);
+
+                        const alreadyExists = await TenantVaxModel.findOne({
+                            hospitalId: effectiveHospitalId,
+                            patientId: targetPatientObjId,
+                            appointmentId: appointment._id,
+                            vaccineName: vName,
+                            doseNumber: doseNum
+                        }).select('_id').lean();
+                        if (alreadyExists) continue;
+
+                        const rawDueInput = vItem.scheduledDate || vItem.dueDate;
+                        let dueDt = rawDueInput ? computeDueDateFromStart(rawDueInput) : todayAnchor;
+                        if (dueDt < todayAnchor) {
+                            dueDt = todayAnchor;
+                        }
+                        const { nextDate, intervalDays, intervalLabel } = computeNextDueDateFromInterval(
+                            dueDt,
+                            vItem.nextInterval || vItem.interval || '',
+                            vItem.customNextDate || null
+                        );
+
+                        await TenantVaxModel.create({
+                            hospitalId: effectiveHospitalId,
+                            patientId: targetPatientObjId,
+                            patientName: pName,
+                            patientMrn: pMrn,
+                            parentEmail: String(pEmail || '').trim().toLowerCase(),
+                            patientPhone: pPhone,
+                            category: vCategory,
+                            vaccineName: vName,
+                            doseNumber: doseNum,
+                            scheduleTemplate: 'OPD_PRESCRIBED',
+                            status: 'pending',
+                            dueDate: dueDt,
+                            nextDoseDate: nextDate,
+                            intervalDays,
+                            intervalLabel,
+                            inventoryItemId: vItem.inventoryItemId || null,
+                            appointmentId: appointment._id,
+                            prescribedBy: {
+                                userId: req.user?._id || req.user?.id || null,
+                                name: req.user?.name || appointment.doctorName || 'Doctor'
+                            },
+                            notes: String(vItem.notes || '').trim()
+                        });
+                        vaccinationRecordsCreated += 1;
+                    }
+                }
+            } catch (vaxErr) {
+                console.error('[Doctor Consultation -> Vaccination Auto-Queue Error]:', vaxErr.message);
+            }
+        }
+
+        res.json({ success: true, message: 'Saved', appointment, vaccinationRecordsCreated });
     } catch (error) {
         console.error('Prescription Save Error:', error);
         res.status(500).json({ success: false, message: 'Update failed', error: error.message });

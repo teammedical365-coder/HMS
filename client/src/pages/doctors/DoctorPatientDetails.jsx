@@ -13,6 +13,7 @@ import { MASTER_DEFAULT_QUESTION_LIBRARY, resolveDepartmentKey, DEPARTMENT_ICONS
 import AppointmentReports from '../../components/AppointmentReports';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { canAccessM3HiuSummary } from '../../utils/abdmAccess';
+import { VACCINE_CATEGORIES, getVaccinesForCategory } from '../../utils/vaccineCatalog';
 import { 
     FiArrowLeft, FiBell, FiChevronDown, FiChevronRight, 
     FiUser, FiCalendar, FiClock, FiCheck, FiCopy, 
@@ -145,8 +146,101 @@ const DoctorPatientDetails = () => {
 
     // Doctor's Session Notepad (Right Panel)
     const [sessionData, setSessionData] = useState({
-        diagnosis: '', notes: '', medicines: [], labTests: ''
+        diagnosis: '', notes: '', medicines: [], labTests: '', vaccines: []
     });
+    const [selectedVaxCategory, setSelectedVaxCategory] = useState(VACCINE_CATEGORIES[0].key);
+    const [vaxDropdownOpen, setVaxDropdownOpen] = useState(false);
+    const [customVaxName, setCustomVaxName] = useState('');
+    const vaxDropdownRef = useRef(null);
+
+    const filteredVaccinesForCategory = useMemo(
+        () => getVaccinesForCategory(selectedVaxCategory, catalogMedicines),
+        [selectedVaxCategory, catalogMedicines]
+    );
+
+    useEffect(() => {
+        if (!vaxDropdownOpen) return undefined;
+        const handleOutside = (e) => {
+            if (vaxDropdownRef.current && !vaxDropdownRef.current.contains(e.target)) {
+                setVaxDropdownOpen(false);
+            }
+        };
+        const handleEsc = (e) => {
+            if (e.key === 'Escape') {
+                setVaxDropdownOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', handleOutside);
+        window.addEventListener('keydown', handleEsc);
+        return () => {
+            document.removeEventListener('mousedown', handleOutside);
+            window.removeEventListener('keydown', handleEsc);
+        };
+    }, [vaxDropdownOpen]);
+
+    const getTodayVaxDateStr = () => {
+        const now = new Date();
+        const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+        return local.toISOString().split('T')[0];
+    };
+    const todayVaxDate = getTodayVaxDateStr();
+
+    const toggleVaccineSelection = (opt) => {
+        const targetNorm = String(opt.value || '').trim().toLowerCase();
+        setSessionData(prev => {
+            const list = prev.vaccines || [];
+            const exists = list.some(v => String(v.vaccineName || '').trim().toLowerCase() === targetNorm);
+            if (exists) {
+                return {
+                    ...prev,
+                    vaccines: list.filter(v => String(v.vaccineName || '').trim().toLowerCase() !== targetNorm)
+                };
+            }
+            return {
+                ...prev,
+                vaccines: [...list, {
+                    category: opt.category || selectedVaxCategory,
+                    vaccineName: opt.value,
+                    inventoryItemId: opt.inventoryItemId || null,
+                    stock: opt.stock ?? null,
+                    source: opt.source || 'preset',
+                    doseNumber: 1,
+                    scheduledDate: getTodayVaxDateStr(),
+                    notes: ''
+                }]
+            };
+        });
+    };
+
+    const handleAddCustomVaccine = () => {
+        const trimmed = customVaxName.trim();
+        if (!trimmed) {
+            toast.error('Please enter a custom vaccine name.');
+            return;
+        }
+        const targetNorm = trimmed.toLowerCase();
+        const exists = (sessionData.vaccines || []).some(
+            v => String(v.vaccineName || '').trim().toLowerCase() === targetNorm
+        );
+        if (exists) {
+            toast.error(`${trimmed} is already added.`);
+            return;
+        }
+        setSessionData(prev => ({
+            ...prev,
+            vaccines: [...(prev.vaccines || []), {
+                category: selectedVaxCategory,
+                vaccineName: trimmed,
+                inventoryItemId: null,
+                stock: null,
+                source: 'custom',
+                doseNumber: 1,
+                scheduledDate: getTodayVaxDateStr(),
+                notes: ''
+            }]
+        }));
+        setCustomVaxName('');
+    };
 
     const availableLabTests = useMemo(() => {
         const list = [...COMMON_LAB_PRESETS];
@@ -216,11 +310,44 @@ const DoctorPatientDetails = () => {
     const patientDept = appointment?.clinicPatientId?.department || appointment?.userId?.department || intakeData?.department || '';
     const asstDept = assistantPrep?.department || '';
 
-    const detectedDept = useMemo(() => {
-        return resolveDepartmentKey([selectedDeptOverride, apptDept, docDept, asstDept, patientDept], availableDepts);
-    }, [selectedDeptOverride, apptDept, docDept, asstDept, patientDept, availableDepts]);
+    const doctorAllowedDepts = useMemo(() => {
+        const mapped = [];
+        const addResolved = (raw) => {
+            if (!raw) return;
+            const resolved = resolveDepartmentKey([raw], availableDepts);
+            if (resolved && !mapped.includes(resolved)) mapped.push(resolved);
+        };
+        if (Array.isArray(user?.departments) && user.departments.length > 0) {
+            user.departments.forEach(addResolved);
+        }
+        if (docDept) {
+            addResolved(docDept);
+        }
+        if (mapped.length === 0 && Array.isArray(hospitalDepartments) && hospitalDepartments.length > 0) {
+            // Backend returns doctorUser.departments / doctorProfile.departments first
+            hospitalDepartments.forEach(addResolved);
+        }
+        if (mapped.length === 0 && apptDept) {
+            addResolved(apptDept);
+        }
+        if (mapped.length === 0 && asstDept) {
+            addResolved(asstDept);
+        }
+        return mapped;
+    }, [user?.departments, docDept, hospitalDepartments, apptDept, asstDept, availableDepts]);
 
-    const activeDeptKey = selectedDeptOverride || detectedDept || 'General Medicine';
+    const detectedDept = useMemo(() => {
+        if (doctorAllowedDepts.length === 1) {
+            return doctorAllowedDepts[0];
+        }
+        return resolveDepartmentKey([selectedDeptOverride, docDept, apptDept, asstDept, patientDept], availableDepts);
+    }, [doctorAllowedDepts, selectedDeptOverride, docDept, apptDept, asstDept, patientDept, availableDepts]);
+
+    const activeDeptKey = (doctorAllowedDepts.length === 1)
+        ? doctorAllowedDepts[0]
+        : (doctorAllowedDepts.length > 1 && doctorAllowedDepts.includes(selectedDeptOverride))
+            ? selectedDeptOverride
+            : (detectedDept || 'General Medicine');
 
     // Dynamic Form Tabs for the active department
     const dynamicTabs = useMemo(() => {
@@ -365,10 +492,50 @@ const DoctorPatientDetails = () => {
                     setAppointment(res.appointment);
                     const cp = res.appointment.clinicPatientId || {};
                     const fert = res.appointment.userId?.fertilityProfile || {};
+
+                    const toAnswersMap = (rawAns) => {
+                        const out = {};
+                        if (!rawAns) return out;
+                        if (Array.isArray(rawAns)) {
+                            rawAns.forEach(item => {
+                                const qKey = item?.questionText || item?.questionId;
+                                if (qKey && item?.response !== undefined && item?.response !== null && item?.response !== '') {
+                                    out[qKey] = item.response;
+                                }
+                            });
+                        } else if (typeof rawAns === 'object') {
+                            Object.entries(rawAns).forEach(([k, val]) => {
+                                if (val !== undefined && val !== null && val !== '') {
+                                    out[k] = val;
+                                }
+                            });
+                        }
+                        return out;
+                    };
+
+                    let resolvedPrep = res.assistantPreparation || null;
+                    if (!resolvedPrep && currentApptId) {
+                        try {
+                            const prepRes = await assistantAPI.getPreparation(currentApptId);
+                            if (prepRes?.success && prepRes.preparation) {
+                                resolvedPrep = prepRes.preparation;
+                            }
+                        } catch (e) { /* ignore if not present */ }
+                    }
+                    if (resolvedPrep) {
+                        setAssistantPrep(resolvedPrep);
+                    }
+
+                    const assistantAnswersMap = {
+                        ...toAnswersMap(res.appointment.questionnaireAnswers),
+                        ...toAnswersMap(resolvedPrep?.questionnaireAnswers)
+                    };
+
                     setIntakeData({
                         ...cp,
                         ...fert,
                         ...(cp.vitals || {}),
+                        ...assistantAnswersMap,
                         age: cp.age || fert.age || res.appointment.userId?.age || '',
                         gender: cp.gender || fert.gender || res.appointment.userId?.gender || '',
                         bloodGroup: cp.bloodGroup || fert.bloodGroup || '',
@@ -388,18 +555,6 @@ const DoctorPatientDetails = () => {
                         setTimeout(() => {
                             setCustomBannerToast(prev => ({ ...prev, show: false }));
                         }, 3000);
-                    }
-
-                    // Load Assistant Preparation if available
-                    if (res.assistantPreparation) {
-                        setAssistantPrep(res.assistantPreparation);
-                    } else if (currentApptId) {
-                        try {
-                            const prepRes = await assistantAPI.getPreparation(currentApptId);
-                            if (prepRes?.success && prepRes.preparation) {
-                                setAssistantPrep(prepRes.preparation);
-                            }
-                        } catch (e) { /* ignore if not present */ }
                     }
 
                     const pId = res.appointment.clinicPatientId?._id || res.appointment.clinicPatientId || res.appointment.userId?._id;
@@ -425,7 +580,8 @@ const DoctorPatientDetails = () => {
                             dose: p.frequency || '',
                             days: p.duration || ''
                         })),
-                        labTests: (res.appointment.labTests || []).join(', ')
+                        labTests: (res.appointment.labTests || []).join(', '),
+                        vaccines: []
                     });
                     
                     if (res.departments) {
@@ -904,9 +1060,21 @@ const DoctorPatientDetails = () => {
                     saltName: m.saltName?.trim() || '',
                     frequency: m.dose?.trim() || '',
                     duration: m.days?.trim() || ''
+                })),
+                vaccines: (sessionData.vaccines || []).filter(v => v.vaccineName?.trim()).map(v => ({
+                    category: v.category || '',
+                    vaccineName: v.vaccineName.trim(),
+                    inventoryItemId: v.inventoryItemId || null,
+                    doseNumber: Number(v.doseNumber) || 1,
+                    scheduledDate: v.scheduledDate || todayVaxDate,
+                    dueDate: v.scheduledDate || todayVaxDate,
+                    notes: v.notes || ''
                 }))
             };
-            await doctorAPI.updateSession(appointmentId, payload);
+            const saveRes = await doctorAPI.updateSession(appointmentId, payload);
+            if (saveRes?.vaccinationRecordsCreated > 0) {
+                toast.success(`${saveRes.vaccinationRecordsCreated} vaccine prescription(s) queued for Doctor Assistant.`, { duration: 3000 });
+            }
 
             // Immediately lock UI and update appointment status locally
             setIsLocked(true);
@@ -1783,6 +1951,202 @@ const DoctorPatientDetails = () => {
                                                             <tr>
                                                                 <td colSpan={isLocked ? 4 : 5} className="dpd-empty-table-msg">
                                                                     💊 No medicines prescribed. Search pharmacy above or click "+ Add Medicine".
+                                                                </td>
+                                                            </tr>
+                                                        )}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {/* Section 1b: Prescribe Immunization / Vaccines by Category */}
+                                    <div className="dpd-consult-section">
+                                        <div className="dpd-consult-sec-header">
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                                <span className="dpd-sec-badge violet" style={{ background: '#e0f2fe', color: '#0369a1' }}>💉</span>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                    <h4 className="dpd-consult-sec-title">Immunization / Vaccines Prescribed (Auto-Sent to Assistant Tracker)</h4>
+                                                    <span className="dpd-count-badge">
+                                                        {sessionData.vaccines?.length || 0} Prescribed
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div className="dpd-consult-sec-body">
+                                            {!isLocked && (
+                                                <div className="dpd-vax-controls-grid">
+                                                    <div>
+                                                        <label className="dpd-vax-field-label">
+                                                            1. Vaccine Category
+                                                        </label>
+                                                        <select
+                                                            className="dpd-cell-select"
+                                                            value={selectedVaxCategory}
+                                                            onChange={e => {
+                                                                setSelectedVaxCategory(e.target.value);
+                                                                setCustomVaxName('');
+                                                            }}
+                                                        >
+                                                            {VACCINE_CATEGORIES.map(cat => (
+                                                                <option key={cat.key} value={cat.key}>{cat.label}</option>
+                                                            ))}
+                                                        </select>
+                                                    </div>
+
+                                                    <div className="dpd-vax-multiselect-wrap" ref={vaxDropdownRef}>
+                                                        <label className="dpd-vax-field-label">
+                                                            2. Vaccine Name (Multi-Select Filtered by Category)
+                                                        </label>
+                                                        <button
+                                                            type="button"
+                                                            className={`dpd-vax-multiselect-trigger ${vaxDropdownOpen ? 'open' : ''}`}
+                                                            onClick={() => setVaxDropdownOpen(prev => !prev)}
+                                                            aria-expanded={vaxDropdownOpen}
+                                                        >
+                                                            <span className={sessionData.vaccines?.length ? '' : 'dpd-vax-multiselect-placeholder'}>
+                                                                {(() => {
+                                                                    const totalSelected = sessionData.vaccines?.length || 0;
+                                                                    if (totalSelected === 0) return '-- Select Vaccines --';
+                                                                    const selectedInCat = filteredVaccinesForCategory.filter(opt =>
+                                                                        (sessionData.vaccines || []).some(
+                                                                            v => String(v.vaccineName || '').trim().toLowerCase() === opt.value.toLowerCase()
+                                                                        )
+                                                                    ).length;
+                                                                    if (selectedInCat > 0 && selectedInCat !== totalSelected) {
+                                                                        return `${selectedInCat} in category (${totalSelected} total selected)`;
+                                                                    }
+                                                                    return `${totalSelected} vaccine${totalSelected > 1 ? 's' : ''} selected`;
+                                                                })()}
+                                                            </span>
+                                                            <FiChevronDown size={15} style={{ flexShrink: 0, color: '#64748b' }} />
+                                                        </button>
+
+                                                        {vaxDropdownOpen && (
+                                                            <div className="dpd-vax-multiselect-menu">
+                                                                <div className="dpd-vax-options-scroll">
+                                                                    {filteredVaccinesForCategory.length === 0 ? (
+                                                                        <div style={{ padding: '10px 12px', fontSize: '12.5px', color: '#64748b' }}>
+                                                                            No preset vaccines in this category. Enter a custom vaccine below.
+                                                                        </div>
+                                                                    ) : (
+                                                                        filteredVaccinesForCategory.map(opt => {
+                                                                            const isChecked = (sessionData.vaccines || []).some(
+                                                                                v => String(v.vaccineName || '').trim().toLowerCase() === opt.value.toLowerCase()
+                                                                            );
+                                                                            return (
+                                                                                <label
+                                                                                    key={`${opt.category}-${opt.value}`}
+                                                                                    className={`dpd-vax-option-row ${isChecked ? 'checked' : ''}`}
+                                                                                >
+                                                                                    <span className="dpd-vax-option-left">
+                                                                                        <input
+                                                                                            type="checkbox"
+                                                                                            checked={isChecked}
+                                                                                            onChange={() => toggleVaccineSelection(opt)}
+                                                                                        />
+                                                                                        <span className="dpd-vax-option-name">{opt.value}</span>
+                                                                                    </span>
+                                                                                    <span className={`dpd-vax-source-badge ${opt.source === 'inventory' ? 'inventory' : 'preset'}`}>
+                                                                                        {opt.source === 'inventory' && opt.stock !== null && opt.stock !== undefined
+                                                                                            ? `Stock: ${opt.stock}`
+                                                                                            : 'UIP Preset'}
+                                                                                    </span>
+                                                                                </label>
+                                                                            );
+                                                                        })
+                                                                    )}
+                                                                </div>
+                                                                <div className="dpd-vax-custom-row">
+                                                                    <input
+                                                                        type="text"
+                                                                        className="dpd-vax-custom-input"
+                                                                        placeholder="+ Enter Custom Vaccine Name..."
+                                                                        value={customVaxName}
+                                                                        onChange={e => setCustomVaxName(e.target.value)}
+                                                                        onKeyDown={e => {
+                                                                            if (e.key === 'Enter') {
+                                                                                e.preventDefault();
+                                                                                handleAddCustomVaccine();
+                                                                            }
+                                                                        }}
+                                                                    />
+                                                                    <button
+                                                                        type="button"
+                                                                        className="dpd-vax-custom-btn"
+                                                                        onClick={handleAddCustomVaccine}
+                                                                    >
+                                                                        + Add Custom
+                                                                    </button>
+                                                                </div>
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            <div className="dpd-med-table-wrapper">
+                                                <table className="dpd-med-table dpd-vax-table">
+                                                    <thead>
+                                                        <tr>
+                                                            <th style={{ width: '28%' }}>Category</th>
+                                                            <th style={{ width: '38%' }}>Vaccine Name</th>
+                                                            <th style={{ width: '22%' }}>Scheduled Date</th>
+                                                            {!isLocked && <th style={{ width: '12%', textAlign: 'center' }}>Remove</th>}
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {(sessionData.vaccines || []).map((vax, idx) => (
+                                                            <tr key={`${vax.vaccineName}-${idx}`}>
+                                                                <td>
+                                                                    <span className="dpd-vax-cat-pill">
+                                                                        {vax.category || 'All / Custom'}
+                                                                    </span>
+                                                                </td>
+                                                                <td>
+                                                                    <span style={{ fontWeight: 700, color: '#0f172a', fontSize: '13px' }}>
+                                                                        {vax.vaccineName}
+                                                                    </span>
+                                                                </td>
+                                                                <td>
+                                                                    <input
+                                                                        type="date"
+                                                                        className="dpd-cell-input"
+                                                                        min={todayVaxDate}
+                                                                        value={vax.scheduledDate || todayVaxDate}
+                                                                        disabled={isLocked}
+                                                                        onChange={e => {
+                                                                            const picked = e.target.value;
+                                                                            const clamped = picked && picked < todayVaxDate ? todayVaxDate : (picked || todayVaxDate);
+                                                                            setSessionData(prev => ({
+                                                                                ...prev,
+                                                                                vaccines: prev.vaccines.map((item, i) => i === idx ? { ...item, scheduledDate: clamped } : item)
+                                                                            }));
+                                                                        }}
+                                                                    />
+                                                                </td>
+                                                                {!isLocked && (
+                                                                    <td style={{ textAlign: 'center' }}>
+                                                                        <button
+                                                                            type="button"
+                                                                            className="dpd-vax-remove-btn"
+                                                                            onClick={() => setSessionData(prev => ({
+                                                                                ...prev,
+                                                                                vaccines: prev.vaccines.filter((_, i) => i !== idx)
+                                                                            }))}
+                                                                            title="Remove vaccine"
+                                                                        >
+                                                                            <FiTrash2 size={12} /> Remove
+                                                                        </button>
+                                                                    </td>
+                                                                )}
+                                                            </tr>
+                                                        ))}
+                                                        {(!sessionData.vaccines || sessionData.vaccines.length === 0) && (
+                                                            <tr>
+                                                                <td colSpan={isLocked ? 3 : 4} className="dpd-empty-table-msg">
+                                                                    💉 No vaccines prescribed yet. Pick a Category and check one or more vaccines above.
                                                                 </td>
                                                             </tr>
                                                         )}
@@ -2845,30 +3209,71 @@ const DoctorPatientDetails = () => {
                                             </div>
                                         </div>
                                     </div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                        <label style={{ fontSize: '0.8rem', fontWeight: 600, color: '#475569' }}>Department Questionnaire:</label>
-                                        <select
-                                            value={activeDeptKey}
-                                            onChange={(e) => setSelectedDeptOverride(e.target.value)}
-                                            style={{
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                        {doctorAllowedDepts.length > 1 ? (
+                                            <>
+                                                <label style={{ fontSize: '0.8rem', fontWeight: 600, color: '#475569' }}>Assigned Department:</label>
+                                                <select
+                                                    value={activeDeptKey}
+                                                    onChange={(e) => setSelectedDeptOverride(e.target.value)}
+                                                    style={{
+                                                        padding: '6px 12px',
+                                                        borderRadius: '8px',
+                                                        border: '1.5px solid #0284c7',
+                                                        background: '#ffffff',
+                                                        color: '#0f172a',
+                                                        fontSize: '0.85rem',
+                                                        fontWeight: 600,
+                                                        cursor: 'pointer'
+                                                    }}
+                                                >
+                                                    {doctorAllowedDepts.map(dept => (
+                                                        <option key={dept} value={dept}>
+                                                            {DEPARTMENT_ICONS[dept] || '📋'} {dept}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                            </>
+                                        ) : (
+                                            <span style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '6px',
                                                 padding: '6px 12px',
-                                                borderRadius: '8px',
-                                                border: '1.5px solid #0284c7',
+                                                borderRadius: '999px',
                                                 background: '#ffffff',
-                                                color: '#0f172a',
-                                                fontSize: '0.85rem',
-                                                fontWeight: 600,
-                                                cursor: 'pointer'
-                                            }}
-                                        >
-                                            {availableDepts.map(dept => (
-                                                <option key={dept} value={dept}>
-                                                    {DEPARTMENT_ICONS[dept] || '📋'} {dept}
-                                                </option>
-                                            ))}
-                                        </select>
+                                                border: '1px solid #bae6fd',
+                                                color: '#0369a1',
+                                                fontSize: '0.82rem',
+                                                fontWeight: 700
+                                            }}>
+                                                {DEPARTMENT_ICONS[dTab.deptName] || '📋'} {dTab.deptName}
+                                            </span>
+                                        )}
                                     </div>
                                 </div>
+
+                                {assistantPrep?.questionnaireAnswers && Object.keys(assistantPrep.questionnaireAnswers).length > 0 && (
+                                    <div style={{
+                                        marginBottom: '14px',
+                                        padding: '10px 14px',
+                                        borderRadius: '10px',
+                                        background: '#f0fdf4',
+                                        border: '1px solid #bbf7d0',
+                                        color: '#166534',
+                                        fontSize: '0.82rem',
+                                        fontWeight: 600,
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '8px'
+                                    }}>
+                                        <span>🩺</span>
+                                        <span>
+                                            Pre-filled with Doctor Assistant intake responses
+                                            {assistantPrep?.preparedBy?.name ? ` (${assistantPrep.preparedBy.name})` : ''} — review or update below.
+                                        </span>
+                                    </div>
+                                )}
 
                                 <DynamicQuestionForm
                                     categoryName={dTab.shortLabel || dTab.categoryName || dTab.label}

@@ -136,6 +136,7 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
         if (role === 'doctor_assistant' || role === 'doctor assistant' || role === 'clinical assistant' || role.includes('assistant')) {
             return [
                 { label: 'Assistant Dashboard', path: '/assistant/dashboard', icon: <FiHome />, prefetchKey: 'asst_dash', prefetchFn: () => import('../../pages/assistant/DoctorAssistantDashboard') },
+                { label: 'Immunization Tracker', path: '/assistant/immunization', icon: <FiShield />, prefetchKey: 'asst_vax', prefetchFn: () => import('../../pages/assistant/DoctorAssistantImmunization') },
                 { label: 'Patient Queue', path: '/assistant/queue', icon: <FiUsers />, prefetchKey: 'asst_queue', prefetchFn: () => import('../../pages/assistant/DoctorAssistantQueue') },
                 { label: 'IPD Clinical Records', path: '/doctor/ipd-patients', icon: <FiActivity />, prefetchKey: 'asst_ipd', prefetchFn: () => import('../../pages/doctors/DoctorIPDPatients') },
                 { label: 'Question Library', path: '/assistant/question-library', icon: <FiFileText />, prefetchKey: 'asst_ql', prefetchFn: () => import('../../pages/assistant/DoctorAssistantQuestionLibrary') },
@@ -550,6 +551,7 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
         if (pathname === '/reception/patients') return 'Patient Search';
         if (pathname === '/reception/refunds') return 'Cash Refunds';
         if (pathname === '/assistant/dashboard') return 'Doctor Assistant Dashboard';
+        if (pathname === '/assistant/immunization') return 'Immunization & Vaccination Tracker';
         if (pathname === '/assistant/queue') return 'Patient Preparation Queue';
         if (pathname === '/assistant/question-library') return 'Question Library';
         if (pathname.startsWith('/assistant/preparation')) return 'Patient Preparation';

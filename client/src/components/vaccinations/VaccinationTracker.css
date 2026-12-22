@@ -1,0 +1,889 @@
+/* Vaccination Tracker & Patient Immunization Timeline Styles */
+
+.vax-panel-root {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.vax-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.vax-subtabs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.vax-subtab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    color: #475569;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.vax-subtab-btn:hover {
+    background: #f8fafc;
+    color: #0f172a;
+}
+
+.vax-subtab-btn.active {
+    background: #0ea5e9;
+    border-color: #0ea5e9;
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(14, 165, 233, 0.25);
+}
+
+.vax-subtab-count {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.08);
+}
+
+.vax-subtab-btn.active .vax-subtab-count {
+    background: rgba(255, 255, 255, 0.25);
+    color: #ffffff;
+}
+
+.vax-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.vax-search-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 9px;
+    padding: 7px 12px;
+    min-width: 240px;
+}
+
+.vax-search-box input {
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: 13px;
+    color: #0f172a;
+    width: 100%;
+}
+
+.vax-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.vax-badge.completed {
+    background: #dcfce7;
+    color: #15803d;
+}
+
+.vax-badge.dueToday {
+    background: #fef3c7;
+    color: #b45309;
+}
+
+.vax-badge.overdue {
+    background: #fee2e2;
+    color: #dc2626;
+}
+
+.vax-badge.upcoming {
+    background: #e0f2fe;
+    color: #0369a1;
+}
+
+.vax-table-wrap {
+    overflow-x: auto;
+}
+
+.vax-table {
+    width: 100%;
+    min-width: 760px;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+
+.vax-table th {
+    text-align: left;
+    padding: 12px 14px;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
+.vax-table td {
+    padding: 13px 14px;
+    border-bottom: 1px solid #f1f5f9;
+    vertical-align: middle;
+    color: #1e293b;
+    line-height: 1.45;
+}
+
+.vax-table th:nth-child(1),
+.vax-table td:nth-child(1) {
+    width: 24%;
+}
+
+.vax-table th:nth-child(2),
+.vax-table td:nth-child(2) {
+    width: 19%;
+}
+
+.vax-table th:nth-child(3),
+.vax-table td:nth-child(3) {
+    width: 16%;
+}
+
+.vax-table th:nth-child(4),
+.vax-table td:nth-child(4) {
+    width: 14%;
+}
+
+.vax-table th:nth-child(5),
+.vax-table td:nth-child(5) {
+    width: 14%;
+}
+
+.vax-table th:nth-child(6),
+.vax-table td:nth-child(6) {
+    width: 13%;
+    white-space: nowrap;
+}
+
+.vax-table tr:hover td {
+    background: #f8fbff;
+}
+
+.vax-btn-give {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    border: none;
+    background: #10b981;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.vax-btn-give:hover {
+    background: #059669;
+}
+
+/* Patient Profile Vaccination Card & Timeline */
+.vax-profile-card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+
+.vax-profile-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.vax-profile-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.vax-next-callout {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #eff6ff 0%, #f0fdf4 100%);
+    border: 1px solid #bfdbfe;
+    flex-wrap: wrap;
+}
+
+.vax-timeline-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.vax-timeline-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    border-left-width: 4px;
+    background: #ffffff;
+    flex-wrap: wrap;
+}
+
+.vax-timeline-item.completed {
+    border-left-color: #10b981;
+    background: #f0fdf4;
+}
+
+.vax-timeline-item.overdue {
+    border-left-color: #ef4444;
+    background: #fef2f2;
+}
+
+.vax-timeline-item.dueToday {
+    border-left-color: #f59e0b;
+    background: #fffbeb;
+}
+
+.vax-timeline-item.pending {
+    border-left-color: #0ea5e9;
+}
+
+.vax-reminder-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.vax-rem-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: #ecfdf5;
+    color: #047857;
+    border: 1px solid #a7f3d0;
+}
+
+/* Modal Styles */
+.vax-modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.5);
+    backdrop-filter: blur(3px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 9999;
+}
+
+.vax-modal-card {
+    background: #ffffff;
+    border-radius: 14px;
+    width: 100%;
+    max-width: 540px;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
+    border: 1px solid #e2e8f0;
+}
+
+.vax-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 20px;
+    border-bottom: 1px solid #f1f5f9;
+}
+
+.vax-modal-header h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.vax-modal-close {
+    background: transparent;
+    border: none;
+    color: #64748b;
+    cursor: pointer;
+    font-size: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+}
+
+.vax-modal-body {
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.vax-form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.vax-form-group label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #334155;
+}
+
+.vax-form-group input,
+.vax-form-group select,
+.vax-form-group textarea {
+    padding: 9px 11px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 13.5px;
+    color: #0f172a;
+    outline: none;
+    font-family: inherit;
+}
+
+.vax-form-group input:focus,
+.vax-form-group select:focus,
+.vax-form-group textarea:focus {
+    border-color: #0ea5e9;
+    box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.12);
+}
+
+.vax-modal-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 14px 20px;
+    border-top: 1px solid #f1f5f9;
+    background: #f8fafc;
+}
+
+.vax-btn-cancel {
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #475569;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.vax-btn-submit {
+    padding: 8px 16px;
+    border-radius: 8px;
+    border: none;
+    background: #0ea5e9;
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.vax-btn-submit:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.vax-patient-pick-list {
+    max-height: 150px;
+    overflow-y: auto;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    margin-top: 4px;
+}
+
+.vax-patient-pick-item {
+    padding: 8px 10px;
+    cursor: pointer;
+    font-size: 12.5px;
+    border-bottom: 1px solid #f1f5f9;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.vax-patient-pick-item:hover,
+.vax-patient-pick-item.selected {
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-weight: 600;
+}
+
+/* Right-side 50% Slide-Over Drawer for Complete Dose */
+.vax-drawer-backdrop {
+    position: fixed;
+    top: var(--topbar-height, 64px);
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(15, 23, 42, 0.35);
+    backdrop-filter: blur(2px);
+    z-index: 1000;
+    animation: vaxDrawerFadeIn 0.2s ease forwards;
+}
+
+.vax-drawer-panel {
+    position: fixed;
+    top: var(--topbar-height, 64px);
+    right: 0;
+    bottom: 0;
+    height: calc(100vh - var(--topbar-height, 64px));
+    width: 50%;
+    max-width: 680px;
+    min-width: 380px;
+    background: #ffffff;
+    box-shadow: -8px 0 30px rgba(15, 23, 42, 0.14);
+    border-left: 1px solid #e2e8f0;
+    z-index: 1001;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform: translateX(0);
+    animation: vaxDrawerSlideIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.vax-drawer-form {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.vax-drawer-header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 18px 24px;
+    border-bottom: 1px solid #e2e8f0;
+    background: #ffffff;
+}
+
+.vax-drawer-header h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.vax-drawer-close {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+    color: #475569;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 17px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    flex-shrink: 0;
+}
+
+.vax-drawer-close:hover {
+    background: #f1f5f9;
+    color: #0f172a;
+}
+
+.vax-drawer-body {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+    pointer-events: auto;
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.vax-drawer-body > * {
+    flex-shrink: 0;
+}
+
+.vax-drawer-footer {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 14px 24px;
+    border-top: 1px solid #e2e8f0;
+    background: #f8fafc;
+}
+
+@keyframes vaxDrawerSlideIn {
+    from {
+        transform: translateX(100%);
+    }
+    to {
+        transform: translateX(0);
+    }
+}
+
+@keyframes vaxDrawerFadeIn {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+@media (max-width: 767px) {
+    .vax-drawer-panel {
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+    }
+}
+
+/* Assistant Next Follow-up Box inside Slide-Over Drawer */
+.vax-followup-box {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.vax-followup-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.vax-followup-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.vax-toggle-group {
+    display: inline-flex;
+    background: #e2e8f0;
+    padding: 3px;
+    border-radius: 8px;
+    gap: 3px;
+}
+
+.vax-toggle-btn {
+    border: none;
+    background: transparent;
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #475569;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.vax-toggle-btn.active-yes {
+    background: #0ea5e9;
+    color: #ffffff;
+}
+
+.vax-toggle-btn.active-no {
+    background: #10b981;
+    color: #ffffff;
+}
+
+.vax-interval-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.vax-interval-chip {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.vax-interval-chip:hover {
+    border-color: #0ea5e9;
+    color: #0369a1;
+}
+
+.vax-interval-chip.active {
+    background: #e0f2fe;
+    border-color: #0ea5e9;
+    color: #0369a1;
+}
+
+/* Grouped Patient Cards Grid */
+.vax-patient-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(315px, 1fr));
+    gap: 16px;
+}
+
+.vax-patient-card {
+    background: #ffffff;
+    border: 1.5px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    cursor: pointer;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+.vax-patient-card:hover {
+    border-color: #38bdf8;
+    box-shadow: 0 8px 22px rgba(14, 165, 233, 0.12);
+    transform: translateY(-2px);
+}
+
+.vax-patient-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.vax-patient-name {
+    font-size: 15px;
+    font-weight: 800;
+    color: #0f172a;
+    line-height: 1.3;
+}
+
+.vax-patient-meta {
+    font-size: 12px;
+    color: #64748b;
+    margin-top: 3px;
+    line-height: 1.45;
+}
+
+.vax-patient-email {
+    font-size: 11.5px;
+    color: #0369a1;
+    margin-top: 2px;
+    word-break: break-all;
+}
+
+.vax-patient-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.vax-vaccine-pill {
+    display: inline-flex;
+    align-items: center;
+    max-width: 210px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: #f0f9ff;
+    border: 1px solid #bae6fd;
+    color: #0369a1;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.vax-vaccine-pill.more {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+    color: #475569;
+}
+
+.vax-patient-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid #f1f5f9;
+}
+
+.vax-btn-view {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: none;
+    background: #0ea5e9;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.vax-btn-view:hover {
+    background: #0284c7;
+}
+
+/* Drawer Step Sections */
+.vax-drawer-step-card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.vax-drawer-step-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.vax-due-item-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1.5px solid #e2e8f0;
+    background: #f8fafc;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.vax-due-item-row.selected {
+    border-color: #10b981;
+    background: #f0fdf4;
+}
+
+.vax-due-item-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+    cursor: pointer;
+}
+
+.vax-due-item-left input[type="checkbox"] {
+    margin-top: 3px;
+    width: 16px;
+    height: 16px;
+    accent-color: #10b981;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.vax-btn-mark-inline {
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid #10b981;
+    background: #ffffff;
+    color: #047857;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.vax-btn-mark-inline:hover,
+.vax-btn-mark-inline.active {
+    background: #10b981;
+    color: #ffffff;
+}
+
+.vax-btn-give-disabled {
+    padding: 5px 11px;
+    border-radius: 7px;
+    border: 1px solid #cbd5e1;
+    background: #f1f5f9;
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: not-allowed;
+    opacity: 0.78;
+}
+
+.vax-upcoming-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #e0f2fe;
+    color: #0369a1;
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}

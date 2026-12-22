@@ -48,6 +48,7 @@ import DoctorIPDOrdersPanel from '../../components/ipd/DoctorIPDOrdersPanel';
 import AbdmSection from '../../components/abdm/AbdmSection';
 import AbdmHiuDashboard from '../../components/abdm/m3/AbdmHiuDashboard';
 import { HipCareContextPanel } from '../../components/abdm/hip';
+import PatientVaccinationCard from '../../components/vaccinations/PatientVaccinationCard';
 import { canAccessAbhaForUser, canAccessHipForUser, canAccessM3HiuSummary, safeReadStorageJson } from '../../utils/abdmAccess';
 
 const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
@@ -754,6 +755,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     // Tab definitions (Clean icons, no raw emojis, unified documents tab)
     const tabs = [
         { key: 'timeline', label: 'Timeline', icon: <FiClock />, count: displayTimeline?.length },
+        { key: 'vaccinations', label: 'Immunization', icon: <FiShield /> },
         { key: 'ipdOrders', label: 'IPD Clinical Records', icon: <FiActivity /> },
         { key: 'familyHistory', label: 'Family Tree', icon: <FiUsers /> },
         { key: 'vitals', label: 'Vitals', icon: <FiHeart /> },
@@ -1012,6 +1014,15 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                 <div className="upp-tab-content-wrapper">
                     <FamilyHealthTree patientId={patientData?._id || patientId} patientData={patientData} />
                 </div>
+            ) : activeTab === 'vaccinations' ? (
+                <div className="upp-tab-content-wrapper">
+                    <PatientVaccinationCard
+                        patientId={patientData?._id || patientId}
+                        patient={patientData}
+                        compact={false}
+                        canEdit={!isPatientPortalUser}
+                    />
+                </div>
             ) : activeTab === 'vialManagement' ? (
                 <div className="upp-tab-content-wrapper">
                     <PatientVialsSection patientId={patientData?._id || patientId} patientData={patientData} />
@@ -1130,6 +1141,15 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                                     </div>
                                 )}
                             </div>
+
+                            {/* Child Immunization & Vaccination Summary Card */}
+                            <PatientVaccinationCard
+                                patientId={patientData?._id || patientId}
+                                patient={patientData}
+                                compact={true}
+                                canEdit={!isPatientPortalUser}
+                                onOpenFullTab={() => setActiveTab('vaccinations')}
+                            />
 
                             {/* Upcoming Appointments Section */}
                             <div className="upp-section-card">
