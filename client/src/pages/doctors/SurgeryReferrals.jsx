@@ -17,12 +17,21 @@ const SurgeryReferrals = () => {
     const fetchReferrals = async () => {
         setLoading(true);
         try {
-            const res = await referralAPI.getMyReferrals();
-            if (res.success && Array.isArray(res.referrals)) {
-                setReferrals(res.referrals);
-            } else {
-                setReferrals([]);
-            }
+            const [incRes, sentRes] = await Promise.all([
+                referralAPI.getMyReferrals().catch(() => ({ success: false })),
+                referralAPI.getSentReferrals().catch(() => ({ success: false }))
+            ]);
+            const incList = incRes?.success && Array.isArray(incRes.referrals) ? incRes.referrals.map((r) => ({ ...r, _direction: 'incoming' })) : [];
+            const sntList = (sentRes?.success && Array.isArray(sentRes.referrals) ? sentRes.referrals : (incRes?.sentReferrals || []))
+                .map((r) => ({ ...r, _direction: 'sent' }));
+            const seen = new Set();
+            const merged = [];
+            [...incList, ...sntList].forEach((r) => {
+                if (!r?._id || seen.has(r._id)) return;
+                seen.add(r._id);
+                merged.push(r);
+            });
+            setReferrals(merged);
         } catch (err) {
             console.error('Error fetching surgery referrals:', err);
             setReferrals([]);
@@ -39,17 +48,19 @@ const SurgeryReferrals = () => {
     const filtered = referrals.filter(ref => {
         const pName = ref.patientId?.name || '';
         const pMrn = ref.patientId?.mrn || ref.patientId?.patientId || '';
-        const docName = ref.referringDoctorId?.name || '';
+        const fromDocName = ref.referringDoctorId?.name || '';
+        const toDocName = ref.referredToDoctorId?.name || '';
         const reason = ref.reason || '';
 
         const matchesQuery = !q || (
             pName.toLowerCase().includes(q) ||
             pMrn.toLowerCase().includes(q) ||
-            docName.toLowerCase().includes(q) ||
+            fromDocName.toLowerCase().includes(q) ||
+            toDocName.toLowerCase().includes(q) ||
             reason.toLowerCase().includes(q)
         );
 
-        const status = (ref.status || '').toLowerCase();
+        const status = (ref.status || 'REFERRED').toLowerCase();
         const matchesStatus = statusFilter === 'all' || status === statusFilter.toLowerCase();
 
         return matchesQuery && matchesStatus;
@@ -107,13 +118,18 @@ const SurgeryReferrals = () => {
 
                 <div className="doc-filter-right-actions">
                     <div className="doc-status-filter-pills">
-                        {['all', 'pending', 'confirmed', 'completed'].map(st => (
+                        {[
+                            { key: 'all', label: 'All Referrals' },
+                            { key: 'REFERRED', label: 'Referred' },
+                            { key: 'ACCEPTED', label: 'Accepted' },
+                            { key: 'SURGERY_PLANNED', label: 'Planned' }
+                        ].map(st => (
                             <button
-                                key={st}
-                                className={`doc-status-filter-btn ${statusFilter === st ? 'active' : ''}`}
-                                onClick={() => setStatusFilter(st)}
+                                key={st.key}
+                                className={`doc-status-filter-btn ${statusFilter === st.key ? 'active' : ''}`}
+                                onClick={() => setStatusFilter(st.key)}
                             >
-                                <span className="capitalize">{st === 'all' ? 'All Referrals' : st}</span>
+                                <span>{st.label}</span>
                             </button>
                         ))}
                     </div>

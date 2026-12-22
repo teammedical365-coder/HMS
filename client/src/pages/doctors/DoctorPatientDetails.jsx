@@ -780,8 +780,16 @@ const DoctorPatientDetails = () => {
     const handleCreateReferral = async (e) => {
         e.preventDefault();
         try {
+            const resolvedPatientObjId =
+                appointment?.userId?._id ||
+                appointment?.userId ||
+                appointment?.clinicPatientId?._id ||
+                appointment?.clinicPatientId ||
+                intakeData?.userId ||
+                appointment?.patientId ||
+                id;
             const dataToSubmit = {
-                patientId: appointment?.userId?._id || appointment?.patientId || intakeData?.userId,
+                patientId: resolvedPatientObjId,
                 appointmentId: appointment?._id,
                 referredToDoctorId: referralData.referredToDoctorId,
                 reason: referralData.reason,

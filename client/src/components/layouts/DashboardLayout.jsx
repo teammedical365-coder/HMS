@@ -156,14 +156,9 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
                 { label: 'My Patients', path: '/doctor/patients', icon: <FiUsers />, prefetchKey: 'doc_patients', prefetchFn: () => import('../../pages/doctors/Patient') },
                 { label: 'IPD Clinical Records', path: '/doctor/ipd-patients', icon: <FiActivity />, prefetchKey: 'doc_ipd', prefetchFn: () => import('../../pages/doctors/DoctorIPDPatients') },
                 { label: 'AI Assistant', path: '/doctor/ai-assistant', icon: <FiCpu />, prefetchKey: 'doc_ai', prefetchFn: () => import('../../pages/doctors/AIAssistant') },
-            ];
-            if (canAccessHiuMenu) {
-                docItems.push({ label: 'ABDM → HIU / Health Information', path: '/doctor/abdm-hiu', icon: <FiShield />, prefetchKey: 'doc_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
-            }
-            docItems.push(
                 { label: 'Surgeries', path: '/doctor/surgeries', icon: <FiScissors />, prefetchKey: 'doc_surgeries', prefetchFn: () => import('../../pages/doctors/DoctorSurgeries') },
                 { label: 'Real-Time Monitoring', path: '/doctor/real-time-monitoring', icon: <FiActivity />, prefetchKey: 'doc_rtm', prefetchFn: () => import('../../pages/monitoring/RealTimeMonitoring') },
-            );
+            ];
             return docItems;
         }
         if (role === 'reception' || role === 'receptionist' || role === 'frontdesk' || role === 'front desk') {

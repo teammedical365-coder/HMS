@@ -4,8 +4,8 @@ import { useAuth } from '../../store/hooks';
 import { doctorAPI, admissionAPI } from '../../utils/api';
 import { 
     FiUsers, FiActivity, FiFileText, FiHeart, FiLock, 
-    FiZap, FiPackage, FiClipboard, FiCheckCircle, FiCpu,
-    FiChevronRight, FiLayers, FiShield
+    FiZap, FiPackage, FiClipboard, FiCpu,
+    FiLayers, FiShield
 } from 'react-icons/fi';
 import { FaFlask, FaCapsules, FaStethoscope } from 'react-icons/fa';
 import { canAccessM3HiuSummary } from '../../utils/abdmAccess';
@@ -265,136 +265,6 @@ const DoctorDashboard = () => {
                             </div>
                         )}
                     </div>
-                </div>
-
-                {/* ACTIVE IPD PATIENTS (HOSPITALIZED) */}
-                <div className="doc-section-block">
-                    <div className="doc-section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <FiActivity className="doc-section-icon" />
-                            <h2>ACTIVE IPD PATIENTS ({activeAdmissions.length})</h2>
-                        </div>
-                        <button 
-                            type="button" 
-                            className="doc-ipd-view-all-btn"
-                            onClick={() => navigate('/doctor/ipd-patients')}
-                        >
-                            <span>View All IPD Records</span>
-                            <FiChevronRight size={14} />
-                        </button>
-                    </div>
-
-                    {activeAdmissions.length === 0 ? (
-                        <div className="doc-empty-ipd-card">
-                            <FiCheckCircle size={24} color="#059669" />
-                            <span>No patients currently admitted under your hospital/ward.</span>
-                            <button 
-                                type="button" 
-                                className="doc-ipd-open-dir-btn"
-                                onClick={() => navigate('/doctor/ipd-patients')}
-                            >
-                                Open IPD Directory
-                            </button>
-                        </div>
-                    ) : (
-                        <div className="doc-ipd-mini-grid">
-                            {activeAdmissions.slice(0, 4).map((adm) => {
-                                const pt = adm.patientId || {};
-                                const name = pt.name || adm.patientName || 'Patient';
-                                const uhid = pt.uhid || adm.uhid || '—';
-                                const ipdNo = adm.admissionNumber || adm.ipdNumber || '—';
-                                const ward = adm.ward || adm.bed?.ward || 'General';
-                                const bed = adm.bedNumber || adm.bed?.bedNumber || '—';
-                                const isICU = /icu|ccu|nicu|picu/i.test(`${ward} ${bed}`);
-
-                                return (
-                                    <div 
-                                        key={adm._id} 
-                                        className={`doc-ipd-card ${isICU ? 'icu-accent' : ''}`}
-                                        onClick={() => navigate(`/doctor/ipd/patient/${adm._id}`)}
-                                    >
-                                        <div className="doc-ipd-card-head">
-                                            <div className="doc-ipd-head-left">
-                                                <h4 className="doc-ipd-name">{name}</h4>
-                                                <div className="doc-ipd-meta-row">
-                                                    <span>UHID: <strong>{uhid}</strong></span>
-                                                    <span>•</span>
-                                                    <span>IPD: <strong>{ipdNo}</strong></span>
-                                                </div>
-                                            </div>
-                                            {isICU ? (
-                                                <span className="doc-ipd-pill-badge icu-badge">ICU</span>
-                                            ) : (
-                                                <span className="doc-ipd-pill-badge">Admitted</span>
-                                            )}
-                                        </div>
-
-                                        <div className="doc-ipd-loc-row">
-                                            <span className="doc-ipd-ward-box">{ward} • Bed {bed}</span>
-                                            <span className="doc-ipd-diag-text" title={adm.diagnosis || 'Active Inpatient'}>
-                                                {adm.diagnosis || 'Active Inpatient'}
-                                            </span>
-                                        </div>
-
-                                        <div className="doc-ipd-card-btns">
-                                            <button 
-                                                type="button" 
-                                                className="doc-ipd-btn-sm"
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    navigate(`/doctor/ipd/patient/${adm._id}?tab=tpr_vitals`);
-                                                }}
-                                            >
-                                                TPR Vitals
-                                            </button>
-                                            <button 
-                                                type="button" 
-                                                className="doc-ipd-btn-sm"
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    navigate(`/doctor/ipd/patient/${adm._id}?tab=progress_notes`);
-                                                }}
-                                            >
-                                                Progress
-                                            </button>
-                                            <button 
-                                                type="button" 
-                                                className="doc-ipd-btn-sm"
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    navigate(`/doctor/ipd/patient/${adm._id}?tab=drug_chart`);
-                                                }}
-                                            >
-                                                Drug Chart
-                                            </button>
-                                            {isICU && (
-                                                <button 
-                                                    type="button" 
-                                                    className="doc-ipd-btn-sm icu-btn"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        navigate(`/doctor/ipd/patient/${adm._id}?tab=icu_chart`);
-                                                    }}
-                                                >
-                                                    ICU Chart
-                                                </button>
-                                            )}
-                                            <button 
-                                                type="button" 
-                                                className="doc-ipd-btn-open"
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    navigate(`/doctor/ipd/patient/${adm._id}`);
-                                                }}
-                                            >
-                                                Clinical Workspace &rarr;
-                                            </button>
-                                        </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    )}
                 </div>
 
                 {/* 3. YOUR PERMISSIONS SECTION (Display-Only / Non-Clickable Badges) */}

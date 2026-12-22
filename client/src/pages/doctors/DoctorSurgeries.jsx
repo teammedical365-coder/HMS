@@ -31,7 +31,9 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
     };
 
     // ─── 1. SURGERY REFERRALS STATE & LOGIC ─────────────────────────────────────
-    const [referrals, setReferrals] = useState([]);
+    const [incomingReferrals, setIncomingReferrals] = useState([]);
+    const [sentReferrals, setSentReferrals] = useState([]);
+    const [referralDirection, setReferralDirection] = useState('all'); // 'all' | 'incoming' | 'sent'
     const [loadingReferrals, setLoadingReferrals] = useState(true);
     const [searchReferrals, setSearchReferrals] = useState('');
     const [statusFilterReferrals, setStatusFilterReferrals] = useState('all');
@@ -39,15 +41,22 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
     const fetchReferrals = async () => {
         setLoadingReferrals(true);
         try {
-            const res = await referralAPI.getMyReferrals();
-            if (res.success && Array.isArray(res.referrals)) {
-                setReferrals(res.referrals);
-            } else {
-                setReferrals([]);
-            }
+            const [incomingRes, sentRes] = await Promise.all([
+                referralAPI.getMyReferrals().catch(() => ({ success: false })),
+                referralAPI.getSentReferrals().catch(() => ({ success: false }))
+            ]);
+
+            const incList = incomingRes?.success && Array.isArray(incomingRes.referrals) ? incomingRes.referrals : [];
+            const sntList = sentRes?.success && Array.isArray(sentRes.referrals)
+                ? sentRes.referrals
+                : (incomingRes?.success && Array.isArray(incomingRes.sentReferrals) ? incomingRes.sentReferrals : []);
+
+            setIncomingReferrals(incList);
+            setSentReferrals(sntList);
         } catch (err) {
             console.error('Error fetching surgery referrals:', err);
-            setReferrals([]);
+            setIncomingReferrals([]);
+            setSentReferrals([]);
         } finally {
             setLoadingReferrals(false);
         }
@@ -82,22 +91,48 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
         fetchSurgeryPlans();
     }, []);
 
+    // Combine incoming & sent referrals cleanly according to selected direction
+    const combinedReferrals = React.useMemo(() => {
+        const incTagged = incomingReferrals.map((r) => ({ ...r, _direction: 'incoming' }));
+        const sntTagged = sentReferrals.map((r) => ({ ...r, _direction: 'sent' }));
+        if (referralDirection === 'incoming') return incTagged;
+        if (referralDirection === 'sent') return sntTagged;
+
+        const merged = [];
+        const seen = new Set();
+        [...incTagged, ...sntTagged].forEach((item) => {
+            if (!item?._id || seen.has(item._id)) return;
+            seen.add(item._id);
+            merged.push(item);
+        });
+        return merged.sort((a, b) => new Date(b.referralDate || b.createdAt) - new Date(a.referralDate || a.createdAt));
+    }, [incomingReferrals, sentReferrals, referralDirection]);
+
+    const totalReferralsCount = React.useMemo(() => {
+        const ids = new Set();
+        incomingReferrals.forEach((r) => r?._id && ids.add(r._id));
+        sentReferrals.forEach((r) => r?._id && ids.add(r._id));
+        return ids.size;
+    }, [incomingReferrals, sentReferrals]);
+
     // Filter referrals
     const qRef = searchReferrals.toLowerCase().trim();
-    const filteredReferrals = referrals.filter(ref => {
+    const filteredReferrals = combinedReferrals.filter(ref => {
         const pName = ref.patientId?.name || '';
         const pMrn = ref.patientId?.mrn || ref.patientId?.patientId || '';
-        const docName = ref.referringDoctorId?.name || '';
+        const fromDocName = ref.referringDoctorId?.name || '';
+        const toDocName = ref.referredToDoctorId?.name || '';
         const reason = ref.reason || '';
 
         const matchesQuery = !qRef || (
             pName.toLowerCase().includes(qRef) ||
             pMrn.toLowerCase().includes(qRef) ||
-            docName.toLowerCase().includes(qRef) ||
+            fromDocName.toLowerCase().includes(qRef) ||
+            toDocName.toLowerCase().includes(qRef) ||
             reason.toLowerCase().includes(qRef)
         );
 
-        const status = (ref.status || '').toLowerCase();
+        const status = (ref.status || 'REFERRED').toLowerCase();
         const matchesStatus = statusFilterReferrals === 'all' || status === statusFilterReferrals.toLowerCase();
 
         return matchesQuery && matchesStatus;
@@ -149,7 +184,7 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                         <h1 className="doc-exact-title">Surgeries</h1>
                         <span className="doc-role-badge">DOCTOR</span>
                         <span className="doc-count-pill">
-                            {activeTab === 'referrals' ? `${referrals.length} Referrals` : `${surgeryPlans.length} Plans`}
+                            {activeTab === 'referrals' ? `${totalReferralsCount} Referrals` : `${surgeryPlans.length} Plans`}
                         </span>
                     </div>
                     <p className="doc-exact-subtitle">
@@ -210,7 +245,7 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                         color: activeTab === 'referrals' ? '#ffffff' : '#475569',
                         fontWeight: 800
                     }}>
-                        {referrals.length}
+                        {totalReferralsCount}
                     </span>
                 </button>
 
@@ -268,15 +303,38 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                             )}
                         </div>
 
-                        <div className="doc-filter-right-actions">
+                        <div className="doc-filter-right-actions" style={{ flexWrap: 'wrap', gap: '10px' }}>
                             <div className="doc-status-filter-pills">
-                                {['all', 'pending', 'confirmed', 'completed'].map(st => (
+                                {[
+                                    { key: 'all', label: `All (${totalReferralsCount})` },
+                                    { key: 'incoming', label: `Assigned to Me (${incomingReferrals.length})` },
+                                    { key: 'sent', label: `Referred by Me (${sentReferrals.length})` }
+                                ].map(dir => (
                                     <button
-                                        key={st}
-                                        className={`doc-status-filter-btn ${statusFilterReferrals === st ? 'active' : ''}`}
-                                        onClick={() => setStatusFilterReferrals(st)}
+                                        key={dir.key}
+                                        type="button"
+                                        className={`doc-status-filter-btn ${referralDirection === dir.key ? 'active' : ''}`}
+                                        onClick={() => setReferralDirection(dir.key)}
                                     >
-                                        <span className="capitalize">{st === 'all' ? 'All Referrals' : st}</span>
+                                        <span>{dir.label}</span>
+                                    </button>
+                                ))}
+                            </div>
+
+                            <div className="doc-status-filter-pills">
+                                {[
+                                    { key: 'all', label: 'All Statuses' },
+                                    { key: 'REFERRED', label: 'Referred' },
+                                    { key: 'ACCEPTED', label: 'Accepted' },
+                                    { key: 'SURGERY_PLANNED', label: 'Planned' }
+                                ].map(st => (
+                                    <button
+                                        key={st.key}
+                                        type="button"
+                                        className={`doc-status-filter-btn ${statusFilterReferrals === st.key ? 'active' : ''}`}
+                                        onClick={() => setStatusFilterReferrals(st.key)}
+                                    >
+                                        <span>{st.label}</span>
                                     </button>
                                 ))}
                             </div>
@@ -299,7 +357,11 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                             <div className="doc-table-header-bar">
                                 <h3>
                                     <FiScissors style={{ marginRight: '8px' }} />
-                                    Surgery Referrals Assigned to You ({filteredReferrals.length})
+                                    {referralDirection === 'incoming'
+                                        ? `Surgery Referrals Assigned to You (${filteredReferrals.length})`
+                                        : referralDirection === 'sent'
+                                            ? `Surgery Referrals Sent by You (${filteredReferrals.length})`
+                                            : `Surgery Referrals — Incoming & Sent (${filteredReferrals.length})`}
                                 </h3>
                             </div>
 
@@ -314,9 +376,9 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                                         <div style={{ fontSize: '2.5rem', marginBottom: '12px' }}>✂️</div>
                                         <h4 style={{ margin: '0 0 6px', color: '#1e293b', fontWeight: 600 }}>No Surgery Referrals Found</h4>
                                         <p style={{ margin: 0, fontSize: '0.88rem' }}>
-                                            {searchReferrals || statusFilterReferrals !== 'all'
+                                            {searchReferrals || statusFilterReferrals !== 'all' || referralDirection !== 'all'
                                                 ? 'No referrals matched your filter criteria.'
-                                                : 'There are currently no surgery referrals assigned to you.'}
+                                                : 'There are currently no incoming or sent surgery referrals.'}
                                         </p>
                                     </div>
                                 ) : (
@@ -324,7 +386,9 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                                         <thead>
                                             <tr>
                                                 <th>Patient</th>
+                                                <th>Direction</th>
                                                 <th>Referred By</th>
+                                                <th>Referred To</th>
                                                 <th>Clinical Reason</th>
                                                 <th>Referral Date</th>
                                                 <th>Status</th>
@@ -334,21 +398,41 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                                         <tbody>
                                             {filteredReferrals.map(ref => {
                                                 const pid = ref.patientId?.patientId || ref.patientId?.mrn || ref.patientId?._id;
-                                                const status = (ref.status || 'confirmed').toLowerCase();
+                                                const status = (ref.status || 'REFERRED').toLowerCase();
+                                                const isIncoming = ref._direction === 'incoming';
+                                                const fromDocName = ref.referringDoctorId?.name ? `Dr. ${String(ref.referringDoctorId.name).replace(/^Dr\.?\s*/i, '')}` : 'Clinical Staff';
+                                                const toDocName = ref.referredToDoctorId?.name ? `Dr. ${String(ref.referredToDoctorId.name).replace(/^Dr\.?\s*/i, '')}` : 'Assigned Surgeon';
                                                 return (
-                                                    <tr key={ref._id}>
+                                                    <tr key={`${ref._direction}-${ref._id}`}>
                                                         <td>
                                                             <div className="font-bold text-slate-800">{ref.patientId?.name || 'Unknown Patient'}</div>
                                                             <div className="text-xs text-slate-500">MRN: {ref.patientId?.mrn || ref.patientId?.patientId || '—'}</div>
                                                         </td>
-                                                        <td className="text-slate-700">{ref.referringDoctorId?.name || 'Clinical Staff'}</td>
-                                                        <td className="text-slate-700" style={{ maxWidth: '280px' }}>{ref.reason || 'Surgical Evaluation'}</td>
+                                                        <td>
+                                                            <span
+                                                                style={{
+                                                                    display: 'inline-block',
+                                                                    padding: '3px 9px',
+                                                                    borderRadius: '999px',
+                                                                    fontSize: '11px',
+                                                                    fontWeight: 700,
+                                                                    background: isIncoming ? '#ecfdf5' : '#eff6ff',
+                                                                    color: isIncoming ? '#047857' : '#1d4ed8',
+                                                                    border: `1px solid ${isIncoming ? '#a7f3d0' : '#bfdbfe'}`
+                                                                }}
+                                                            >
+                                                                {isIncoming ? 'Incoming' : 'Sent by Me'}
+                                                            </span>
+                                                        </td>
+                                                        <td className="text-slate-700">{isIncoming ? fromDocName : 'You'}</td>
+                                                        <td className="text-slate-700 font-semibold">{isIncoming ? 'You' : toDocName}</td>
+                                                        <td className="text-slate-700" style={{ maxWidth: '240px' }}>{ref.reason || 'Surgical Evaluation'}</td>
                                                         <td className="text-slate-500">
                                                             {ref.referralDate ? new Date(ref.referralDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
                                                         </td>
                                                         <td>
                                                             <span className={`doc-status-pill status-${status}`}>
-                                                                {ref.status || 'Pending'}
+                                                                {(ref.status || 'REFERRED').replace(/_/g, ' ')}
                                                             </span>
                                                         </td>
                                                         <td style={{ textAlign: 'center' }}>
@@ -359,9 +443,9 @@ const DoctorSurgeries = ({ defaultTab = 'referrals' }) => {
                                                                     });
                                                                 }}
                                                                 className="doc-action-btn btn-consult"
-                                                                style={{ padding: '7px 16px', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                                                                style={{ padding: '7px 14px', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
                                                             >
-                                                                <span>Review & Plan</span>
+                                                                <span>{isIncoming ? 'Review & Plan' : 'View Case'}</span>
                                                                 <FiArrowRight size={13} />
                                                             </button>
                                                         </td>
