@@ -28,6 +28,8 @@ import {
     FiMoreVertical,
     FiCamera,
     FiChevronRight,
+    FiChevronDown,
+    FiChevronUp,
     FiMessageSquare,
     FiUser,
     FiHeart,
@@ -82,9 +84,10 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [activeTab, setActiveTab] = useState(searchParams.get('tab') || 'timeline');
-    const [abhaLoading, setAbhaLoading] = useState(false);
+    const [abhaLoading, setAbdmLoading] = useState(false);
     const [abhaError, setAbhaError] = useState('');
     const [abhaDeniedByServer, setAbhaDeniedByServer] = useState(false);
+    const [abdmExpanded, setAbdmExpanded] = useState(false);
     const abhaVisible = canAccessAbha && !abhaDeniedByServer;
     const isPatientPortalUser = userRole === 'patient' || dynRole === 'patient';
     const canManageHipCareContexts = canAccessHip && !isPatientPortalUser && Boolean(currentUser?.hospitalId);
@@ -948,40 +951,80 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                 </div>
             </div>
 
-            {/* ====== ABDM / ABHA INTEGRATION SECTION ====== */}
-            {abhaVisible && patientData?._id && (
-                <AbdmSection 
-                    key={`abdm-${patientData._id}`}
-                    patient={patientData} 
-                    loadingStatus={abhaLoading}
-                    statusError={abhaError}
-                    onPatientUpdate={(updatedAbha) => {
-                        setAbhaError('');
-                        setPatientData(prev => ({
-                            ...prev,
-                            abdm: {
-                                ...(prev?.abdm || {}),
-                                ...updatedAbha
-                            }
-                        }));
-                        if (canAccessAbha && patientData?._id) {
-                            fetchAbhaStatus(patientData._id);
-                        }
-                    }} 
-                />
-            )}
+            {/* ====== ABDM M1 / M2 / M3 COLLAPSIBLE SECTION ====== */}
+            {patientData?._id && (abhaVisible || m3HiuVisible || canManageHipCareContexts) && (
+                <div className="upp-abdm-accordion">
+                    <button
+                        type="button"
+                        className={`upp-abdm-accordion-header ${abdmExpanded ? 'expanded' : ''}`}
+                        onClick={() => setAbdmExpanded(prev => !prev)}
+                        aria-expanded={abdmExpanded}
+                    >
+                        <div className="upp-abdm-accordion-left">
+                            <span className="upp-abdm-accordion-icon">
+                                <FiShield size={18} />
+                            </span>
+                            <div>
+                                <div className="upp-abdm-accordion-title">
+                                    ABDM Health Integration (M1 • M2 • M3)
+                                    <span className={`upp-abdm-status-pill ${patientData?.abdm?.abhaNumber ? 'linked' : 'unlinked'}`}>
+                                        {patientData?.abdm?.abhaNumber ? 'ABHA Linked' : 'Not Linked'}
+                                    </span>
+                                </div>
+                                <div className="upp-abdm-accordion-sub">
+                                    {[
+                                        abhaVisible && 'M1: ABHA / Verification',
+                                        canManageHipCareContexts && 'M2: HIP Care Contexts',
+                                        m3HiuVisible && 'M3: HIU Consent & Records'
+                                    ].filter(Boolean).join(' • ')}
+                                </div>
+                            </div>
+                        </div>
+                        <span className="upp-abdm-chevron" aria-hidden="true">
+                            {abdmExpanded ? <FiChevronUp size={20} /> : <FiChevronDown size={20} />}
+                        </span>
+                    </button>
 
-            {m3HiuVisible && patientData?._id && (
-                <AbdmHiuDashboard key={`hiu-${patientData._id}`} patient={patientData} compact={true} />
-            )}
-            {canManageHipCareContexts && patientData?._id && (
-                <HipCareContextPanel
-                    key={`hip-${patientData._id}`}
-                    patient={patientData}
-                    patientId={patientData._id}
-                    patientModel="User"
-                    timeline={timeline}
-                />
+                    {abdmExpanded && (
+                        <div className="upp-abdm-accordion-body">
+                            {abhaVisible && (
+                                <AbdmSection 
+                                    key={`abdm-${patientData._id}`}
+                                    patient={patientData} 
+                                    loadingStatus={abhaLoading}
+                                    statusError={abhaError}
+                                    onPatientUpdate={(updatedAbha) => {
+                                        setAbhaError('');
+                                        setPatientData(prev => ({
+                                            ...prev,
+                                            abdm: {
+                                                ...(prev?.abdm || {}),
+                                                ...updatedAbha
+                                            }
+                                        }));
+                                        if (canAccessAbha && patientData?._id) {
+                                            fetchAbhaStatus(patientData._id);
+                                        }
+                                    }} 
+                                />
+                            )}
+
+                            {m3HiuVisible && (
+                                <AbdmHiuDashboard key={`hiu-${patientData._id}`} patient={patientData} compact={true} />
+                            )}
+
+                            {canManageHipCareContexts && (
+                                <HipCareContextPanel
+                                    key={`hip-${patientData._id}`}
+                                    patient={patientData}
+                                    patientId={patientData._id}
+                                    patientModel="User"
+                                    timeline={timeline}
+                                />
+                            )}
+                        </div>
+                    )}
+                </div>
             )}
 
             {/* ====== TAB NAVIGATION ====== */}
@@ -1168,7 +1211,7 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                                             <button 
                                                 className="upp-upload-btn" 
                                                 style={{ margin: '10px auto 0', background: '#22c55e', color: '#fff', borderColor: '#22c55e' }}
-                                                onClick={() => navigate('/reception/dashboard?view=intake', { state: { patient: patientData, isEditingExisting: false } })}
+                                                onClick={() => navigate('/reception/dashboard?view=rebook', { state: { patient: patientData, isEditingExisting: false } })}
                                             >
                                                 <FiCalendar /> Book Appointment
                                             </button>

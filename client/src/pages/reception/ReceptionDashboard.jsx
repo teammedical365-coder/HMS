@@ -123,7 +123,7 @@ const computeStayDurationAndCost = (startDateTime, endDateTime, dailyRate) => {
     };
 };
 
-const ReceptionDashboard = ({ isPatientPortal = false }) => {
+const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => {
     const navigate = useNavigate();
     const location = useLocation();
     const { user: authStateUser } = useAuth();
@@ -136,7 +136,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
     const [appointments, setAppointments] = useState([]);
     const [doctorsList, setDoctorsList] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [viewMode, setViewMode] = useState('welcome');
+    const [viewMode, setViewMode] = useState(() => initialView || (location.pathname === '/reception/patient-desk' ? 'list' : 'welcome'));
     const [selectedPatientId, setSelectedPatientId] = useState(null);
     const [saving, setSaving] = useState(false);
     const [searchQuery, setSearchQuery] = useState('');
@@ -176,7 +176,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             setIsEditingProfileOnly(false);
             setAbdmPreReg(null);
             setViewMode('list');
-            navigate('/reception/dashboard?view=desk', { replace: true });
+            navigate('/reception/patient-desk', { replace: true });
         }
     }, [isPatientPortal, navigate]);
 
@@ -1056,7 +1056,17 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             return;
         }
         if (location.state?.patient) {
-            handleEditPatient(location.state.patient, location.state?.isEditingExisting || false);
+            if (String(selectedPatientId || '') !== String(location.state.patient._id || '')) {
+                handleEditPatient(location.state.patient, location.state?.isEditingExisting || false);
+            } else {
+                setViewMode('intake');
+            }
+        } else if (viewParam === 'rebook' || viewParam === 'edit') {
+            if (selectedPatientId) {
+                setViewMode('intake');
+            } else {
+                navigate('/reception/patient-desk', { replace: true });
+            }
         } else if (viewParam === 'intake') {
             handleNewWalkIn();
         } else if (viewParam === 'scan-share') {
@@ -1064,12 +1074,18 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         } else if (viewParam === 'transactions') {
             fetchTransactions();
             setViewMode('transactions');
-        } else if (viewParam === 'list' || viewParam === 'desk' || viewParam === 'availability') {
+        } else if (
+            location.pathname === '/reception/patient-desk' ||
+            initialView === 'list' ||
+            viewParam === 'list' ||
+            viewParam === 'desk' ||
+            viewParam === 'availability'
+        ) {
             setViewMode('list');
         } else {
             setViewMode('welcome');
         }
-    }, [patientStateId, viewParam, hospitalContext, isPatientPortal, currentUser]);
+    }, [patientStateId, viewParam, location.pathname, initialView, hospitalContext, isPatientPortal, currentUser]);
 
     useEffect(() => {
         if (availabilityCheck.doctorId && availabilityCheck.date) {
@@ -1306,6 +1322,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
         setIntakeForm(prev => ({
             ...prev,
             ...p,
+            patientId: patient.patientId || patient.mrn || p.patientId || '',
             firstName: getVal(patient.name).split(' ')[0] || getVal(p.firstName),
             lastName: getVal(patient.name).split(' ').slice(1).join(' ') || getVal(p.lastName),
             mobile: getVal(patient.phone || p.mobile),
@@ -1330,8 +1347,12 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             department: '', doctor: '', visitDate: new Date().toISOString().split('T')[0], visitTime: ''
         }));
         setViewMode('intake');
-        if (!isPatientPortal && !location.search.includes('view=intake')) {
-            navigate('/reception/dashboard?view=intake', { replace: true });
+        const targetView = isEditOnly ? 'edit' : 'rebook';
+        if (!isPatientPortal && (!location.search.includes(`view=${targetView}`) || !location.state?.patient)) {
+            navigate(`/reception/dashboard?view=${targetView}`, {
+                state: { patient, isEditingExisting: isEditOnly },
+                replace: true
+            });
         }
     };
 
@@ -2133,6 +2154,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                     }
                     fetchAppointments();
                     setViewMode('list');
+                    navigate('/reception/patient-desk', { replace: true });
                     return;
                 }
             }
@@ -2297,6 +2319,8 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                             ? `Appointment Booked Successfully!${tokenMsg}`
                             : `Patient Registered & Assigned to Doctor!${tokenMsg}`;
                         toast.success(successMsg);
+                        setSelectedPatientId(null);
+                        navigate('/reception/patient-desk', { replace: true });
                     }
                 } else {
                     toast.error("Booking Failed: " + bookingRes.message);
@@ -2304,7 +2328,9 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
             } else if (selectedPatientId) {
                 // Editing existing patient — profile saved, no appointment needed
                 toast.success("Patient details updated successfully!");
+                setSelectedPatientId(null);
                 setViewMode('list');
+                navigate('/reception/patient-desk', { replace: true });
             } else {
                 toast.error("Please select a Doctor and Time Slot to complete the registration.");
             }
@@ -2346,6 +2372,7 @@ const ReceptionDashboard = ({ isPatientPortal = false }) => {
                                     <div>
                                         <div style={{ fontWeight: 700, fontSize: '1rem', color: '#1e293b' }}>{patientName}</div>
                                         <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                                            {intakeForm.patientId && <span style={{ fontWeight: 600, color: '#0369a1', marginRight: '12px' }}>MRN: {intakeForm.patientId}</span>}
                                             {intakeForm.mobile && <span>📱 {intakeForm.mobile}</span>}
                                             {intakeForm.age && <span style={{ marginLeft: '12px' }}>Age: {intakeForm.age}</span>}
                                             {intakeForm.gender && <span style={{ marginLeft: '12px' }}>{intakeForm.gender}</span>}

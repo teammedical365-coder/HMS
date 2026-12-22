@@ -168,16 +168,13 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             return docItems;
         }
         if (role === 'reception' || role === 'receptionist' || role === 'frontdesk' || role === 'front desk') {
-            const receptionItems = [
+            return [
                 { label: 'Reception Dashboard', path: '/reception/dashboard', icon: <FiHome />, prefetchKey: 'rec_dash', prefetchFn: () => import('../../pages/reception/ReceptionDashboard') },
                 { label: 'Patient Registration', path: '/reception/dashboard?view=intake', icon: <FiPlusSquare />, prefetchKey: 'rec_intake', prefetchFn: () => import('../../pages/reception/ReceptionDashboard') },
+                { label: 'Patient Desk', path: '/reception/patient-desk', icon: <FiUsers />, prefetchKey: 'rec_desk', prefetchFn: () => import('../../pages/reception/ReceptionDashboard') },
                 { label: 'Patient Billing', path: '/billing/patient', icon: <FiFileText />, prefetchKey: 'rec_billing', prefetchFn: () => import('../../pages/billing/PatientBillingProfile') },
                 { label: 'Cash Refunds', path: '/reception/refunds', icon: <FiDollarSign />, prefetchKey: 'rec_refunds', prefetchFn: () => import('../../pages/reception/ReceptionRefunds') },
             ];
-            if (canAccessHiuMenu) {
-                receptionItems.push({ label: 'ABDM → HIU / Health Information', path: '/abdm/hiu', icon: <FiShield />, prefetchKey: 'rec_abdm_hiu', prefetchFn: () => import('../../pages/abdm/AbdmHiuPage') });
-            }
-            return receptionItems;
         }
         if (role.includes('pharmac')) {
             return [
@@ -252,6 +249,15 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
             const searchParams = new URLSearchParams(currentSearch);
             const view = searchParams.get('view');
             return currentPath === '/reception/dashboard' && (!view || view === 'welcome');
+        }
+
+        if (itemPath === '/reception/patient-desk') {
+            const searchParams = new URLSearchParams(currentSearch);
+            const view = searchParams.get('view');
+            return currentPath === '/reception/patient-desk' || (
+                currentPath === '/reception/dashboard' &&
+                ['desk', 'list', 'availability', 'rebook', 'edit'].includes(view)
+            );
         }
 
         if (itemPath === '/ot/dashboard' && (currentPath === '/ot/dashboard' || currentPath === '/ot-dashboard' || currentPath === '/ot')) {
@@ -542,8 +548,12 @@ const TopBar = ({ toggleSidebar, sidebarOpen }) => {
         if (pathname === '/patient/dashboard') return 'Patient Dashboard';
         if (pathname === '/patient/book-appointment') return 'Book Appointment';
         if (pathname.includes('/patient/')) return 'Patient Profile';
+        if (pathname === '/reception/patient-desk') return 'Patient Desk';
         if (pathname === '/reception/dashboard') {
             if (view === 'intake') return 'Patient Registration';
+            if (view === 'rebook') return 'Book Appointment';
+            if (view === 'edit') return 'Edit Patient Profile';
+            if (view === 'desk' || view === 'list' || view === 'availability') return 'Patient Desk';
             if (view === 'scan-share') return 'ABDM Scan & Share';
             if (view === 'transactions') return 'Transactions';
             return 'Reception Dashboard';

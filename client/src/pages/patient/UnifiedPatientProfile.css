@@ -1997,3 +1997,109 @@
         display: none !important;
     }
 }
+
+/* ABDM M1 / M2 / M3 Collapsible Accordion */
+.upp-abdm-accordion {
+    margin: 14px 16px 6px;
+    border: 1.5px solid #e2e8f0;
+    border-radius: 14px;
+    background: #ffffff;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+    overflow: hidden;
+}
+
+.upp-abdm-accordion-header {
+    width: 100%;
+    padding: 14px 18px;
+    border: none;
+    background: linear-gradient(135deg, #f8fafc 0%, #eff6ff 100%);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.16s ease;
+}
+
+.upp-abdm-accordion-header:hover {
+    background: linear-gradient(135deg, #f1f5f9 0%, #e0f2fe 100%);
+}
+
+.upp-abdm-accordion-header.expanded {
+    border-bottom: 1px solid #e2e8f0;
+}
+
+.upp-abdm-accordion-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+
+.upp-abdm-accordion-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: #e0f2fe;
+    color: #0369a1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.upp-abdm-accordion-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 14px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.upp-abdm-status-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+
+.upp-abdm-status-pill.linked {
+    background: #dcfce7;
+    color: #15803d;
+}
+
+.upp-abdm-status-pill.unlinked {
+    background: #f1f5f9;
+    color: #475569;
+}
+
+.upp-abdm-accordion-sub {
+    font-size: 12px;
+    color: #64748b;
+    margin-top: 2px;
+}
+
+.upp-abdm-chevron {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    color: #334155;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.upp-abdm-accordion-body {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    background: #ffffff;
+    animation: uppFadeIn 0.2s ease-out;
+}

@@ -730,6 +730,7 @@ const MainRoutes = () => {
 
                                 {/* Reception Pages */}
                                 <Route path="reception/dashboard" element={<ProtectedRoute requiredPermissions={['appointment_manage']}><ReceptionDashboard /></ProtectedRoute>} />
+                                <Route path="reception/patient-desk" element={<ProtectedRoute requiredPermissions={['appointment_manage']}><ReceptionDashboard initialView="list" /></ProtectedRoute>} />
                                 <Route path="reception/patients" element={<ProtectedRoute requiredPermissions={['appointment_manage']}><ReceptionPatients /></ProtectedRoute>} />
                                 <Route path="reception/refunds" element={<ProtectedRoute allowedRoles={['reception', 'receptionist', 'hospitaladmin', 'centraladmin', 'superadmin', 'accountant']}><ReceptionRefunds /></ProtectedRoute>} />
 
