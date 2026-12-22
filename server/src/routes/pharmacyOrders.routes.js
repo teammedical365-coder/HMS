@@ -5,6 +5,13 @@ const mongoose = require('mongoose');
 const PharmacyOrder = require('../models/pharmacyOrder.model');
 const PharmacyReturn = require('../models/pharmacyReturn.model');
 const Inventory = require('../models/inventory.model');
+const {
+    PACK_UNITS,
+    escapeRegex: _escapeDummy,
+    resolveInventoryItem,
+    applyInventoryDeduction,
+    applyInventoryRestoration
+} = require('../utils/inventoryStock.helper');
 const { verifyToken } = require('../middleware/auth.middleware');
 const { requireTenant } = require('../middleware/tenantMiddleware');
 const { getTenantModels } = require('../db/tenantModels');
@@ -90,12 +97,14 @@ router.get('/search-bill', requirePharmacyOrderStaff, async (req, res) => {
         const userIds = users.map(u => u._id);
         const patientIds = users.map(u => u.patientId).filter(Boolean);
 
-        // Find orders matching invoice ID or the found userIds/patientIds
+        // Find orders matching invoice ID, userIds/patientIds, or walk-in patientName/patientPhone
         let orderQuery = {
             ...hospitalFilter,
             $or: [
                 { userId: { $in: userIds } },
-                { patientId: { $in: patientIds } }
+                { patientId: { $in: patientIds } },
+                { patientName: safeRegex },
+                { patientPhone: safeRegex }
             ]
         };
 
@@ -119,51 +128,104 @@ router.get('/search-bill', requirePharmacyOrderStaff, async (req, res) => {
 // Process Return/Exchange
 router.post('/process-return', requirePharmacyOrderStaff, async (req, res) => {
     try {
-        const { originalOrderId, returnType, returnedItems, exchangedItems, netAmount, returnReason, refundAmount } = req.body;
+        const { originalOrderId, returnType, returnedItems, exchangedItems, netAmount, returnReason, refundAmount, paymentMode } = req.body;
 
-        let hospitalFilter = {};
-        if (req.user.hospitalId) hospitalFilter.hospitalId = req.user.hospitalId;
+        const hospitalFilter = {};
+        if (req.hospitalId || req.user.hospitalId) {
+            hospitalFilter.hospitalId = req.hospitalId || req.user.hospitalId;
+        }
 
         const order = await PharmacyOrder.findOne({ _id: originalOrderId, ...hospitalFilter });
-        if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+        if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-        // Process returned items (add back to inventory)
+        if (!Array.isArray(returnedItems) || returnedItems.length === 0) {
+            return res.status(400).json({ success: false, message: 'At least one return item is required' });
+        }
+
+        const orderItems = Array.isArray(order.items) ? order.items : [];
+
+        // Validate and process returned items (restore back to inventory when restockable)
         for (const item of returnedItems) {
-            if (item.quantity > 0) {
-                // Find inventory item — use safe char-by-char regex escape (matches /complete route)
-                const actualName = (item.medicineName || '').split(' - ')[0].trim().toLowerCase();
-                let escapedName = "";
-                for (let i = 0; i < actualName.length; i++) {
-                    const char = actualName[i];
-                    if (['.', '*', '+', '?', '^', '$', '{', '}', '(', ')', '|', '[', ']', '\\'].includes(char)) {
-                        escapedName += '\\' + char;
+            const retQty = Number(item.quantity) || 0;
+            if (retQty <= 0) continue;
+
+            // Find matching original order item line
+            const orderLine = orderItems.find((oi) => {
+                if (!oi) return false;
+                if (item.inventoryId && oi.inventoryId && String(oi.inventoryId) === String(item.inventoryId)) return true;
+                return String(oi.medicineName || '').trim().toLowerCase() === String(item.medicineName || '').trim().toLowerCase();
+            });
+
+            const originalSoldQty = Number(orderLine?.quantity) || 0;
+            const prevReturned = Number(orderLine?.returnedQty) || 0;
+            if (orderLine && originalSoldQty > 0 && (prevReturned + retQty) > originalSoldQty) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot return ${retQty} of ${item.medicineName}; only ${Math.max(0, originalSoldQty - prevReturned)} returnable.`
+                });
+            }
+
+            if (orderLine) {
+                orderLine.returnedQty = prevReturned + retQty;
+            }
+
+            if (item.restockable === false) {
+                continue;
+            }
+
+            const invItem = await resolveInventoryItem(Inventory, hospitalFilter, {
+                inventoryId: item.inventoryId || orderLine?.inventoryId,
+                medicineId: item.medicineId,
+                medicineName: item.medicineName
+            });
+
+            if (invItem) {
+                const denomQty = originalSoldQty > 0 ? originalSoldQty : retQty;
+                if (orderLine && Number(orderLine.volumeDeducted) > 0 && invItem.isMultiDose) {
+                    const volToRestore = (Number(orderLine.volumeDeducted) / denomQty) * retQty;
+                    applyInventoryRestoration(invItem, { mode: 'volume', volume: volToRestore });
+                } else if (invItem.isMultiDose) {
+                    if (invItem.billingType === 'PROPORTIONAL' && !(Number(orderLine?.stockDeducted) > 0)) {
+                        applyInventoryRestoration(invItem, { mode: 'volume', volume: retQty });
                     } else {
-                        escapedName += char;
+                        const packsToRestore = orderLine && Number(orderLine.stockDeducted) > 0
+                            ? Math.round((Number(orderLine.stockDeducted) / denomQty) * retQty)
+                            : retQty;
+                        applyInventoryRestoration(invItem, { mode: 'pack', stockUnits: packsToRestore });
                     }
+                } else {
+                    const packMult = (PACK_UNITS.includes(invItem.unit) && Number(invItem.unitsPerStrip) > 1)
+                        ? Number(invItem.unitsPerStrip)
+                        : 1;
+                    const stockToRestore = orderLine && Number(orderLine.stockDeducted) > 0
+                        ? Math.round((Number(orderLine.stockDeducted) / denomQty) * retQty)
+                        : retQty * packMult;
+                    applyInventoryRestoration(invItem, { mode: 'standard', stockUnits: stockToRestore });
                 }
-                let invQuery = { name: { $regex: new RegExp(`^${escapedName}$`, 'i') }, ...hospitalFilter };
-                let invItem = await Inventory.findOne(invQuery);
-
-                if (!invItem) {
-                    invItem = await Inventory.findOne({ name: { $regex: escapedName, $options: 'i' }, ...hospitalFilter });
-                }
-
-                if (invItem) {
-                    invItem.stock += Number(item.quantity);
-                    await invItem.save();
-                }
+                await invItem.save();
             }
         }
 
         // Process exchanged items (deduct from inventory)
-        if (returnType === 'Exchange' && exchangedItems && exchangedItems.length > 0) {
+        if (returnType === 'Exchange' && Array.isArray(exchangedItems) && exchangedItems.length > 0) {
             for (const item of exchangedItems) {
-                if (item.quantity > 0 && item.medicineId) {
-                    let invItem = await Inventory.findOne({ _id: item.medicineId, ...hospitalFilter });
-                    if (invItem) {
-                        invItem.stock = Math.max(0, invItem.stock - Number(item.quantity));
-                        await invItem.save();
+                const exQty = Number(item.quantity) || 0;
+                if (exQty <= 0) continue;
+                const invItem = await resolveInventoryItem(Inventory, hospitalFilter, {
+                    inventoryId: item.inventoryId,
+                    medicineId: item.medicineId,
+                    medicineName: item.medicineName
+                });
+                if (invItem) {
+                    if (invItem.isMultiDose) {
+                        applyInventoryDeduction(invItem, { mode: 'pack', stockUnits: exQty });
+                    } else {
+                        const packMult = (PACK_UNITS.includes(invItem.unit) && Number(invItem.unitsPerStrip) > 1)
+                            ? Number(invItem.unitsPerStrip)
+                            : 1;
+                        applyInventoryDeduction(invItem, { mode: 'standard', stockUnits: exQty * packMult });
                     }
+                    await invItem.save();
                 }
             }
         }
@@ -171,24 +233,26 @@ router.post('/process-return', requirePharmacyOrderStaff, async (req, res) => {
         // Create Pharmacy Return Record
         const pharmacyReturn = new PharmacyReturn({
             originalOrderId,
-            patientId: order.patientId,
-            userId: order.userId,
+            patientId: order.patientId || 'WALK-IN',
+            userId: order.userId || undefined,
             hospitalId: order.hospitalId,
             pharmacyId: req.user.id,
             returnType,
             returnedItems,
             exchangedItems: returnType === 'Exchange' ? exchangedItems : [],
-            netAmount,
+            netAmount: Number(netAmount) || 0,
             returnReason: returnReason || '',
-            refundAmount: refundAmount || 0
+            refundAmount: Number(refundAmount) || 0,
+            paymentMode: paymentMode || 'CASH'
         });
 
         await pharmacyReturn.save();
 
-        // Update original order's returnStatus
-        const totalOrderItems = order.items.filter(i => i.purchased).length;
-        const totalReturnedItems = returnedItems.length;
-        order.returnStatus = totalReturnedItems >= totalOrderItems ? 'FULLY_RETURNED' : 'PARTIALLY_RETURNED';
+        // Update original order's returnStatus & persist item.returnedQty
+        order.markModified('items');
+        const activeSoldItems = orderItems.filter((i) => i && (i.purchased || order.isOutsidePatient));
+        const allFullyReturned = activeSoldItems.length > 0 && activeSoldItems.every((i) => (Number(i.returnedQty) || 0) >= (Number(i.quantity) || 1));
+        order.returnStatus = allFullyReturned ? 'FULLY_RETURNED' : 'PARTIALLY_RETURNED';
         await order.save();
 
         res.json({ success: true, message: `Successfully processed ${returnType}`, data: pharmacyReturn });
@@ -404,6 +468,8 @@ router.patch('/:id/complete', requirePharmacyOrderStaff, async (req, res) => {
         let taxableAmount = 0;
         let cgstAmount = 0;
         let sgstAmount = 0;
+        let totalCost = 0;
+        const hospitalScope = req.user.hospitalId ? { hospitalId: req.user.hospitalId } : {};
 
         for (let idx = 0; idx < order.items.length; idx++) {
             const item = order.items[idx];
@@ -411,85 +477,56 @@ router.patch('/:id/complete', requirePharmacyOrderStaff, async (req, res) => {
             item.purchased = wasPurchased;
 
             if (wasPurchased) {
-                // Extract medicine name — strip trailing " - DosageMg" if appended
-                let rawName = item.medicineName.trim();
-                let actualName = rawName.includes(' - ')
-                    ? rawName.substring(0, rawName.lastIndexOf(' - ')).trim()
-                    : rawName;
-                actualName = actualName.toLowerCase().trim();
-
-                // FIX: manually escape regex chars without using replace() variables to avoid node string escaping bugs
-                let escapedName = "";
-                for (let i = 0; i < actualName.length; i++) {
-                    const char = actualName[i];
-                    if (['.', '*', '+', '?', '^', '$', '{', '}', '(', ')', '|', '[', ']', '\\'].includes(char)) {
-                        escapedName += '\\' + char;
-                    } else {
-                        escapedName += char;
-                    }
-                }
-
-                const invQuery = { name: { $regex: new RegExp(`^${escapedName}$`, 'i') } };
-                if (req.user.hospitalId) invQuery.hospitalId = req.user.hospitalId;
-                let invItem = await Inventory.findOne(invQuery);
+                const invItem = await resolveInventoryItem(Inventory, hospitalScope, {
+                    inventoryId: item.inventoryId,
+                    medicineId: item.medicineId,
+                    medicineName: item.medicineName
+                });
 
                 if (!invItem) {
-                    const fallbackQuery = { name: { $regex: escapedName, $options: 'i' } };
-                    if (req.user.hospitalId) fallbackQuery.hospitalId = req.user.hospitalId;
-                    invItem = await Inventory.findOne(fallbackQuery);
-                }
-
-                if (!invItem) {
-                    console.warn(`[Inventory] No match for medicine: "${item.medicineName}" (normalized: "${actualName}")`);
+                    console.warn(`[Inventory] No match for medicine: "${item.medicineName}"`);
                 }
 
                 if (invItem) {
-                    // Price Calculations - FIX LIQUID EXPLOSION
-                    // We must calculate vials/packs correctly instead of just ML * Bottle Price.
                     let billedQty = 1;
                     let isProportional = false;
-                    let unitPrice = invItem.sellingPrice || 0;
+                    let unitPrice = Number(invItem.sellingPrice) || 0;
+                    const unitCost = Number(invItem.buyingPrice || invItem.pricingConfig?.purchasePrice || 0);
 
                     const parsedQty = parseFrequency(item) * parseDuration(item.duration || item.days || item.durationDays);
 
-                    let doseAmount = Number(item.doseAmount || item.dose || 1);
+                    let doseAmount = Number(item.dosePerAdmin || item.doseAdmin || item.doseAmount || item.dose || 1);
                     if (item.volumeMl) {
                         const parsed = parseFloat(item.volumeMl);
                         if (!isNaN(parsed) && parsed > 0) doseAmount = parsed;
                     }
 
-                    // Total ML or units required
                     const totalVolumeDeducted = doseAmount * parsedQty;
 
                     if (invItem.isMultiDose) {
                         if (invItem.billingType === 'PROPORTIONAL') {
-                            unitPrice = (invItem.sellingPrice || 0) / (invItem.packVolume || 1);
+                            const packVol = Math.max(1, Number(invItem.packVolume) || 1);
+                            unitPrice = (Number(invItem.sellingPrice) || 0) / packVol;
                             billedQty = totalVolumeDeducted;
                             isProportional = true;
                         } else {
-                            // If pack volume is missing, default to a realistic vial size (e.g., 10ml)
                             const packVol = invItem.packVolume || invItem.totalVialSize || 10;
-                            billedQty = Math.ceil(totalVolumeDeducted / packVol);
+                            billedQty = Math.max(1, Math.ceil(totalVolumeDeducted / packVol));
                         }
                     } else {
-                        // Standard units (tablets) or undefined multi-dose status
-                        // Even if it's a liquid but NOT marked multiDose, we should use totalVolumeDeducted? 
-                        // Wait, if it's NOT multi-dose, it usually means 1 unit = 1 tablet.
-                        // However, if the doctor sent quantity explicitly, use it. Otherwise use parsedQty.
-                        billedQty = (item.quantity && item.quantity > 0) ? item.quantity : parsedQty;
+                        const rawUnitsNeeded = (item.quantity && item.quantity > 0) ? Number(item.quantity) : parsedQty;
+                        const packCap = (PACK_UNITS.includes(invItem.unit) && Number(invItem.unitsPerStrip) > 1)
+                            ? Number(invItem.unitsPerStrip)
+                            : 1;
+                        billedQty = packCap > 1 ? Math.max(1, Math.ceil(rawUnitsNeeded / packCap)) : rawUnitsNeeded;
 
-                        // IF the frontend sent inflated quantity for a liquid because the doctor's prescription 
-                        // logic multiplied doseAmount * parsedQty into 'quantity', it explodes. 
-                        // Let's cap/recalculate if it looks like a liquid explosion:
                         if (item.volumeMl && billedQty > 5 && doseAmount > 1 && !invItem.isMultiDose) {
-                            // E.g. Ceftriaxone, volumeMl=2, billedQty=16, but packVolume is undefined.
-                            // We assume a standard pack volume of 10 if it's a liquid that exploded.
                             const packVol = invItem.packVolume || invItem.totalVialSize || 10;
-                            billedQty = Math.ceil(totalVolumeDeducted / packVol);
+                            billedQty = Math.max(1, Math.ceil(totalVolumeDeducted / packVol));
                         }
                     }
 
-                    // Price Calculations
+                    // Price & COGS Calculations
                     const itemTaxable = billedQty * unitPrice;
                     const totalGstPercent = (invItem.cgstPercent || 0) + (invItem.sgstPercent || 0);
                     const cgstPercent = totalGstPercent / 2;
@@ -499,8 +536,17 @@ router.patch('/:id/complete', requirePharmacyOrderStaff, async (req, res) => {
                     const itemSgst = (itemTaxable * sgstPercent) / 100;
                     const itemTotal = itemTaxable + itemCgst + itemSgst;
 
-                    if (!frontendTotals) {
-                        item.price = itemTaxable; // keeping price as taxable for legacy compatibility
+                    // Persist sold item analytics & inventory traceability metadata
+                    item.inventoryId = invItem._id;
+                    item.quantity = billedQty;
+                    item.price = Number(unitPrice.toFixed(4));
+                    item.buyingPrice = unitCost;
+
+                    if (isProportional && invItem.isMultiDose) {
+                        const packVol = Math.max(1, Number(invItem.packVolume) || 1);
+                        totalCost += (unitCost / packVol) * totalVolumeDeducted;
+                    } else {
+                        totalCost += unitCost * billedQty;
                     }
 
                     taxableAmount += itemTaxable;
@@ -508,50 +554,25 @@ router.patch('/:id/complete', requirePharmacyOrderStaff, async (req, res) => {
                     sgstAmount += itemSgst;
                     totalAmount += itemTotal;
 
-                    // STOCK DEDUCTION MATH
+                    // Unified Stock Deduction
                     if (invItem.isMultiDose) {
-                        // Initialize openUnitVolume properly if it's currently 0 or corrupt but stock exists
-                        if ((!invItem.openUnitVolume || invItem.openUnitVolume <= 0) && invItem.stock > 0) {
-                            invItem.stock -= 1;
-                            invItem.openUnitVolume = (invItem.packVolume || 1);
-                        }
-
-                        if (invItem.openUnitVolume > 0 || invItem.stock > 0) {
-                            let remainingToDeduct = totalVolumeDeducted;
-                            while (remainingToDeduct > 0) {
-                                if (invItem.openUnitVolume >= remainingToDeduct) {
-                                    invItem.openUnitVolume -= remainingToDeduct;
-                                    remainingToDeduct = 0;
-                                } else {
-                                    remainingToDeduct -= invItem.openUnitVolume;
-                                    invItem.openUnitVolume = 0;
-                                    // Open a new bottle if available
-                                    if (invItem.stock > 0) {
-                                        invItem.stock -= 1;
-                                        invItem.openUnitVolume = (invItem.packVolume || 1);
-                                    } else {
-                                        // No more stock left to open
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        await invItem.save();
+                        const ded = applyInventoryDeduction(invItem, { mode: 'volume', volume: totalVolumeDeducted });
+                        item.stockDeducted = ded.stockDeducted;
+                        item.volumeDeducted = ded.volumeDeducted;
                     } else {
-                        // Standard deduction
-                        if (invItem.stock > 0) {
-                            let qtyToDeduct = billedQty;
-                            if (['Strip', 'Capsules', 'Tablets'].includes(invItem.unit)) {
-                                qtyToDeduct = qtyToDeduct * (Number(invItem.unitsPerStrip) || 1);
-                            }
-                            invItem.stock = Math.max(0, invItem.stock - qtyToDeduct);
-                            await invItem.save();
-                        }
+                        const packCap = (PACK_UNITS.includes(invItem.unit) && Number(invItem.unitsPerStrip) > 1)
+                            ? Number(invItem.unitsPerStrip)
+                            : 1;
+                        const ded = applyInventoryDeduction(invItem, { mode: 'standard', stockUnits: billedQty * packCap });
+                        item.stockDeducted = ded.stockDeducted;
+                        item.volumeDeducted = 0;
                     }
+                    await invItem.save();
                 }
             }
         }
         order.markModified('items');
+        order.totalCost = Number(totalCost.toFixed(2));
 
         // Finalize pricing: Preserve frontend calculations to prevent liquid bill inflation
         order.discountAmount = Number(reqDiscountAmount) || 0;
@@ -618,44 +639,124 @@ router.patch('/:id/complete', requirePharmacyOrderStaff, async (req, res) => {
 });
 
 // Create Walk-in / Outside Patient Bill
-router.post('/outside-patient-bill', requirePharmacyOrderStaff, async (req, res) => {
+async function handleOutsidePatientBill(req, res) {
     try {
-        const { patientName, patientPhone, doctorName, items, totalAmount, taxableAmount, cgstAmount, sgstAmount, discountAmount, paymentMode } = req.body;
-        
-        const hospitalId = req.hospitalId || req.user.hospitalId;
-
-        // Validation
-        if (!patientName || !items || items.length === 0) {
-            return res.status(400).json({ success: false, message: 'Patient name and items are required' });
-        }
-
-        // Deduct inventory (scoped strictly to hospital)
-        for (const item of items) {
-            const invItem = await Inventory.findOne({ _id: item.inventoryId, hospitalId });
-            if (invItem) {
-                // simple deduction for walk-in
-                let qtyToDeduct = Number(item.quantity) || 1;
-                if (['Strip', 'Capsules', 'Tablets'].includes(invItem.unit)) {
-                    qtyToDeduct = qtyToDeduct * (Number(invItem.unitsPerStrip) || 1);
-                }
-                invItem.stock = Math.max(0, (invItem.stock || 0) - qtyToDeduct);
-                await invItem.save();
-            }
-        }
-
-        // Create the order
-        const newOrder = new PharmacyOrder({
-            isOutsidePatient: true,
+        const {
             patientName,
-            patientPhone: patientPhone || '',
-            doctorName: doctorName || '',
+            patientPhone,
+            doctorName,
             items,
             totalAmount,
             taxableAmount,
             cgstAmount,
             sgstAmount,
-            discountAmount: discountAmount || 0,
-            paymentStatus: 'Paid', // Assuming Walk-in bills are paid immediately over the counter
+            discountAmount,
+            discountPercent,
+            paymentMode
+        } = req.body || {};
+
+        const hospitalId = req.hospitalId || req.user.hospitalId;
+
+        if (!patientName || !String(patientName).trim()) {
+            return res.status(400).json({ success: false, message: 'Patient name is required.' });
+        }
+        if (!Array.isArray(items) || items.length === 0) {
+            return res.status(400).json({ success: false, message: 'Please add at least one medicine item.' });
+        }
+
+        const preparedItems = [];
+        let computedSubtotal = 0;
+        let computedCost = 0;
+
+        for (const rawItem of items) {
+            const qty = Number(rawItem.quantity);
+            if (!Number.isFinite(qty) || qty <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid quantity for "${rawItem.medicineName || 'selected medicine'}".`
+                });
+            }
+
+            const invItem = await resolveInventoryItem(Inventory, { hospitalId }, {
+                inventoryId: rawItem.inventoryId,
+                medicineId: rawItem.medicineId,
+                medicineName: rawItem.medicineName
+            });
+
+            if (!invItem) {
+                return res.status(404).json({
+                    success: false,
+                    message: `Medicine "${rawItem.medicineName || 'Unknown'}" was not found in inventory.`
+                });
+            }
+
+            const unitPrice = Number(rawItem.price || rawItem.unitRate || rawItem.rate || invItem.sellingPrice || 0);
+            const unitCost = Number(invItem.buyingPrice || invItem.pricingConfig?.purchasePrice || 0);
+
+            let ded;
+            if (invItem.isMultiDose) {
+                if ((Number(invItem.stock) || 0) < qty) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Insufficient stock for "${invItem.name}". Available: ${invItem.stock || 0} ${invItem.unit || 'packs'}.`
+                    });
+                }
+                ded = applyInventoryDeduction(invItem, { mode: 'pack', stockUnits: qty });
+            } else {
+                const packCap = (PACK_UNITS.includes(invItem.unit) && Number(invItem.unitsPerStrip) > 1)
+                    ? Number(invItem.unitsPerStrip)
+                    : 1;
+                const requiredUnits = qty * packCap;
+                if ((Number(invItem.stock) || 0) < requiredUnits) {
+                    const availablePacks = packCap > 1 ? Math.floor((invItem.stock || 0) / packCap) : (invItem.stock || 0);
+                    return res.status(400).json({
+                        success: false,
+                        message: `Insufficient stock for "${invItem.name}". Available: ${availablePacks} ${invItem.unit || 'units'}.`
+                    });
+                }
+                ded = applyInventoryDeduction(invItem, { mode: 'standard', stockUnits: requiredUnits });
+            }
+
+            await invItem.save();
+
+            computedSubtotal += qty * unitPrice;
+            computedCost += qty * unitCost;
+
+            preparedItems.push({
+                inventoryId: invItem._id,
+                medicineName: invItem.name || rawItem.medicineName,
+                batch: invItem.batchNumber || rawItem.batch || '',
+                dosage: String(rawItem.dosage || rawItem.frequency || '').trim(),
+                frequency: String(rawItem.dosage || rawItem.frequency || '').trim(),
+                price: unitPrice,
+                buyingPrice: unitCost,
+                gstPercent: Number(rawItem.gstPercent) || ((Number(invItem.cgstPercent) || 0) + (Number(invItem.sgstPercent) || 0)),
+                purchased: true,
+                quantity: qty,
+                returnedQty: 0,
+                stockDeducted: ded.stockDeducted,
+                volumeDeducted: ded.volumeDeducted
+            });
+        }
+
+        const cleanDiscountPct = Number(discountPercent) || 0;
+        const cleanDiscountAmt = Number(discountAmount) || (cleanDiscountPct > 0 ? (computedSubtotal * cleanDiscountPct) / 100 : 0);
+        const netTotal = Math.max(0, Number(totalAmount) || (computedSubtotal - cleanDiscountAmt));
+
+        const newOrder = new PharmacyOrder({
+            isOutsidePatient: true,
+            patientName: String(patientName).trim(),
+            patientPhone: String(patientPhone || '').trim(),
+            doctorName: String(doctorName || '').trim(),
+            items: preparedItems,
+            totalAmount: Number(netTotal.toFixed(2)),
+            taxableAmount: Number(taxableAmount) || Number(netTotal.toFixed(2)),
+            cgstAmount: Number(cgstAmount) || 0,
+            sgstAmount: Number(sgstAmount) || 0,
+            discountPercent: cleanDiscountPct,
+            discountAmount: Number(cleanDiscountAmt.toFixed(2)),
+            totalCost: Number(computedCost.toFixed(2)),
+            paymentStatus: 'Paid',
             paymentMode: paymentMode || 'CASH',
             orderStatus: 'Completed',
             hospitalId
@@ -664,11 +765,13 @@ router.post('/outside-patient-bill', requirePharmacyOrderStaff, async (req, res)
         await newOrder.save();
 
         res.status(201).json({ success: true, message: 'Walk-in bill generated successfully', order: newOrder });
-
     } catch (error) {
         console.error('[Walk-in Bill Error]', error);
-        res.status(500).json({ success: false, message: error.message });
+        res.status(500).json({ success: false, message: error.message || 'Failed to generate walk-in bill.' });
     }
-});
+}
+
+router.post('/outside-patient-bill', requirePharmacyOrderStaff, handleOutsidePatientBill);
+router.post('/walk-in', requirePharmacyOrderStaff, handleOutsidePatientBill);
 
 module.exports = router;

@@ -757,6 +757,7 @@ const LabResultModal = ({
     const isReportReleased = reportStatusUpper === 'RELEASED';
     const isReportApproved = reportStatusUpper === 'APPROVED';
     const isReportRejected = reportStatusUpper === 'REJECTED' || resultStatusUpper === 'REJECTED';
+    const isRejected = isReportRejected;
     const isVerified = resultStatusUpper === 'VERIFIED' || isReportApproved || isReportReleased;
     const isAlreadyPushedFromEntry = mode === 'entry' && ['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED'].includes(resultStatusUpper);
     const isEligibleForSignOff = mode === 'verification'

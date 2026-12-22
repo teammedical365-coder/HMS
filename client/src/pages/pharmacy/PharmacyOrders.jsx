@@ -181,17 +181,61 @@ const PharmacyOrders = () => {
         setWalkInSaving(true);
         try {
             const token = localStorage.getItem('token');
-            const res = await fetch(`${backendUrl}/api/pharmacy-orders/walk-in`, {
+            const subtotal = walkInForm.items.reduce(
+                (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unitRate) || 0),
+                0
+            );
+            const discPct = Number(walkInForm.discountPercent) || 0;
+            const discAmt = (subtotal * discPct) / 100;
+            const grandTotal = Math.max(0, subtotal - discAmt);
+
+            const payload = {
+                patientName: String(walkInForm.patientName || '').trim(),
+                patientPhone: String(walkInForm.patientPhone || '').trim(),
+                doctorName: String(walkInForm.doctorName || '').trim(),
+                paymentMode: walkInForm.paymentMode || 'CASH',
+                discountPercent: discPct,
+                discountAmount: Number(discAmt.toFixed(2)),
+                subtotal: Number(subtotal.toFixed(2)),
+                taxableAmount: Number(grandTotal.toFixed(2)),
+                cgstAmount: 0,
+                sgstAmount: 0,
+                totalAmount: Number(grandTotal.toFixed(2)),
+                grandTotal: Number(grandTotal.toFixed(2)),
+                items: walkInForm.items.map((it) => ({
+                    inventoryId: it.inventoryId,
+                    medicineId: it.inventoryId,
+                    medicineName: it.medicineName,
+                    batch: it.batch,
+                    quantity: Number(it.quantity) || 1,
+                    dosage: it.dosage || '',
+                    price: Number(it.unitRate) || 0,
+                    unitRate: Number(it.unitRate) || 0,
+                    gstPercent: Number(it.gstPercent) || 0,
+                    unit: it.unit || 'units'
+                }))
+            };
+
+            const res = await fetch(`${backendUrl}/api/pharmacy/orders/outside-patient-bill`, {
                 method: 'POST',
                 headers: { 
                     'Content-Type': 'application/json',
                     'Authorization': `Bearer ${token}` 
                 },
-                body: JSON.stringify(walkInForm)
+                body: JSON.stringify(payload)
             });
-            const data = await res.json();
-            if (data.success) {
+
+            let data = null;
+            try {
+                data = await res.json();
+            } catch {
+                data = null;
+            }
+
+            if (res.ok && data?.success) {
                 fetchOrders();
+                fetchInventory();
+                fetchDashboardStats();
                 setShowWalkInModal(false);
                 setWalkInForm({
                     patientName: '', patientPhone: '', doctorName: '', items: [], discountPercent: 0,
@@ -203,11 +247,11 @@ const PharmacyOrders = () => {
                 setSelectedOrder(data.order);
                 setShowBillModal(true);
             } else {
-                toast.error(data.message || 'Failed to generate bill');
+                toast.error(data?.message || `Failed to generate walk-in bill (HTTP ${res.status})`);
             }
         } catch (error) {
             console.error(error);
-            toast.error('Error generating walk-in bill');
+            toast.error(error?.message || 'Error generating walk-in bill');
         } finally {
             setWalkInSaving(false);
         }
@@ -360,7 +404,10 @@ const PharmacyOrders = () => {
             if (data.success) {
                 toast.success("Order completed!");
                 setOrders(prev => prev.map(o => o._id === orderId ? { ...o, paymentStatus: payload.paymentStatus || 'Paid', paymentMode: payload.paymentMode, status: 'COMPLETED', orderStatus: 'Completed' } : o));
+                fetchInventory();
                 fetchDashboardStats();
+            } else {
+                toast.error(data.message || "Failed to update order.");
             }
         } catch (err) {
             toast.error("Failed to update order.");
@@ -408,8 +455,8 @@ const PharmacyOrders = () => {
         doc.setFontSize(10);
         doc.text(`Invoice No: ${selectedOrder._id.slice(-8).toUpperCase()}`, 15, 55 + yOffset);
         doc.text(`Date: ${new Date().toLocaleDateString()}`, 150, 55 + yOffset);
-        doc.text(`Patient: ${selectedOrder.userId?.name || 'N/A'}`, 15, 62 + yOffset);
-        doc.text(`Doctor: Dr. ${selectedOrder.doctorId?.name || 'N/A'}`, 150, 62 + yOffset);
+        doc.text(`Patient: ${selectedOrder.userId?.name || selectedOrder.patientName || 'N/A'}`, 15, 62 + yOffset);
+        doc.text(`Doctor: ${selectedOrder.doctorId?.name ? `Dr. ${selectedOrder.doctorId.name}` : (selectedOrder.doctorName || 'N/A')}`, 150, 62 + yOffset);
 
         let subtotal = 0;
         let totalCgst = 0;
@@ -1054,6 +1101,10 @@ const PharmacyOrders = () => {
                                                     if (exists) return prev;
                                                     const unitPrice = item.price || item.sellingPrice || 15;
                                                     const gst = item.cgstPercent + item.sgstPercent || 12;
+                                                    const packCap = (!item.isMultiDose && ['Strip', 'Capsules', 'Tablets'].includes(item.unit) && Number(item.unitsPerStrip) > 1)
+                                                        ? Number(item.unitsPerStrip)
+                                                        : 1;
+                                                    const availablePacks = packCap > 1 ? Math.floor((Number(item.stock) || 0) / packCap) : (Number(item.stock) || 0);
                                                     return {
                                                         ...prev,
                                                         items: [...(prev.items || []), {
@@ -1065,7 +1116,7 @@ const PharmacyOrders = () => {
                                                             dosage: '',
                                                             unitRate: unitPrice,
                                                             gstPercent: gst,
-                                                            stock: item.stock,
+                                                            stock: availablePacks,
                                                             unit: item.unit || 'units'
                                                         }]
                                                     };
@@ -1076,13 +1127,23 @@ const PharmacyOrders = () => {
                                         style={{ flex: 1, padding: '8px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
                                     >
                                         <option value="">-- Search & Select Medicine --</option>
-                                        {(inventory || []).filter(i => (i.stock || i.quantity || 0) > 0).map((item, idx) => {
+                                        {(inventory || []).filter(i => {
+                                            const packCap = (!i.isMultiDose && ['Strip', 'Capsules', 'Tablets'].includes(i.unit) && Number(i.unitsPerStrip) > 1)
+                                                ? Number(i.unitsPerStrip)
+                                                : 1;
+                                            const rawStk = Number(i.stock || i.quantity || 0);
+                                            return (packCap > 1 ? Math.floor(rawStk / packCap) : rawStk) > 0;
+                                        }).map((item, idx) => {
                                             const itemName = item.name || item.medicineName || item.itemName || 'Unknown Medicine';
-                                            const itemStock = item.stock || item.quantity || 0;
+                                            const packCap = (!item.isMultiDose && ['Strip', 'Capsules', 'Tablets'].includes(item.unit) && Number(item.unitsPerStrip) > 1)
+                                                ? Number(item.unitsPerStrip)
+                                                : 1;
+                                            const rawStk = Number(item.stock || item.quantity || 0);
+                                            const itemStock = packCap > 1 ? Math.floor(rawStk / packCap) : rawStk;
                                             const itemPrice = item.price || item.sellingPrice || 0;
                                             return (
                                                 <option key={item._id || idx} value={item._id}>
-                                                    {itemName} (Batch: {item.batchNumber || 'N/A'} | Stock: {itemStock} | ₹{itemPrice})
+                                                    {itemName} (Batch: {item.batchNumber || 'N/A'} | Stock: {itemStock} {item.unit || ''} | ₹{itemPrice})
                                                 </option>
                                             );
                                         })}
@@ -1141,18 +1202,10 @@ const PharmacyOrders = () => {
                             {(() => {
                                 let total = 0;
                                 walkInForm.items.forEach(it => {
-                                    total += (it.quantity * it.unitRate);
+                                    total += (Number(it.quantity) || 0) * (Number(it.unitRate) || 0);
                                 });
-                                const discAmt = total * (walkInForm.discountPercent / 100);
-                                const grand = total - discAmt;
-                                
-                                // Silently update state if needed, though we can just calc on submit
-                                walkInForm.subtotal = total;
-                                walkInForm.cgstAmount = 0;
-                                walkInForm.sgstAmount = 0;
-                                walkInForm.totalAmount = total;
-                                walkInForm.discountAmount = discAmt;
-                                walkInForm.grandTotal = grand;
+                                const discAmt = total * ((Number(walkInForm.discountPercent) || 0) / 100);
+                                const grand = Math.max(0, total - discAmt);
 
                                 return (
                                     <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px' }}>

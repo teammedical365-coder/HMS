@@ -165,21 +165,37 @@ const PurchaseInvoiceHistory = () => {
                                     </td>
                                 </tr>
                             ) : (
-                                filteredInvoices.map((inv, idx) => (
+                                filteredInvoices.map((inv) => {
+                                    const rawVendor = String(inv.vendorId?.vendorName || inv.vendorName || '').trim();
+                                    const isBogusVendor = !rawVendor
+                                        || /https?:\/\/|www\.|super\s*admin\s*url|\/supremeadmin\b/i.test(rawVendor);
+                                    const isAddressVendor = !isBogusVendor && /plot|road|street|floor|nagar|marg/i.test(rawVendor);
+                                    const displayVendor = isBogusVendor
+                                        ? (inv.vendorId?.vendorName || 'Unknown Vendor')
+                                        : rawVendor;
+                                    const avatarLetter = (!isBogusVendor && !isAddressVendor && displayVendor)
+                                        ? displayVendor[0].toUpperCase()
+                                        : 'V';
+
+                                    const importedCount = Number(inv.importedMedicines) || 0;
+                                    const totalCount = Number(inv.totalMedicines) || 0;
+                                    const amountVal = Number(inv.grandTotal) || 0;
+
+                                    return (
                                     <tr key={inv._id} style={{ borderBottom: '1px solid #f1f5f9', transition: 'background 0.2s', background: 'white' }} onMouseEnter={(e) => e.currentTarget.style.background = '#f8fafc'} onMouseLeave={(e) => e.currentTarget.style.background = 'white'}>
                                         <td style={{ padding: '16px 20px' }}>
-                                            <div style={{ fontWeight: '700', color: '#0f172a', fontSize: '15px' }}>{inv.invoiceNumber || 'N/A'}</div>
-                                            <div style={{ fontSize: '13px', color: '#64748b', marginTop: '4px' }}>{inv.invoiceDate ? new Date(inv.invoiceDate).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' }) : 'No Date'}</div>
+                                            <div style={{ fontWeight: '700', color: '#0f172a', fontSize: '15px' }}>{inv.invoiceNumber || inv.orderRef || 'N/A'}</div>
+                                            <div style={{ fontSize: '13px', color: '#64748b', marginTop: '4px' }}>{inv.invoiceDate ? new Date(inv.invoiceDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : 'No Date'}</div>
                                         </td>
-                                        <td style={{ padding: '16px 20px' }}>
+                                        <td style={{ padding: '16px 20px', maxWidth: '240px' }}>
                                             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                                <div style={{ width: '36px', height: '36px', borderRadius: '8px', background: 'linear-gradient(135deg, #c7d2fe, #a5b4fc)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#4338ca', fontWeight: 'bold', fontSize: '14px' }}>
-                                                    {((inv.vendorName && !/plot|road|street|floor|nagar|marg/i.test(inv.vendorName)) ? inv.vendorName[0] : 'V').toUpperCase()}
+                                                <div style={{ width: '36px', height: '36px', flexShrink: 0, borderRadius: '8px', background: 'linear-gradient(135deg, #c7d2fe, #a5b4fc)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#4338ca', fontWeight: 'bold', fontSize: '14px' }}>
+                                                    {avatarLetter}
                                                 </div>
-                                                <span style={{ fontWeight: '600', color: '#334155', fontSize: '14px' }}>
-                                                    {inv.vendorName && /plot|road|street|floor|nagar|marg/i.test(inv.vendorName) 
-                                                        ? <div style={{lineHeight: '1.2'}}><span style={{color: '#ef4444'}}>Vendor Missing</span><br /><span style={{fontSize: '11px', color: '#94a3b8', fontWeight: 'normal'}}>Address: {inv.vendorName}</span></div>
-                                                        : (inv.vendorName || 'Unknown Vendor')}
+                                                <span style={{ fontWeight: '600', color: '#334155', fontSize: '14px', overflowWrap: 'anywhere' }}>
+                                                    {isAddressVendor
+                                                        ? <div style={{ lineHeight: '1.2' }}><span style={{ color: '#ef4444' }}>Vendor Missing</span><br /><span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 'normal' }}>Address: {displayVendor}</span></div>
+                                                        : displayVendor}
                                                 </span>
                                             </div>
                                         </td>
@@ -187,19 +203,19 @@ const PurchaseInvoiceHistory = () => {
                                             <div style={{ fontSize: '14px', color: '#334155' }}>{inv.uploadDate ? new Date(inv.uploadDate).toLocaleDateString('en-US', { day: 'numeric', month: 'short' }) : 'N/A'}</div>
                                             <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '2px' }}>{inv.uploadTime || 'N/A'}</div>
                                         </td>
-                                        <td style={{ padding: '16px 20px' }}>
+                                        <td style={{ padding: '16px 20px', minWidth: '155px' }}>
                                             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: '600' }}>
-                                                    <span style={{ color: '#059669' }}>{inv.importedMedicines || 0} Imported</span>
-                                                    <span style={{ color: '#64748b' }}>{inv.totalMedicines || 0} Total</span>
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', whiteSpace: 'nowrap', fontSize: '12px', fontWeight: '600' }}>
+                                                    <span style={{ color: '#059669' }}>{importedCount} Imported</span>
+                                                    <span style={{ color: '#64748b' }}>{totalCount} Total</span>
                                                 </div>
                                                 <div style={{ width: '100%', height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
-                                                    <div style={{ width: `${Math.min(100, ((inv.importedMedicines || 0) / (inv.totalMedicines || 1)) * 100)}%`, height: '100%', background: inv.status === 'Completed' ? '#10b981' : '#3b82f6', borderRadius: '3px' }}></div>
+                                                    <div style={{ width: `${totalCount > 0 ? Math.min(100, (importedCount / totalCount) * 100) : 0}%`, height: '100%', background: inv.status === 'Completed' ? '#10b981' : '#3b82f6', borderRadius: '3px' }}></div>
                                                 </div>
                                             </div>
                                         </td>
                                         <td style={{ padding: '16px 20px' }}>
-                                            <div style={{ fontWeight: '800', color: '#0f172a', fontSize: '15px' }}>₹{inv.grandTotal?.toLocaleString('en-IN') || 0}</div>
+                                            <div style={{ fontWeight: '800', color: '#0f172a', fontSize: '15px' }}>₹{amountVal.toLocaleString('en-IN')}</div>
                                         </td>
                                         <td style={{ padding: '16px 20px' }}>
                                             <span style={{ 
@@ -235,7 +251,8 @@ const PurchaseInvoiceHistory = () => {
                                             </div>
                                         </td>
                                     </tr>
-                                ))
+                                    );
+                                })
                             )}
                         </tbody>
                     </table>

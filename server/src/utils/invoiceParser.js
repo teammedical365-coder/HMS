@@ -1077,6 +1077,7 @@ function extractInvoiceMetadata(pages, fullText) {
                 continue;
             }
             if (/^(gstin|dl\s*no|mobile|phone|email|tel)[:\s]/i.test(txt)) continue;
+            if (/https?:\/\/|www\.|super\s*admin\s*url|\/supremeadmin\b/i.test(txt)) continue;
             if (!vendorName && /[A-Za-z]{3,}/.test(txt) && !/plot|road|street|floor|nagar|marg|sector|shop\s*no/i.test(txt)) {
                 vendorName = txt.replace(/\s+/g, ' ').trim();
                 // Capture next 1-2 lines as address before Mobile/GSTIN/Billed To
@@ -1093,6 +1094,7 @@ function extractInvoiceMetadata(pages, fullText) {
     }
     if (!vendorName && p1Lines.length > 0) {
         for (const l of p1Lines.slice(0, 12)) {
+            if (/https?:\/\/|www\.|super\s*admin\s*url|\/supremeadmin\b/i.test(l)) continue;
             if (!/tax\s*invoice|gst\s*invoice|original|billed\s*to|invoice\s*number/i.test(l) && /[A-Za-z]{3,}/.test(l)) {
                 vendorName = l.trim();
                 break;

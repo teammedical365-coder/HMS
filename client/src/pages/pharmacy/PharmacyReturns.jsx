@@ -132,11 +132,12 @@ const PharmacyReturns = () => {
             selectedOrder.items.forEach((item, idx) => {
                 const returnData = returnQuantities[idx] || { qty: 0, restockable: true };
                 const qty = Number(returnData.qty);
-                if (qty > 0 && item.purchased) {
+                if (qty > 0 && (item.purchased || selectedOrder.isOutsidePatient)) {
                     const unitPrice = getItemUnitPrice(item);
                     const refundAmt = qty * unitPrice;
                     totalRefund += refundAmt;
                     returnedPayload.push({
+                        inventoryId: item.inventoryId || null,
                         medicineName: item.medicineName,
                         quantity: qty,
                         pricePerUnit: unitPrice,
@@ -195,6 +196,7 @@ const PharmacyReturns = () => {
                 console.log("✅ [RETURN SUCCESS] Backend response:", res);
                 returnResponseData = res.data;
                 toast.success(`Success! ${res.message}`);
+                fetchInventory();
                 setSelectedOrder(null);
                 setSearchQuery('');
                 setOrders([]);
@@ -362,7 +364,7 @@ const PharmacyReturns = () => {
                     </div>
 
                     <div className="patient-info">
-                        <strong>Patient:</strong> {selectedOrder.userId?.name} ({selectedOrder.userId?.phone})
+                        <strong>Patient:</strong> {selectedOrder.userId?.name || selectedOrder.patientName || 'Walk-in Patient'} ({selectedOrder.userId?.phone || selectedOrder.patientPhone || 'N/A'})
                     </div>
 
                     <div className="toggle-type">
@@ -389,9 +391,11 @@ const PharmacyReturns = () => {
                                 </tr>
                             </thead>
                             <tbody>
-                                {selectedOrder.items.filter(i => i.purchased).map((item, idx) => {
+                                {(selectedOrder.items || []).map((item, idx) => {
+                                    if (!(item.purchased || selectedOrder.isOutsidePatient)) return null;
                                     const retData = returnQuantities[idx] || { qty: 0, restockable: true };
                                     const unitPrice = getItemUnitPrice(item);
+                                    const maxReturnable = item.quantity > 0 ? Math.max(0, Number(item.quantity) - (Number(item.returnedQty) || 0)) : undefined;
                                     return (
                                         <tr key={idx}>
                                             <td>{item.medicineName}</td>
@@ -400,6 +404,7 @@ const PharmacyReturns = () => {
                                                 <input 
                                                     type="number" 
                                                     min="0"
+                                                    max={maxReturnable}
                                                     value={retData.qty}
                                                     onChange={(e) => handleReturnQtyChange(idx, 'qty', e.target.value)}
                                                     className="qty-input"

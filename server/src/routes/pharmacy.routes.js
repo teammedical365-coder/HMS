@@ -164,6 +164,8 @@ router.put('/hospital-billing', verifyToken, async (req, res) => {
 // GET all inventory (Optimized Lean Query)
 router.get('/inventory', verifyToken, async (req, res) => {
     try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.set('Pragma', 'no-cache');
         const query = req.user.hospitalId 
             ? { hospitalId: req.user.hospitalId } 
             : { pharmacyId: req.user.id };
@@ -351,6 +353,36 @@ router.put('/vendors/:id', verifyToken, async (req, res) => {
 const PharmacyOrder = require('../models/pharmacyOrder.model');
 const PharmacyReturn = require('../models/pharmacyReturn.model');
 
+const sanitizeVendorName = (raw) => {
+    const val = String(raw || '').trim();
+    if (!val) return '';
+    if (/https?:\/\/|www\.|super\s*admin\s*url|\/supremeadmin\b/i.test(val)) return '';
+    return val;
+};
+
+const normalizeMedKey = (name) => {
+    const raw = String(name || '').trim();
+    const base = raw.includes(' - ') ? raw.substring(0, raw.lastIndexOf(' - ')).trim() : raw;
+    return base.toLowerCase().replace(/\s+/g, ' ').trim();
+};
+
+const inferOrderItemQty = (item) => {
+    if (Number(item?.quantity) > 0) return Number(item.quantity);
+    if (Number(item?.qty) > 0) return Number(item.qty);
+    const freqStr = String(item?.frequency || '').toLowerCase();
+    let freqCount = Number(item?.frequencyCount) || 0;
+    if (!freqCount) {
+        if (freqStr.includes('4') || freqStr.includes('qid') || freqStr === '1-1-1-1') freqCount = 4;
+        else if (freqStr.includes('3') || freqStr.includes('tid') || freqStr.includes('tds') || freqStr === '1-1-1') freqCount = 3;
+        else if (freqStr.includes('2') || freqStr.includes('bid') || freqStr.includes('bd') || freqStr === '1-0-1' || freqStr === '1-1-0' || freqStr === '0-1-1') freqCount = 2;
+        else freqCount = 1;
+    }
+    const durStr = String(item?.duration || item?.days || '1').toLowerCase();
+    const durNum = parseInt(durStr.match(/\d+/)?.[0] || '1', 10) || 1;
+    const days = durStr.includes('week') ? durNum * 7 : durStr.includes('month') ? durNum * 30 : durNum;
+    return Math.max(1, freqCount * days);
+};
+
 router.get('/analytics/collections', verifyToken, async (req, res) => {
     try {
         if (!req.user.hospitalId) {
@@ -377,13 +409,38 @@ router.get('/analytics/collections', verifyToken, async (req, res) => {
             createdAt: { $gte: start, $lte: end }
         };
 
-        const orders = await PharmacyOrder.find({
-            ...dateFilter,
-            paymentStatus: { $in: ['Paid', 'PAID_BY_DOCTOR'] },
-            orderStatus: 'Completed'
-        }).populate('userId', 'name phone').lean();
+        const [orders, returns, invItems] = await Promise.all([
+            PharmacyOrder.find({
+                ...dateFilter,
+                paymentStatus: { $in: ['Paid', 'PAID_BY_DOCTOR'] },
+                orderStatus: 'Completed'
+            }).populate('userId', 'name phone').lean(),
+            PharmacyReturn.find(dateFilter).lean(),
+            Inventory.find({ hospitalId: req.user.hospitalId })
+                .select('_id name buyingPrice sellingPrice pricingConfig unit unitsPerStrip isMultiDose packVolume billingType')
+                .lean()
+        ]);
 
-        const returns = await PharmacyReturn.find(dateFilter).lean();
+        const invById = new Map();
+        const invByName = new Map();
+        invItems.forEach((inv) => {
+            invById.set(String(inv._id), inv);
+            const k = normalizeMedKey(inv.name);
+            if (k && !invByName.has(k)) invByName.set(k, inv);
+        });
+
+        const matchInv = (item) => {
+            if (item?.inventoryId && invById.has(String(item.inventoryId))) {
+                return invById.get(String(item.inventoryId));
+            }
+            const k = normalizeMedKey(item?.medicineName);
+            if (!k) return null;
+            if (invByName.has(k)) return invByName.get(k);
+            return invItems.find((inv) => {
+                const ik = normalizeMedKey(inv.name);
+                return ik && (ik.includes(k) || k.includes(ik));
+            }) || null;
+        };
 
         let totalGrossSales = 0;
         let cashAmount = 0;
@@ -391,47 +448,105 @@ router.get('/analytics/collections', verifyToken, async (req, res) => {
         let cardAmount = 0;
         let doctorGuaranteedAmount = 0;
         let cogs = 0;
-        let itemMap = {};
+        const itemMap = {};
 
         orders.forEach(order => {
-            totalGrossSales += (order.totalAmount || 0);
-            cogs += (order.totalCost || 0);
-            
+            const orderTotal = Number(order.totalAmount) || 0;
+            totalGrossSales += orderTotal;
+
             if (order.paymentStatus === 'PAID_BY_DOCTOR') {
-                doctorGuaranteedAmount += (order.totalAmount || 0);
+                doctorGuaranteedAmount += orderTotal;
             } else {
                 const mode = (order.paymentMode || 'Cash').toLowerCase();
-                if (mode.includes('upi')) upiAmount += (order.totalAmount || 0);
-                else if (mode.includes('card')) cardAmount += (order.totalAmount || 0);
-                else cashAmount += (order.totalAmount || 0);
+                if (mode.includes('upi') || mode.includes('online')) upiAmount += orderTotal;
+                else if (mode.includes('card')) cardAmount += orderTotal;
+                else cashAmount += orderTotal;
             }
 
-            if (order.items && Array.isArray(order.items)) {
-                order.items.forEach(item => {
-                    if (item.medicineName) {
-                        if (!itemMap[item.medicineName]) {
-                            itemMap[item.medicineName] = { medicineName: item.medicineName, quantity: 0, totalRevenue: 0 };
-                        }
-                        itemMap[item.medicineName].quantity += (item.quantity || 0);
-                        itemMap[item.medicineName].totalRevenue += ((item.quantity || 0) * (item.price || 0));
+            const rawItems = Array.isArray(order.items) ? order.items : [];
+            const hasExplicitPurchasedFlag = rawItems.some((it) => it && it.purchased === true);
+            const soldItems = rawItems.filter((it) => {
+                if (!it || !it.medicineName) return false;
+                if (order.isOutsidePatient) return it.purchased !== false;
+                return hasExplicitPurchasedFlag ? Boolean(it.purchased) : true;
+            });
+
+            let orderComputedCogs = 0;
+            let rawRevSum = 0;
+            const computedLines = soldItems.map((item) => {
+                const invMatch = matchInv(item);
+                const qtySold = inferOrderItemQty(item);
+                const storedPrice = Number(item.price) || 0;
+                const invSelling = Number(invMatch?.sellingPrice || invMatch?.pricingConfig?.sellingPrice || invMatch?.pricingConfig?.mrp || 0);
+                const unitRev = storedPrice > 0 ? storedPrice : invSelling;
+                const lineRev = storedPrice > 0 && Number(item.quantity) === 0
+                    ? storedPrice
+                    : (qtySold * unitRev);
+                rawRevSum += lineRev;
+
+                let unitCost = Number(item.buyingPrice) > 0
+                    ? Number(item.buyingPrice)
+                    : Number(invMatch?.buyingPrice || invMatch?.pricingConfig?.purchasePrice || 0);
+                if (invMatch?.isMultiDose && invMatch?.billingType === 'PROPORTIONAL' && Number(invMatch.packVolume) > 1 && Number(item.volumeDeducted) > 0) {
+                    orderComputedCogs += (unitCost / Number(invMatch.packVolume)) * Number(item.volumeDeducted);
+                } else {
+                    orderComputedCogs += unitCost * qtySold;
+                }
+
+                return {
+                    key: item.medicineName,
+                    qtySold,
+                    lineRev
+                };
+            });
+
+            // Reconcile line revenues cleanly if stored item prices were 0 or unscaled on a completed order
+            const revScale = (orderTotal > 0 && rawRevSum > 0 && rawItems.every((it) => !(Number(it.price) > 0 && Number(it.quantity) > 0)))
+                ? (orderTotal / rawRevSum)
+                : 1;
+
+            computedLines.forEach((line) => {
+                if (!itemMap[line.key]) {
+                    itemMap[line.key] = { medicineName: line.key, quantity: 0, totalRevenue: 0 };
+                }
+                itemMap[line.key].quantity += line.qtySold;
+                itemMap[line.key].totalRevenue += (line.lineRev * revScale);
+            });
+
+            cogs += (Number(order.totalCost) > 0 ? Number(order.totalCost) : orderComputedCogs);
+        });
+
+        let totalReturnsRefunded = 0;
+        let cogsReversed = 0;
+        returns.forEach(r => {
+            if (r.returnType === 'Refund' || (Number(r.refundAmount) || 0) > 0) {
+                totalReturnsRefunded += (Number(r.refundAmount) || 0);
+                (r.returnedItems || []).forEach((retItem) => {
+                    const retQty = Number(retItem?.quantity) || 0;
+                    const retAmt = Number(retItem?.refundAmount) || 0;
+                    const invMatch = matchInv(retItem);
+                    const unitCost = Number(invMatch?.buyingPrice || invMatch?.pricingConfig?.purchasePrice || 0);
+                    cogsReversed += unitCost * retQty;
+
+                    if (retItem?.medicineName && itemMap[retItem.medicineName]) {
+                        itemMap[retItem.medicineName].quantity = Math.max(0, itemMap[retItem.medicineName].quantity - retQty);
+                        itemMap[retItem.medicineName].totalRevenue = Math.max(0, itemMap[retItem.medicineName].totalRevenue - retAmt);
                     }
                 });
             }
         });
 
-        const topSellingItems = Object.values(itemMap).sort((a, b) => b.quantity - a.quantity).slice(0, 5);
+        const topSellingItems = Object.values(itemMap)
+            .map((entry) => ({
+                ...entry,
+                totalRevenue: Number((entry.totalRevenue || 0).toFixed(2))
+            }))
+            .sort((a, b) => (b.quantity - a.quantity) || (b.totalRevenue - a.totalRevenue))
+            .slice(0, 5);
 
-        let totalReturnsRefunded = 0;
-        returns.forEach(r => {
-            if (r.returnType === 'Refund') {
-                totalReturnsRefunded += (r.refundAmount || 0);
-                // Optionally subtract COGS reversed if tracked, but typical MVP skips this or assumes totalCost reversal.
-                // Assuming proportional COGS reversal if needed, but keeping it simple for gross profit.
-            }
-        });
-
-        const netCollection = totalGrossSales - totalReturnsRefunded;
-        const grossProfit = netCollection - cogs;
+        const netCollection = Number((totalGrossSales - totalReturnsRefunded).toFixed(2));
+        const effectiveCogs = Number(Math.max(0, cogs - cogsReversed).toFixed(2));
+        const grossProfit = Number((netCollection - effectiveCogs).toFixed(2));
 
         let recentTransactions = [];
         orders.forEach(o => {
@@ -446,14 +561,14 @@ router.get('/analytics/collections', verifyToken, async (req, res) => {
         res.json({
             success: true,
             summary: {
-                totalGrossSales,
-                totalReturnsRefunded,
+                totalGrossSales: Number(totalGrossSales.toFixed(2)),
+                totalReturnsRefunded: Number(totalReturnsRefunded.toFixed(2)),
                 netCollection,
-                cashAmount,
-                upiAmount,
-                cardAmount,
-                doctorGuaranteedAmount,
-                cogs,
+                cashAmount: Number(cashAmount.toFixed(2)),
+                upiAmount: Number(upiAmount.toFixed(2)),
+                cardAmount: Number(cardAmount.toFixed(2)),
+                doctorGuaranteedAmount: Number(doctorGuaranteedAmount.toFixed(2)),
+                cogs: effectiveCogs,
                 grossProfit
             },
             topSellingItems,
@@ -589,7 +704,7 @@ router.post('/purchase-invoice/upload', verifyToken, handleInvoiceUploadMiddlewa
             hospitalId,
             pharmacyId,
             vendorId: invMeta.vendorId || null,
-            vendorName: invMeta.vendorName || '',
+            vendorName: sanitizeVendorName(invMeta.vendorName) || sanitizeVendorName(processed.matchedVendor?.vendorName),
             vendorGST: invMeta.vendorGST || '',
             vendorAddress: invMeta.vendorAddress || '',
             vendorDL: invMeta.vendorDL || '',
@@ -754,8 +869,8 @@ router.post('/purchase-invoice/:id/bulk-import', verifyToken, async (req, res) =
             return res.status(400).json({ success: false, message: 'No review rows submitted for import.' });
         }
 
-        // Update confirmed header metadata (preserving user edits)
-        const finalVendorName = String(invoiceMeta.vendorName ?? invoice.vendorName ?? '').trim();
+        // Update confirmed header metadata (preserving user edits while stripping URL autofill artifacts)
+        const finalVendorName = sanitizeVendorName(invoiceMeta.vendorName ?? invoice.vendorName ?? '');
         const finalInvoiceNo = String(invoiceMeta.invoiceNumber ?? invoice.invoiceNumber ?? '').trim();
         const finalVendorGST = String(invoiceMeta.vendorGST ?? invoice.vendorGST ?? '').trim().toUpperCase();
         const finalVendorDL = String(invoiceMeta.vendorDL ?? invoice.vendorDL ?? '').trim();
@@ -1134,7 +1249,7 @@ router.post('/purchase-invoice/:id/bulk-import', verifyToken, async (req, res) =
                 await PurchaseInvoiceMedicine.insertMany(persistedLineDocs, sessOpt);
             }
 
-            invoice.vendorName = finalVendorName || invoice.vendorName;
+            invoice.vendorName = finalVendorName || sanitizeVendorName(invoice.vendorName) || vendorDoc?.vendorName || '';
             invoice.vendorGST = finalVendorGST || invoice.vendorGST;
             invoice.vendorDL = finalVendorDL || invoice.vendorDL;
             invoice.invoiceNumber = finalInvoiceNo || invoice.invoiceNumber;
@@ -1241,7 +1356,8 @@ router.post('/purchase-invoice/:id/process', verifyToken, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid invoice ID' });
         }
         const tenantScope = getTenantScope(req);
-        const invoice = await PurchaseInvoice.findOne({ _id: req.params.id, ...tenantScope });
+        const invoice = await PurchaseInvoice.findOne({ _id: req.params.id, ...tenantScope })
+            .populate('vendorId', 'vendorName gstin dlNumber phone');
         if (!invoice) {
             return res.status(404).json({ success: false, message: 'Invoice not found or access denied' });
         }
@@ -1346,30 +1462,60 @@ router.post('/purchase-invoice/:id/process', verifyToken, async (req, res) => {
 router.get('/purchase-invoice', verifyToken, async (req, res) => {
     try {
         const tenantScope = getTenantScope(req);
-        const invoices = await PurchaseInvoice.find(tenantScope).sort({ createdAt: -1 });
+        const invoices = await PurchaseInvoice.find(tenantScope)
+            .populate('vendorId', 'vendorName gstin dlNumber phone')
+            .sort({ createdAt: -1 });
 
+        const mapped = [];
         for (const inv of invoices) {
-            if (!inv.grandTotal && inv.status === 'Completed') {
-                const items = await Inventory.find({ purchaseInvoiceId: inv._id, ...tenantScope });
-                let calculatedTotal = 0;
-                for (const med of items) {
-                    const qty = med.purchaseQty || 0;
-                    const price = med.buyingPrice || 0;
-                    const discount = med.discountValue || 0;
-                    const afterDiscount = med.discountType === 'Flat Amount'
-                        ? (qty * price) - discount
-                        : (qty * price) * (1 - discount / 100);
-                    const taxAmt = afterDiscount * ((med.cgstPercent || med.cgst || 0) + (med.sgstPercent || med.sgst || 0)) / 100;
-                    calculatedTotal += afterDiscount + taxAmt;
+            const obj = inv.toObject ? inv.toObject() : { ...inv };
+
+            // Resolve clean vendorName from linked Vendor or sanitized stored string (never raw autofill URLs)
+            const cleanStoredVendor = sanitizeVendorName(obj.vendorName);
+            const resolvedVendorName = sanitizeVendorName(obj.vendorId?.vendorName) || cleanStoredVendor;
+            obj.vendorName = resolvedVendorName;
+
+            if (!obj.grandTotal || !obj.totalMedicines) {
+                const [invItems, lineDocs] = await Promise.all([
+                    Inventory.find({ purchaseInvoiceId: obj._id, ...tenantScope }).lean(),
+                    PurchaseInvoiceMedicine.find({ invoiceId: obj._id }).lean()
+                ]);
+
+                if (!obj.totalMedicines && (lineDocs.length > 0 || invItems.length > 0)) {
+                    obj.totalMedicines = lineDocs.length || invItems.length;
                 }
-                if (calculatedTotal > 0) {
-                    inv.grandTotal = Number(calculatedTotal.toFixed(2));
-                    await PurchaseInvoice.updateOne({ _id: inv._id }, { $set: { grandTotal: inv.grandTotal } });
+                if (!obj.importedMedicines && invItems.length > 0 && obj.status === 'Completed') {
+                    obj.importedMedicines = invItems.length;
+                }
+
+                if (!obj.grandTotal) {
+                    let calculatedTotal = 0;
+                    if (invItems.length > 0) {
+                        for (const med of invItems) {
+                            const qty = med.purchaseQty || 0;
+                            const price = med.buyingPrice || 0;
+                            const discount = med.discountValue || 0;
+                            const afterDiscount = med.discountType === 'Flat Amount'
+                                ? (qty * price) - discount
+                                : (qty * price) * (1 - discount / 100);
+                            const taxAmt = afterDiscount * ((med.cgstPercent || med.cgst || 0) + (med.sgstPercent || med.sgst || 0)) / 100;
+                            calculatedTotal += Number(med.finalAmount) || (afterDiscount + taxAmt);
+                        }
+                    } else if (lineDocs.length > 0) {
+                        for (const ln of lineDocs) {
+                            calculatedTotal += Number(ln.amount) || ((Number(ln.purchaseQty) || 0) * (Number(ln.purchaseRate) || 0));
+                        }
+                    }
+                    if (calculatedTotal > 0) {
+                        obj.grandTotal = Number(calculatedTotal.toFixed(2));
+                        await PurchaseInvoice.updateOne({ _id: obj._id }, { $set: { grandTotal: obj.grandTotal } });
+                    }
                 }
             }
+            mapped.push(obj);
         }
 
-        res.json({ success: true, data: invoices });
+        res.json({ success: true, data: mapped });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -1382,7 +1528,8 @@ router.get('/purchase-invoice/:id', verifyToken, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid invoice ID' });
         }
         const tenantScope = getTenantScope(req);
-        const invoice = await PurchaseInvoice.findOne({ _id: req.params.id, ...tenantScope });
+        const invoice = await PurchaseInvoice.findOne({ _id: req.params.id, ...tenantScope })
+            .populate('vendorId', 'vendorName gstin dlNumber phone');
         if (!invoice) {
             return res.status(404).json({ success: false, message: 'Invoice not found or access denied' });
         }
@@ -1430,6 +1577,7 @@ router.get('/purchase-invoice/:id', verifyToken, async (req, res) => {
         }
 
         const invoiceData = invoice.toObject();
+        invoiceData.vendorName = sanitizeVendorName(invoiceData.vendorId?.vendorName) || sanitizeVendorName(invoiceData.vendorName);
         invoiceData.importedMedicinesList = importedMedicines;
         invoiceData.reviewLines = savedLines;
 

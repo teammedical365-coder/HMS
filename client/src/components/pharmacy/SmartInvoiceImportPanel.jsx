@@ -600,6 +600,8 @@ const SmartInvoiceImportPanel = ({
                                     </select>
                                     <input
                                         type="text"
+                                        autoComplete="off"
+                                        name="pharmacy_vendor_name"
                                         value={invoiceForm.vendorName}
                                         onChange={(e) => setInvoiceForm((p) => ({ ...p, vendorName: e.target.value }))}
                                         placeholder="Vendor Name"
@@ -611,6 +613,8 @@ const SmartInvoiceImportPanel = ({
                                 <label>Invoice Number</label>
                                 <input
                                     type="text"
+                                    autoComplete="off"
+                                    name="pharmacy_invoice_number"
                                     value={invoiceForm.invoiceNumber}
                                     onChange={(e) => setInvoiceForm((p) => ({ ...p, invoiceNumber: e.target.value }))}
                                     placeholder="Invoice No."
