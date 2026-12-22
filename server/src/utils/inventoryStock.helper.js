@@ -19,9 +19,20 @@ const escapeMedicineRegex = (str) => {
     return escaped;
 };
 
+function isInventoryExpired(invItem) {
+    if (!invItem || !invItem.expiryDate) return false;
+    const exp = new Date(invItem.expiryDate);
+    if (Number.isNaN(exp.getTime())) return false;
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const expStart = new Date(exp);
+    expStart.setHours(0, 0, 0, 0);
+    return expStart < todayStart;
+}
+
 /**
  * Resolve an Inventory document scoped to hospitalId, preferring explicit ID match
- * and falling back to normalized medicine name match.
+ * and falling back to non-expired normalized medicine name match before expired batches.
  */
 async function resolveInventoryItem(InventoryModel, hospitalScope = {}, { inventoryId, medicineId, medicineName } = {}) {
     const candidateId = inventoryId || medicineId;
@@ -42,10 +53,28 @@ async function resolveInventoryItem(InventoryModel, hospitalScope = {}, { invent
     const escaped = escapeMedicineRegex(baseName.toLowerCase());
     if (!escaped) return null;
 
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const activeExpiryFilter = { $or: [{ expiryDate: null }, { expiryDate: { $gte: todayStart } }] };
+
     let invItem = await InventoryModel.findOne({
         name: { $regex: new RegExp(`^${escaped}$`, 'i') },
-        ...hospitalScope
+        ...hospitalScope,
+        ...activeExpiryFilter
     });
+    if (!invItem) {
+        invItem = await InventoryModel.findOne({
+            name: { $regex: new RegExp(`^${escaped}$`, 'i') },
+            ...hospitalScope
+        });
+    }
+    if (!invItem) {
+        invItem = await InventoryModel.findOne({
+            name: { $regex: escaped, $options: 'i' },
+            ...hospitalScope,
+            ...activeExpiryFilter
+        });
+    }
     if (!invItem) {
         invItem = await InventoryModel.findOne({
             name: { $regex: escaped, $options: 'i' },
@@ -149,6 +178,7 @@ function applyInventoryRestoration(invItem, { mode = 'standard', stockUnits = 0,
 module.exports = {
     PACK_UNITS,
     escapeMedicineRegex,
+    isInventoryExpired,
     resolveInventoryItem,
     applyInventoryDeduction,
     applyInventoryRestoration

@@ -842,7 +842,14 @@ router.post('/users', verifyAdminOrSuperAdmin, async (req, res) => {
         const checkQuery = { email: email.toLowerCase() };
         if (assignedHospitalId) checkQuery.hospitalId = assignedHospitalId;
         const existingUser = await User.findOne(checkQuery);
-        if (existingUser) return res.status(400).json({ success: false, message: 'User with this email already exists in this hospital' });
+        if (existingUser) return res.status(409).json({ success: false, message: 'Duplicate email ID' });
+
+        if (assignedHospitalId) {
+            const existingPhone = await User.findOne({ phone: phone.trim(), hospitalId: assignedHospitalId }).select('_id').lean();
+            if (existingPhone) {
+                return res.status(409).json({ success: false, message: 'Duplicate phone number' });
+            }
+        }
 
         let finalDepartments = departments || [];
         if (Array.isArray(assignedDoctors) && assignedDoctors.length > 0) {
@@ -965,8 +972,13 @@ router.post('/users', verifyAdminOrSuperAdmin, async (req, res) => {
             user: userData
         });
     } catch (error) {
+        const { formatDuplicateKeyError } = require('../utils/mongoDuplicateError');
+        const dupMessage = formatDuplicateKeyError(error);
+        if (dupMessage) {
+            return res.status(409).json({ success: false, message: dupMessage });
+        }
         console.error('POST /users error:', error);
-        res.status(500).json({ success: false, message: 'Error creating user: ' + error.message });
+        res.status(500).json({ success: false, message: 'Failed to create staff account' });
     }
 });
 
@@ -1192,8 +1204,13 @@ router.put('/users/:userId', verifyAdminOrSuperAdmin, async (req, res) => {
         const updatedUser = await buildUserResponse(user);
         res.json({ success: true, message: 'User updated successfully', user: updatedUser });
     } catch (error) {
+        const { formatDuplicateKeyError } = require('../utils/mongoDuplicateError');
+        const dupMessage = formatDuplicateKeyError(error);
+        if (dupMessage) {
+            return res.status(409).json({ success: false, message: dupMessage });
+        }
         console.error('Error in PUT /api/admin/users/:userId:', error);
-        res.status(500).json({ success: false, message: 'Error updating user: ' + error.message });
+        res.status(500).json({ success: false, message: 'Failed to update staff account' });
     }
 });
 

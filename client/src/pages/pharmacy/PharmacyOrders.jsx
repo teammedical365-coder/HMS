@@ -1141,9 +1141,10 @@ const PharmacyOrders = () => {
                                             const rawStk = Number(item.stock || item.quantity || 0);
                                             const itemStock = packCap > 1 ? Math.floor(rawStk / packCap) : rawStk;
                                             const itemPrice = item.price || item.sellingPrice || 0;
+                                            const isExp = item.expiryDate && new Date(item.expiryDate).setHours(0, 0, 0, 0) < new Date().setHours(0, 0, 0, 0);
                                             return (
-                                                <option key={item._id || idx} value={item._id}>
-                                                    {itemName} (Batch: {item.batchNumber || 'N/A'} | Stock: {itemStock} {item.unit || ''} | ₹{itemPrice})
+                                                <option key={item._id || idx} value={item._id} disabled={isExp}>
+                                                    {itemName} (Batch: {item.batchNumber || 'N/A'} | Stock: {itemStock} {item.unit || ''} | ₹{itemPrice}){isExp ? ' [EXPIRED]' : ''}
                                                 </option>
                                             );
                                         })}
@@ -1438,7 +1439,12 @@ const PharmacyOrders = () => {
                                                             </span>
                                                         )}
                                                         <span style={{ textDecoration: order.orderStatus !== 'Upcoming' && !(item.purchased || order.orderStatus === 'Completed' || order.paymentStatus === 'Paid' || order.paymentStatus === 'PAID_BY_DOCTOR') ? 'line-through' : 'none', color: order.orderStatus !== 'Upcoming' && !(item.purchased || order.orderStatus === 'Completed' || order.paymentStatus === 'Paid' || order.paymentStatus === 'PAID_BY_DOCTOR') ? '#999' : '#000' }}>
-                                                            {item.medicineName} ({item.frequency})
+                                                            {item.medicineName} ({item.frequency || 'As directed'})
+                                                            {(Number(item.quantity) > 0 || Number(item.qty) > 0) && (
+                                                                <span style={{ marginLeft: '6px', padding: '1px 6px', borderRadius: '4px', background: '#eff6ff', color: '#1d4ed8', fontWeight: '600', fontSize: '0.78rem' }}>
+                                                                    Qty: {Number(item.quantity) || Number(item.qty)}
+                                                                </span>
+                                                            )}
                                                             {item.price > 0 && (
                                                                 <span style={{ marginLeft: '6px', color: '#059669', fontWeight: '600', fontSize: '0.8rem' }}>₹{item.price}</span>
                                                             )}

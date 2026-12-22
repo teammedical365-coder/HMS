@@ -530,8 +530,13 @@ router.post('/:id/staff', verifyCentralAdmin, async (req, res) => {
             message: 'Clinic Doctor account created successfully',
         });
     } catch (err) {
+        const { formatDuplicateKeyError } = require('../utils/mongoDuplicateError');
+        const dupMessage = formatDuplicateKeyError(err);
+        if (dupMessage) {
+            return res.status(409).json({ success: false, message: dupMessage });
+        }
         console.error('Error in POST /api/simple-clinics/:id/staff:', err);
-        res.status(500).json({ success: false, message: 'An internal error occurred', error: err.message });
+        res.status(500).json({ success: false, message: 'An internal error occurred' });
     }
 });
 

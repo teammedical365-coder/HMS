@@ -8,6 +8,7 @@ const Inventory = require('../models/inventory.model');
 const {
     PACK_UNITS,
     escapeRegex: _escapeDummy,
+    isInventoryExpired,
     resolveInventoryItem,
     applyInventoryDeduction,
     applyInventoryRestoration
@@ -687,6 +688,13 @@ async function handleOutsidePatientBill(req, res) {
                 return res.status(404).json({
                     success: false,
                     message: `Medicine "${rawItem.medicineName || 'Unknown'}" was not found in inventory.`
+                });
+            }
+
+            if (isInventoryExpired(invItem)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot dispense expired medicine "${invItem.name}" (Expiry: ${new Date(invItem.expiryDate).toLocaleDateString('en-IN')}).`
                 });
             }
 

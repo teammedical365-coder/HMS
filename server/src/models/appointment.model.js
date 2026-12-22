@@ -6,6 +6,7 @@ const pharmacyItemSchema = new mongoose.Schema({
     dosage: { type: String, default: '', trim: true },
     frequency: { type: String, default: '', trim: true },
     duration: { type: String, default: '', trim: true },
+    quantity: { type: Number, default: 1, min: 1 },
     instructions: { type: String, default: '', trim: true }
 }, { _id: false });
 

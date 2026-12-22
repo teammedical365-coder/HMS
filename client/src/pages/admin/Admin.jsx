@@ -586,7 +586,16 @@ const Admin = () => {
             }
         } catch (err) {
             console.error('Error updating user:', err);
-            toast.error(err.response?.data?.message || err.message || 'Error updating user.');
+            const rawMsg = String(err.response?.data?.message || err.message || '');
+            let cleanMsg = rawMsg || 'Error updating user.';
+            if (/E11000 duplicate key/i.test(rawMsg)) {
+                if (/phone|mobile/i.test(rawMsg)) cleanMsg = 'Duplicate phone number';
+                else if (/email/i.test(rawMsg)) cleanMsg = 'Duplicate email ID';
+                else if (/aadha?r/i.test(rawMsg)) cleanMsg = 'Duplicate Aadhaar number';
+                else if (/username/i.test(rawMsg)) cleanMsg = 'Duplicate username';
+                else cleanMsg = 'Duplicate record already exists';
+            }
+            toast.error(cleanMsg);
         } finally {
             setUpdating(false);
         }
@@ -689,7 +698,16 @@ const Admin = () => {
             }
         } catch (err) {
             console.error("Creation error:", err);
-            toast.error(err.response?.data?.message || 'Error creating staff account.');
+            const rawMsg = String(err.response?.data?.message || err.message || '');
+            let cleanMsg = rawMsg || 'Error creating staff account.';
+            if (/E11000 duplicate key/i.test(rawMsg)) {
+                if (/phone|mobile/i.test(rawMsg)) cleanMsg = 'Duplicate phone number';
+                else if (/email/i.test(rawMsg)) cleanMsg = 'Duplicate email ID';
+                else if (/aadha?r/i.test(rawMsg)) cleanMsg = 'Duplicate Aadhaar number';
+                else if (/username/i.test(rawMsg)) cleanMsg = 'Duplicate username';
+                else cleanMsg = 'Duplicate record already exists';
+            }
+            toast.error(cleanMsg);
         } finally {
             setCreating(false);
         }

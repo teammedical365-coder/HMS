@@ -578,7 +578,8 @@ const DoctorPatientDetails = () => {
                             medicineName: p.medicineName || '',
                             saltName: p.saltName || '',
                             dose: p.frequency || '',
-                            days: p.duration || ''
+                            days: p.duration || '',
+                            quantity: Math.max(1, Math.round(Number(p.quantity) || 1))
                         })),
                         labTests: (res.appointment.labTests || []).join(', '),
                         vaccines: []
@@ -1059,7 +1060,8 @@ const DoctorPatientDetails = () => {
                     medicineName: m.medicineName?.trim() || '',
                     saltName: m.saltName?.trim() || '',
                     frequency: m.dose?.trim() || '',
-                    duration: m.days?.trim() || ''
+                    duration: m.days?.trim() || '',
+                    quantity: Math.max(1, Math.round(Number(m.quantity) || 1))
                 })),
                 vaccines: (sessionData.vaccines || []).filter(v => v.vaccineName?.trim()).map(v => ({
                     category: v.category || '',
@@ -1716,7 +1718,8 @@ const DoctorPatientDetails = () => {
                                                             medicineName: p.medicineName || '',
                                                             saltName: p.saltName || '',
                                                             dose: p.frequency || '',
-                                                            days: p.duration || ''
+                                                            days: p.duration || '',
+                                                            quantity: Math.max(1, Math.round(Number(p.quantity) || 1))
                                                         })) || [],
                                                         labTests: (viewingPastSession.labTests || []).join(', ')
                                                     });
@@ -1813,7 +1816,8 @@ const DoctorPatientDetails = () => {
                                                                                                 medicineName: med.name,
                                                                                                 saltName: med.genericName || '',
                                                                                                 dose: 'OD – Once Daily',
-                                                                                                days: '7'
+                                                                                                days: '7',
+                                                                                                quantity: 1
                                                                                             }]
                                                                                         }));
                                                                                     }
@@ -1846,7 +1850,7 @@ const DoctorPatientDetails = () => {
                                                         className="dpd-table-add-btn"
                                                         onClick={() => setSessionData(prev => ({
                                                             ...prev,
-                                                            medicines: [...prev.medicines, { medicineName: '', saltName: '', dose: 'OD – Once Daily', days: '7' }]
+                                                            medicines: [...prev.medicines, { medicineName: '', saltName: '', dose: 'OD – Once Daily', days: '7', quantity: 1 }]
                                                         }))}
                                                     >
                                                         <FiPlus /> Add Medicine
@@ -1859,10 +1863,11 @@ const DoctorPatientDetails = () => {
                                                 <table className="dpd-med-table">
                                                     <thead>
                                                         <tr>
-                                                            <th style={{ width: '32%' }}>Medicine & Strength</th>
-                                                            <th style={{ width: '24%' }}>Dose / Frequency</th>
-                                                            <th style={{ width: '24%' }}>Timing / Food</th>
-                                                            <th style={{ width: '12%' }}>Duration</th>
+                                                            <th style={{ width: '28%' }}>Medicine & Strength</th>
+                                                            <th style={{ width: '22%' }}>Dose / Frequency</th>
+                                                            <th style={{ width: '22%' }}>Timing / Food</th>
+                                                            <th style={{ width: '10%' }}>Duration</th>
+                                                            <th style={{ width: '10%' }}>Qty / Count</th>
                                                             {!isLocked && <th style={{ width: '8%', textAlign: 'center' }}>Remove</th>}
                                                         </tr>
                                                     </thead>
@@ -1921,6 +1926,24 @@ const DoctorPatientDetails = () => {
                                                                             return { ...prev, medicines: m };
                                                                         })}
                                                                         placeholder="e.g. 5 days"
+                                                                        className="dpd-cell-input"
+                                                                        disabled={isLocked}
+                                                                    />
+                                                                </td>
+                                                                <td>
+                                                                    <input
+                                                                        type="number"
+                                                                        min={1}
+                                                                        step={1}
+                                                                        value={med.quantity ?? 1}
+                                                                        onChange={e => setSessionData(prev => {
+                                                                            const rawVal = e.target.value;
+                                                                            const parsed = rawVal === '' ? '' : Math.max(1, parseInt(rawVal, 10) || 1);
+                                                                            const m = [...prev.medicines];
+                                                                            m[idx] = { ...m[idx], quantity: parsed };
+                                                                            return { ...prev, medicines: m };
+                                                                        })}
+                                                                        placeholder="e.g. 10"
                                                                         className="dpd-cell-input"
                                                                         disabled={isLocked}
                                                                     />
@@ -3330,7 +3353,7 @@ const DoctorPatientDetails = () => {
                                                         key={med._id}
                                                         onClick={() => {
                                                             if (!isIncluded) {
-                                                                    setSessionData(prev => ({ ...prev, medicines: [...prev.medicines, { medicineName: med.name, saltName: '', dose: '', days: '7' }] }));
+                                                                    setSessionData(prev => ({ ...prev, medicines: [...prev.medicines, { medicineName: med.name, saltName: '', dose: '', days: '7', quantity: 1 }] }));
                                                             }
                                                             setMedSearch('');
                                                         }}
@@ -3354,11 +3377,12 @@ const DoctorPatientDetails = () => {
                                     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
                                         <thead>
                                             <tr style={{ background: '#f1f5f9' }}>
-                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '35%' }}>Medicine Name</th>
-                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '25%' }}>Dose / Frequency</th>
-                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '25%' }}>Food / Timing Instructions</th>
+                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '30%' }}>Medicine Name</th>
+                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '22%' }}>Dose / Frequency</th>
+                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '22%' }}>Food / Timing Instructions</th>
                                                 <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '10%' }}>Days</th>
-                                                <th style={{ padding: '8px 10px', textAlign: 'center', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '5%' }}></th>
+                                                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '10%' }}>Qty / Count</th>
+                                                <th style={{ padding: '8px 10px', textAlign: 'center', fontWeight: '700', color: '#374151', borderBottom: '1px solid #e2e8f0', width: '6%' }}></th>
                                             </tr>
                                         </thead>
                                         <tbody>
@@ -3400,6 +3424,17 @@ const DoctorPatientDetails = () => {
                                                             style={{ width: '100%', border: '1px solid #e2e8f0', borderRadius: '5px', padding: '5px 7px', fontSize: '12px', boxSizing: 'border-box' }}
                                                         />
                                                     </td>
+                                                    <td style={{ padding: '6px 8px', borderBottom: '1px solid #f1f5f9' }}>
+                                                        <input
+                                                            type="number"
+                                                            min={1}
+                                                            step={1}
+                                                            value={med.quantity ?? 1}
+                                                            onChange={e => setSessionData(prev => { const rawVal = e.target.value; const parsed = rawVal === '' ? '' : Math.max(1, parseInt(rawVal, 10) || 1); const m = [...prev.medicines]; m[idx] = { ...m[idx], quantity: parsed }; return { ...prev, medicines: m }; })}
+                                                            placeholder="10"
+                                                            style={{ width: '100%', border: '1px solid #e2e8f0', borderRadius: '5px', padding: '5px 7px', fontSize: '12px', boxSizing: 'border-box' }}
+                                                        />
+                                                    </td>
                                                     <td style={{ padding: '6px 8px', textAlign: 'center', borderBottom: '1px solid #f1f5f9' }}>
                                                         <button
                                                             type="button"
@@ -3411,7 +3446,7 @@ const DoctorPatientDetails = () => {
                                             ))}
                                             {sessionData.medicines.length === 0 && (
                                                 <tr>
-                                                    <td colSpan={5} style={{ padding: '16px', textAlign: 'center', color: '#94a3b8', fontSize: '13px' }}>
+                                                    <td colSpan={6} style={{ padding: '16px', textAlign: 'center', color: '#94a3b8', fontSize: '13px' }}>
                                                         No medicines added yet. Use quick-add above or click "+ Add Row".
                                                     </td>
                                                 </tr>
@@ -3421,7 +3456,7 @@ const DoctorPatientDetails = () => {
                                 </div>
                                 <button
                                     type="button"
-                                    onClick={() => setSessionData(prev => ({ ...prev, medicines: [...prev.medicines, { medicineName: '', saltName: '', dose: '', days: '' }] }))}
+                                    onClick={() => setSessionData(prev => ({ ...prev, medicines: [...prev.medicines, { medicineName: '', saltName: '', dose: '', days: '', quantity: 1 }] }))}
                                     style={{ marginTop: '8px', padding: '6px 14px', fontSize: '12px', background: '#f0fdf4', border: '1px dashed #86efac', borderRadius: '6px', color: '#16a34a', cursor: 'pointer', fontWeight: '600' }}
                                 >
                                     + Add Row

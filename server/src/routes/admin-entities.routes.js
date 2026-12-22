@@ -214,18 +214,19 @@ router.post('/doctors', verifyAdminOrSuperAdmin, async (req, res) => {
       });
     }
 
-    // Handle duplicate key errors
-    if (error.code === 11000) {
-      return res.status(400).json({
+    // Handle duplicate key errors cleanly
+    const { formatDuplicateKeyError } = require('../utils/mongoDuplicateError');
+    const dupMessage = formatDuplicateKeyError(error);
+    if (dupMessage) {
+      return res.status(409).json({
         success: false,
-        message: 'Doctor profile already exists for this user'
+        message: dupMessage
       });
     }
 
     res.status(500).json({
       success: false,
-      message: 'Error creating doctor',
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+      message: 'Error creating doctor'
     });
   }
 });
@@ -543,6 +544,11 @@ router.post('/labs', verifyAdminOrSuperAdmin, async (req, res) => {
       generatedPassword: !password ? defaultPassword : undefined // Return generated password if not provided
     });
   } catch (error) {
+    const { formatDuplicateKeyError } = require('../utils/mongoDuplicateError');
+    const dupMessage = formatDuplicateKeyError(error);
+    if (dupMessage) {
+      return res.status(409).json({ success: false, message: dupMessage });
+    }
     console.error('Create lab error:', error);
     res.status(500).json({ success: false, message: 'Error creating lab' });
   }
@@ -723,6 +729,11 @@ router.post('/pharmacies', verifyAdminOrSuperAdmin, async (req, res) => {
       generatedPassword: !password ? defaultPassword : undefined // Return generated password if not provided
     });
   } catch (error) {
+    const { formatDuplicateKeyError } = require('../utils/mongoDuplicateError');
+    const dupMessage = formatDuplicateKeyError(error);
+    if (dupMessage) {
+      return res.status(409).json({ success: false, message: dupMessage });
+    }
     console.error('Create pharmacy error:', error);
     res.status(500).json({ success: false, message: 'Error creating pharmacy' });
   }

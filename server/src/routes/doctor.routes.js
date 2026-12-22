@@ -830,6 +830,7 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
                     dosage: item.dosage || '',
                     frequency: item.frequency || '',
                     duration: item.duration || '',
+                    quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
                     instructions: item.instructions || ''
                 }));
             }
@@ -967,10 +968,10 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
                 }).catch(() => {});
             }
 
-            // --- NEW: Create Pharmacy Order ---
+            // --- NEW: Create or sync Pharmacy Order ---
             if (appointment.pharmacy && appointment.pharmacy.length > 0) {
                 const existingOrder = await PharmacyOrder.findOne({ appointmentId: appointment._id });
-                if (!existingOrder) {
+                if (!existingOrder || existingOrder.orderStatus === 'Upcoming') {
                     const Inventory = require('../models/inventory.model');
                     const itemsWithPrice = await Promise.all(appointment.pharmacy.map(async p => {
                         let baseUnitPrice = 0;
@@ -997,23 +998,30 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
                         }
 
                         return {
+                            inventoryId: invItem?._id || null,
                             medicineName: p.medicineName,
                             frequency: p.frequency,
                             duration: p.duration,
+                            quantity: Math.max(1, Math.round(Number(p.quantity) || 1)),
                             price: baseUnitPrice
                         };
                     }));
 
-                    await PharmacyOrder.create({
-                        appointmentId: appointment._id,
-                        patientId: appointment.patientId || 'N/A',
-                        userId: appointment.userId,
-                        doctorId: req.user.id,
-                        hospitalId: req.user.hospitalId || appointment.hospitalId,
-                        items: itemsWithPrice,
-                        orderStatus: 'Upcoming',
-                        paymentStatus: 'Pending'
-                    });
+                    if (!existingOrder) {
+                        await PharmacyOrder.create({
+                            appointmentId: appointment._id,
+                            patientId: appointment.patientId || 'N/A',
+                            userId: appointment.userId,
+                            doctorId: req.user.id,
+                            hospitalId: req.user.hospitalId || appointment.hospitalId,
+                            items: itemsWithPrice,
+                            orderStatus: 'Upcoming',
+                            paymentStatus: 'Pending'
+                        });
+                    } else {
+                        existingOrder.items = itemsWithPrice;
+                        await existingOrder.save();
+                    }
                 }
             }
         }

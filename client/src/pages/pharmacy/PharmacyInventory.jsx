@@ -6,11 +6,26 @@ import PurchaseInvoiceHistory from './PurchaseInvoiceHistory';
 import SmartInvoiceImportPanel from '../../components/pharmacy/SmartInvoiceImportPanel';
 import './PharmacyInventory.css';
 
+const getExpiryStatus = (expiryDateVal) => {
+    if (!expiryDateVal) return { status: 'valid', daysDiff: null };
+    const exp = new Date(expiryDateVal);
+    if (Number.isNaN(exp.getTime())) return { status: 'valid', daysDiff: null };
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const expStart = new Date(exp);
+    expStart.setHours(0, 0, 0, 0);
+    const daysDiff = Math.round((expStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+    if (daysDiff < 0) return { status: 'expired', daysDiff };
+    if (daysDiff <= 30) return { status: 'expiring_soon', daysDiff };
+    return { status: 'valid', daysDiff };
+};
+
 const PharmacyInventory = () => {
     const [activeTab, setActiveTab] = useState('inventory');
     const [medicines, setMedicines] = useState([]);
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
+    const [expiryFilter, setExpiryFilter] = useState('all'); // 'all' | 'expired' | 'expiring_soon'
 
     const [extractedMedicines, setExtractedMedicines] = useState([]);
     const [pendingInvoice, setPendingInvoice] = useState(null);
@@ -61,6 +76,9 @@ const PharmacyInventory = () => {
         e.preventDefault();
         const selectedMed = medicines.find(m => m._id === consumptionForm.medicineId);
         if (!selectedMed) return toast.error("Please select a medicine.");
+        if (getExpiryStatus(selectedMed.expiryDate).status === 'expired') {
+            return toast.error(`Cannot dispense expired medicine "${selectedMed.name}".`);
+        }
         if (consumptionForm.quantity > selectedMed.stock) {
             return toast.error(`Quantity cannot exceed available stock (${selectedMed.stock}).`);
         }
@@ -413,10 +431,16 @@ const PharmacyInventory = () => {
         setShowDetailsModal(true);
     };
 
-    const filteredMedicines = medicines.filter(med =>
-        med.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        med.category.toLowerCase().includes(searchTerm.toLowerCase())
-    );
+    const expiredCount = medicines.filter((med) => getExpiryStatus(med.expiryDate).status === 'expired').length;
+    const expiringSoonCount = medicines.filter((med) => getExpiryStatus(med.expiryDate).status === 'expiring_soon').length;
+
+    const filteredMedicines = medicines.filter(med => {
+        const matchesSearch = (med.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+            (med.category || '').toLowerCase().includes(searchTerm.toLowerCase());
+        if (!matchesSearch) return false;
+        if (expiryFilter === 'all') return true;
+        return getExpiryStatus(med.expiryDate).status === expiryFilter;
+    });
 
     return (
         <div className="pharmacy-management-container">
@@ -739,6 +763,87 @@ const PharmacyInventory = () => {
                             </div>
                         </form>
 
+                        {(expiredCount > 0 || expiringSoonCount > 0) && (
+                            <div
+                                style={{
+                                    marginTop: '16px',
+                                    padding: '12px 16px',
+                                    borderRadius: '12px',
+                                    background: expiredCount > 0 ? '#fef2f2' : '#fffbeb',
+                                    border: `1px solid ${expiredCount > 0 ? '#fecaca' : '#fde68a'}`,
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '12px'
+                                }}
+                            >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: expiredCount > 0 ? '#991b1b' : '#92400e', fontSize: '0.9rem', fontWeight: 600 }}>
+                                    <span>{expiredCount > 0 ? '⚠️' : '⏳'}</span>
+                                    <span>
+                                        {[
+                                            expiredCount > 0 ? `${expiredCount} ${expiredCount === 1 ? 'medicine' : 'medicines'} expired` : null,
+                                            expiringSoonCount > 0 ? `${expiringSoonCount} expiring soon (within 30 days)` : null
+                                        ].filter(Boolean).join(', ')}
+                                    </span>
+                                </div>
+                                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setExpiryFilter('all')}
+                                        style={{
+                                            padding: '5px 12px',
+                                            borderRadius: '999px',
+                                            fontSize: '12px',
+                                            fontWeight: 600,
+                                            cursor: 'pointer',
+                                            border: expiryFilter === 'all' ? '1px solid #0f172a' : '1px solid #cbd5e1',
+                                            background: expiryFilter === 'all' ? '#0f172a' : '#fff',
+                                            color: expiryFilter === 'all' ? '#fff' : '#475569'
+                                        }}
+                                    >
+                                        All ({medicines.length})
+                                    </button>
+                                    {expiredCount > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setExpiryFilter(expiryFilter === 'expired' ? 'all' : 'expired')}
+                                            style={{
+                                                padding: '5px 12px',
+                                                borderRadius: '999px',
+                                                fontSize: '12px',
+                                                fontWeight: 700,
+                                                cursor: 'pointer',
+                                                border: '1px solid #f87171',
+                                                background: expiryFilter === 'expired' ? '#dc2626' : '#fff',
+                                                color: expiryFilter === 'expired' ? '#fff' : '#b91c1c'
+                                            }}
+                                        >
+                                            Expired ({expiredCount})
+                                        </button>
+                                    )}
+                                    {expiringSoonCount > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setExpiryFilter(expiryFilter === 'expiring_soon' ? 'all' : 'expiring_soon')}
+                                            style={{
+                                                padding: '5px 12px',
+                                                borderRadius: '999px',
+                                                fontSize: '12px',
+                                                fontWeight: 700,
+                                                cursor: 'pointer',
+                                                border: '1px solid #fbbf24',
+                                                background: expiryFilter === 'expiring_soon' ? '#d97706' : '#fff',
+                                                color: expiryFilter === 'expiring_soon' ? '#fff' : '#b45309'
+                                            }}
+                                        >
+                                            Expiring Soon ({expiringSoonCount})
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
                         <div className="inventory-controls flex flex-col sm:flex-row gap-4 mb-5 mt-5">
                             <div className="search-bar w-full sm:max-w-md">
                                 <span className="search-icon"></span>
@@ -762,8 +867,17 @@ const PharmacyInventory = () => {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {filteredMedicines.map((med) => (
-                                            <tr key={med._id}>
+                                        {filteredMedicines.map((med) => {
+                                            const expInfo = getExpiryStatus(med.expiryDate);
+                                            const isExpired = expInfo.status === 'expired';
+                                            const isExpiringSoon = expInfo.status === 'expiring_soon';
+                                            const rowStyle = isExpired
+                                                ? { backgroundColor: '#fef2f2', borderLeft: '4px solid #dc2626' }
+                                                : isExpiringSoon
+                                                    ? { backgroundColor: '#fffbeb', borderLeft: '4px solid #d97706' }
+                                                    : undefined;
+                                            return (
+                                            <tr key={med._id} style={rowStyle}>
                                                 <td><small>#{med.batchNumber}</small></td>
                                                 <td className="med-name">{med.name}</td>
                                                 <td><span className="category-tag">{med.category}</span></td>
@@ -794,7 +908,26 @@ const PharmacyInventory = () => {
                                                 <td>₹{med.buyingPrice}</td>
                                                 <td><strong>₹{med.sellingPrice}</strong></td>
                                                 <td>{med.vendor || 'N/A'}</td>
-                                                <td>{new Date(med.expiryDate).toLocaleDateString()}</td>
+                                                <td>
+                                                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                                                        <span style={{
+                                                            color: isExpired ? '#dc2626' : (isExpiringSoon ? '#b45309' : 'inherit'),
+                                                            fontWeight: (isExpired || isExpiringSoon) ? 700 : 500
+                                                        }}>
+                                                            {med.expiryDate ? new Date(med.expiryDate).toLocaleDateString('en-IN') : 'N/A'}
+                                                        </span>
+                                                        {isExpired && (
+                                                            <span style={{ padding: '2px 8px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca' }}>
+                                                                Expired
+                                                            </span>
+                                                        )}
+                                                        {isExpiringSoon && (
+                                                            <span style={{ padding: '2px 8px', borderRadius: '999px', fontSize: '11px', fontWeight: 700, background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a' }}>
+                                                                Expiring Soon{expInfo.daysDiff === 0 ? ' (Today)' : ` (${expInfo.daysDiff}d)`}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                </td>
                                                 <td>
                                                     <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                                                         <button
@@ -821,7 +954,8 @@ const PharmacyInventory = () => {
                                                     </div>
                                                 </td>
                                             </tr>
-                                        ))}
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             )}
@@ -1029,16 +1163,39 @@ const PharmacyInventory = () => {
 
             {/* Medicine Details Modal */}
             {showDetailsModal && selectedMedicine && (
-                <div className="modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/75">
-                    <div className="modal-content w-[95%] sm:w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-white rounded-xl shadow-2xl">
-                        <div className="modal-header sticky top-0 bg-white z-10 border-b border-slate-200 px-6 py-4 flex justify-between items-center">
+                <div className="modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/75" onClick={() => setShowDetailsModal(false)}>
+                    <div
+                        className="modal-content bg-white rounded-xl shadow-2xl"
+                        style={{
+                            width: 'min(95vw, 940px)',
+                            maxWidth: '940px',
+                            maxHeight: '90vh',
+                            overflowY: 'auto',
+                            padding: 0,
+                            borderRadius: '18px'
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div
+                            style={{
+                                position: 'sticky',
+                                top: 0,
+                                background: '#ffffff',
+                                zIndex: 10,
+                                borderBottom: '1px solid #e2e8f0',
+                                padding: '20px 24px',
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center'
+                            }}
+                        >
                             <div>
-                                <h2 className="text-xl font-bold text-slate-800">💊 {selectedMedicine.name}</h2>
-                                <p className="modal-subtitle text-sm text-slate-500">Comprehensive Inventory Details</p>
+                                <h2 style={{ margin: 0, fontSize: '1.35rem', fontWeight: 700, color: '#0f172a' }}>💊 {selectedMedicine.name}</h2>
+                                <p style={{ margin: '2px 0 0', fontSize: '0.85rem', color: '#64748b' }}>Comprehensive Inventory Details</p>
                             </div>
                             <button className="close-btn" onClick={() => setShowDetailsModal(false)}>×</button>
                         </div>
-                        <div className="p-4 sm:p-6">
+                        <div style={{ padding: '20px 24px 24px' }}>
                             {(() => {
                                 const groupedMedicines = medicines.filter(med =>
                                     (med.batchNumber && med.batchNumber === selectedMedicine.batchNumber &&
@@ -1063,29 +1220,40 @@ const PharmacyInventory = () => {
                                     totalPurchaseQty += pQty; totalFreeQty += fQty; totalStockQty += stock; totalGrossPurchaseAmount += gross; totalDiscountAmount += discountAmount; totalTaxableAmount += taxable; totalCGST += cgstAmt; totalSGST += sgstAmt; totalGST += gstAmt; totalFinalPurchaseAmount += (taxable + gstAmt); totalExpectedRevenue += (stock * sellingPrice);
                                 });
                                 const expectedProfit = totalExpectedRevenue - totalFinalPurchaseAmount;
-                                const effectiveCost = totalStockQty > 0 ? (totalFinalPurchaseAmount / totalStockQty) : 0;
+                                const selectedExpInfo = getExpiryStatus(selectedMedicine.expiryDate);
                                 return (
                                     <>
-                                        <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 mb-5">
-                                            <h3 className="text-sm font-bold text-slate-700 uppercase mb-3">Inventory Status</h3>
-                                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                                                <div><div className="text-[11px] font-bold text-slate-500 uppercase">Supplier</div><div className="font-bold text-slate-900">{selectedMedicine.vendor || 'N/A'}</div></div>
-                                                <div><div className="text-[11px] font-bold text-slate-500 uppercase">Batch</div><div className="font-bold text-slate-900">{selectedMedicine.batchNumber || 'N/A'}</div></div>
-                                                <div><div className="text-[11px] font-bold text-slate-500 uppercase">Expiry</div><div className="font-bold text-slate-900">{selectedMedicine.expiryDate ? new Date(selectedMedicine.expiryDate).toLocaleDateString() : 'N/A'}</div></div>
-                                                <div><div className="text-[11px] font-bold text-slate-500 uppercase">Category</div><div className="font-bold text-slate-900">{selectedMedicine.category}</div></div>
+                                        <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '16px 20px', marginBottom: '18px' }}>
+                                            <div style={{ fontSize: '12px', fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '12px' }}>Inventory Status</div>
+                                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '16px' }}>
+                                                <div><div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Supplier</div><div style={{ fontWeight: 700, color: '#0f172a' }}>{selectedMedicine.vendor || 'N/A'}</div></div>
+                                                <div><div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Batch</div><div style={{ fontWeight: 700, color: '#0f172a' }}>{selectedMedicine.batchNumber || 'N/A'}</div></div>
+                                                <div>
+                                                    <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Expiry</div>
+                                                    <div style={{ fontWeight: 700, color: selectedExpInfo.status === 'expired' ? '#dc2626' : (selectedExpInfo.status === 'expiring_soon' ? '#d97706' : '#0f172a'), display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                                        <span>{selectedMedicine.expiryDate ? new Date(selectedMedicine.expiryDate).toLocaleDateString('en-IN') : 'N/A'}</span>
+                                                        {selectedExpInfo.status === 'expired' && (
+                                                            <span style={{ padding: '2px 7px', borderRadius: '999px', fontSize: '10px', fontWeight: 700, background: '#fee2e2', color: '#b91c1c' }}>Expired</span>
+                                                        )}
+                                                        {selectedExpInfo.status === 'expiring_soon' && (
+                                                            <span style={{ padding: '2px 7px', borderRadius: '999px', fontSize: '10px', fontWeight: 700, background: '#fef3c7', color: '#92400e' }}>Expiring Soon</span>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                <div><div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '4px' }}>Category</div><div style={{ fontWeight: 700, color: '#0f172a' }}>{selectedMedicine.category}</div></div>
                                             </div>
                                         </div>
 
-                                        <div className="w-full overflow-x-auto -mx-4 sm:mx-0 min-w-full inline-block align-middle mb-5">
-                                            <table className="w-full border-collapse text-left text-xs border border-slate-200">
+                                        <div style={{ width: '100%', overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: '12px', marginBottom: '18px' }}>
+                                            <table style={{ width: '100%', minWidth: '660px', borderCollapse: 'collapse', textAlign: 'left', fontSize: '13px' }}>
                                                 <thead>
-                                                    <tr className="bg-slate-100 border-b border-slate-300 text-slate-600 uppercase">
-                                                        <th className="p-2 sm:p-3">Medicine Name</th>
-                                                        <th className="p-2 sm:p-3">Batch #</th>
-                                                        <th className="p-2 sm:p-3">Stock Qty</th>
-                                                        <th className="p-2 sm:p-3">Cost Price</th>
-                                                        <th className="p-2 sm:p-3">Selling Price</th>
-                                                        <th className="p-2 sm:p-3">Total Amount</th>
+                                                    <tr style={{ background: '#f1f5f9', borderBottom: '1px solid #cbd5e1', color: '#475569', textTransform: 'uppercase', fontSize: '11px', letterSpacing: '0.03em' }}>
+                                                        <th style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>Medicine Name</th>
+                                                        <th style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>Batch #</th>
+                                                        <th style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>Stock Qty</th>
+                                                        <th style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>Cost Price</th>
+                                                        <th style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>Selling Price</th>
+                                                        <th style={{ padding: '12px 14px', whiteSpace: 'nowrap', textAlign: 'right' }}>Total Amount</th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
@@ -1099,15 +1267,18 @@ const PharmacyInventory = () => {
                                                         const sgstAmt = taxable * ((Number(med.sgstPercent) || 0) / 100);
                                                         const totalFinalCost = taxable + cgstAmt + sgstAmt;
                                                         return (
-                                                            <tr key={med._id} className={`border-b border-slate-100 ${med._id === selectedMedicine._id ? 'bg-yellow-50' : ''}`}>
-                                                                <td className="p-2 sm:p-3 font-bold text-slate-900">{med.name} {med._id === selectedMedicine._id ? '(Selected)' : ''}</td>
-                                                                <td className="p-2 sm:p-3">{med.batchNumber || 'N/A'}</td>
-                                                                <td className={`p-2 sm:p-3 font-bold ${med.stock < (med.minStockAlertLevel || 50) ? 'text-red-600' : 'text-emerald-600'}`}>
+                                                            <tr key={med._id} style={{ borderBottom: '1px solid #f1f5f9', background: med._id === selectedMedicine._id ? '#fefce8' : '#ffffff' }}>
+                                                                <td style={{ padding: '12px 14px', fontWeight: 700, color: '#0f172a' }}>{med.name} {med._id === selectedMedicine._id ? '(Selected)' : ''}</td>
+                                                                <td style={{ padding: '12px 14px', color: '#475569', whiteSpace: 'nowrap' }}>{med.batchNumber || 'N/A'}</td>
+                                                                <td style={{ padding: '12px 14px', fontWeight: 700, whiteSpace: 'nowrap', color: med.stock < (med.minStockAlertLevel || 50) ? '#dc2626' : '#059669' }}>
                                                                     {med.stock} {med.unit || 'Tabs'}
                                                                 </td>
-                                                                <td className="p-2 sm:p-3">₹{med.buyingPrice || 0} <span className="text-[9px] text-slate-500 block">(+{med.cgstPercent || 0}% CGST)</span></td>
-                                                                <td className="p-2 sm:p-3 text-emerald-600 font-bold">₹{med.sellingPrice || 0}</td>
-                                                                <td className="p-2 sm:p-3 font-bold">₹{totalFinalCost.toFixed(2)}</td>
+                                                                <td style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>
+                                                                    <span>₹{med.buyingPrice || 0}</span>
+                                                                    <span style={{ fontSize: '10px', color: '#64748b', marginLeft: '4px' }}>(+{med.cgstPercent || 0}% CGST)</span>
+                                                                </td>
+                                                                <td style={{ padding: '12px 14px', color: '#059669', fontWeight: 700, whiteSpace: 'nowrap' }}>₹{med.sellingPrice || 0}</td>
+                                                                <td style={{ padding: '12px 14px', fontWeight: 700, color: '#0f172a', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>₹{totalFinalCost.toFixed(2)}</td>
                                                             </tr>
                                                         );
                                                     })}
@@ -1115,11 +1286,34 @@ const PharmacyInventory = () => {
                                             </table>
                                         </div>
 
-                                        <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 sm:p-6 grid grid-cols-2 sm:grid-cols-4 gap-4 sm:gap-6 text-center">
-                                            <div><div className="text-emerald-800 text-xs font-bold uppercase">Stock</div><div className="text-emerald-900 text-xl font-black">{totalStockQty}</div></div>
-                                            <div><div className="text-slate-500 text-xs font-bold uppercase">Final Cost</div><div className="text-slate-900 text-xl font-black">₹{totalFinalPurchaseAmount.toFixed(2)}</div></div>
-                                            <div><div className="text-slate-500 text-xs font-bold uppercase">Revenue</div><div className="text-slate-900 text-xl font-black">₹{totalExpectedRevenue.toFixed(2)}</div></div>
-                                            <div><div className="text-emerald-800 text-xs font-bold uppercase">Profit</div><div className="text-emerald-900 text-xl font-black">₹{expectedProfit.toFixed(2)}</div></div>
+                                        <div
+                                            style={{
+                                                background: '#ecfdf5',
+                                                border: '1px solid #a7f3d0',
+                                                borderRadius: '12px',
+                                                padding: '18px 20px',
+                                                display: 'grid',
+                                                gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))',
+                                                gap: '16px',
+                                                textAlign: 'center'
+                                            }}
+                                        >
+                                            <div style={{ minWidth: 0 }}>
+                                                <div style={{ color: '#065f46', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>Stock</div>
+                                                <div style={{ color: '#064e3b', fontSize: 'clamp(1rem, 1.8vw, 1.25rem)', fontWeight: 800, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>{totalStockQty}</div>
+                                            </div>
+                                            <div style={{ minWidth: 0 }}>
+                                                <div style={{ color: '#475569', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>Final Cost</div>
+                                                <div style={{ color: '#0f172a', fontSize: 'clamp(1rem, 1.8vw, 1.25rem)', fontWeight: 800, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>₹{totalFinalPurchaseAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                                            </div>
+                                            <div style={{ minWidth: 0 }}>
+                                                <div style={{ color: '#475569', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>Revenue</div>
+                                                <div style={{ color: '#0f172a', fontSize: 'clamp(1rem, 1.8vw, 1.25rem)', fontWeight: 800, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>₹{totalExpectedRevenue.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                                            </div>
+                                            <div style={{ minWidth: 0 }}>
+                                                <div style={{ color: '#065f46', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>Profit</div>
+                                                <div style={{ color: expectedProfit >= 0 ? '#065f46' : '#dc2626', fontSize: 'clamp(1rem, 1.8vw, 1.25rem)', fontWeight: 800, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>₹{expectedProfit.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                                            </div>
                                         </div>
                                     </>
                                 );
@@ -1281,11 +1475,14 @@ const PharmacyInventory = () => {
                                         style={{ width: '100%', padding: '10px', borderRadius: '8px', border: '1px solid #e2e8f0' }}
                                     >
                                         <option value="">-- Choose Medicine --</option>
-                                        {medicines.filter(m => m.stock > 0).map(med => (
-                                            <option key={med._id} value={med._id}>
-                                                {med.name} (Batch: {med.batchNumber || 'N/A'}) - In Stock: {med.stock}
+                                        {medicines.filter(m => m.stock > 0).map(med => {
+                                            const isExp = getExpiryStatus(med.expiryDate).status === 'expired';
+                                            return (
+                                            <option key={med._id} value={med._id} disabled={isExp}>
+                                                {med.name} (Batch: {med.batchNumber || 'N/A'}) - In Stock: {med.stock}{isExp ? ' [EXPIRED]' : ''}
                                             </option>
-                                        ))}
+                                            );
+                                        })}
                                     </select>
                                 </div>
                                 <div className="form-group" style={{ marginBottom: '15px' }}>
