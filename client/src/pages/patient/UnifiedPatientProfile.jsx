@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { patientAPI, receptionAPI, reportAPI, consentAPI, doctorAPI, patientPolicyAPI, abdmAPI } from '../../utils/api';
 import PatientPolicySection from '../../components/insurance/PatientPolicySection';
@@ -76,6 +76,30 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const m3HiuVisible = canAccessM3HiuSummary(currentUser);
 
     const [searchParams] = useSearchParams();
+    const tabNavRef = useRef(null);
+    const [tabScrollState, setTabScrollState] = useState({ canLeft: false, canRight: true });
+
+    const updateTabScrollState = useCallback(() => {
+        const el = tabNavRef.current;
+        if (!el) return;
+        const maxScrollLeft = el.scrollWidth - el.clientWidth;
+        setTabScrollState({
+            canLeft: el.scrollLeft > 4,
+            canRight: maxScrollLeft > 4 && el.scrollLeft < maxScrollLeft - 4
+        });
+    }, []);
+
+    const scrollTabs = (dir) => {
+        const el = tabNavRef.current;
+        if (!el) return;
+        el.scrollBy({ left: dir === 'left' ? -280 : 280, behavior: 'smooth' });
+    };
+
+    useEffect(() => {
+        updateTabScrollState();
+        window.addEventListener('resize', updateTabScrollState);
+        return () => window.removeEventListener('resize', updateTabScrollState);
+    }, [updateTabScrollState]);
 
     // State
     const [patientData, setPatientData] = useState(null);
@@ -813,9 +837,6 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                     <div className="upp-header-info">
                         <div className="upp-header-name-row">
                             <h1 className="upp-patient-display-name">{patientData.name}</h1>
-                            <span className={`upp-status-badge ${currentFollowupStatus?.active ? 'active' : 'inactive'}`}>
-                                {currentFollowupStatus?.active ? 'Active' : 'Inactive'}
-                            </span>
                         </div>
                         {/* Row 1: Clinical Demographics (MRN, Age, Gender, Blood Group) */}
                         <div className="upp-header-tags upp-tags-row-primary">
@@ -1029,26 +1050,52 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
 
             {/* ====== TAB NAVIGATION ====== */}
             <div className="upp-tab-nav-wrapper">
-                <div className="upp-tab-nav">
-                    {tabs.map(tab => {
-                        const isActive = activeTab === tab.key;
-                        return (
-                            <button
-                                key={tab.key}
-                                className={`upp-tab-btn ${isActive ? 'active' : ''}`}
-                                onClick={() => setActiveTab(tab.key)}
-                                type="button"
-                            >
-                                <span className="upp-tab-icon">{tab.icon}</span>
-                                <span className="upp-tab-label">{tab.label}</span>
-                                {tab.count !== undefined && tab.count > 0 && (
-                                    <span className={`upp-tab-counter ${isActive ? 'active' : ''}`}>
-                                        {tab.count}
-                                    </span>
-                                )}
-                            </button>
-                        );
-                    })}
+                <div className="upp-tabs-bar">
+                    <button
+                        type="button"
+                        className="upp-tab-scroll-btn"
+                        onClick={() => scrollTabs('left')}
+                        disabled={!tabScrollState.canLeft}
+                        title="Scroll tabs left"
+                        aria-label="Scroll tabs left"
+                    >
+                        ‹
+                    </button>
+                    <div
+                        className="upp-tab-nav"
+                        ref={tabNavRef}
+                        onScroll={updateTabScrollState}
+                    >
+                        {tabs.map(tab => {
+                            const isActive = activeTab === tab.key;
+                            return (
+                                <button
+                                    key={tab.key}
+                                    className={`upp-tab-btn ${isActive ? 'active' : ''}`}
+                                    onClick={() => setActiveTab(tab.key)}
+                                    type="button"
+                                >
+                                    <span className="upp-tab-icon">{tab.icon}</span>
+                                    <span className="upp-tab-label">{tab.label}</span>
+                                    {tab.count !== undefined && tab.count > 0 && (
+                                        <span className={`upp-tab-counter ${isActive ? 'active' : ''}`}>
+                                            {tab.count}
+                                        </span>
+                                    )}
+                                </button>
+                            );
+                        })}
+                    </div>
+                    <button
+                        type="button"
+                        className="upp-tab-scroll-btn"
+                        onClick={() => scrollTabs('right')}
+                        disabled={!tabScrollState.canRight}
+                        title="Scroll tabs right"
+                        aria-label="Scroll tabs right"
+                    >
+                        ›
+                    </button>
                 </div>
             </div>
 

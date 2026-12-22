@@ -1,22 +1,26 @@
 import React, { useState, useEffect } from 'react';
+import ReactDOM from 'react-dom';
 import toast from 'react-hot-toast';
 import { reportAPI } from '../utils/api';
-import { useAuth } from '../store/hooks';
+
+const resolveDocumentUrl = (rawUrl) => {
+    const val = String(rawUrl || '').trim();
+    if (!val) return '';
+    if (/^(https?:|blob:|data:)/i.test(val)) return val;
+    const rawApi = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+    const apiOrigin = rawApi.endsWith('/api') ? rawApi.slice(0, -4) : rawApi;
+    const base = apiOrigin || (typeof window !== 'undefined' && window.location.hostname.includes('localhost') ? 'http://localhost:3000' : '');
+    if (!base) return val;
+    return `${base}${val.startsWith('/') ? '' : '/'}${val}`;
+};
 
 const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
     const [reports, setReports] = useState([]);
     const [loading, setLoading] = useState(false);
     const [uploadFile, setUploadFile] = useState(null);
     const [uploading, setUploading] = useState(false);
-    
-    // AI Summary States
-    const [aiLoading, setAiLoading] = useState({});
-    const [aiSummaries, setAiSummaries] = useState({});
-    const [aiErrors, setAiErrors] = useState({});
-
-    const { user } = useAuth();
-    const roleName = user?._roleData?.name?.toLowerCase() || (typeof user?.role === 'string' ? user.role.toLowerCase() : '');
-    const isDoctor = roleName.includes('doctor');
+    const [previewFile, setPreviewFile] = useState(null);
+    const [previewLoadError, setPreviewLoadError] = useState(false);
 
     useEffect(() => {
         if (!appointmentId) return;
@@ -32,7 +36,20 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
             .finally(() => setLoading(false));
     }, [appointmentId]);
 
-    const isPDF = (mimetype) => mimetype === 'application/pdf' || (typeof mimetype === 'string' && mimetype.endsWith('pdf'));
+    useEffect(() => {
+        if (!previewFile) return undefined;
+        const onKeyDown = (e) => {
+            if (e.key === 'Escape') setPreviewFile(null);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [previewFile]);
+
+    const isPDF = (mimetype, url = '', name = '') =>
+        mimetype === 'application/pdf' ||
+        (typeof mimetype === 'string' && mimetype.toLowerCase().endsWith('pdf')) ||
+        /\.pdf(\?|#|$)/i.test(String(url || '')) ||
+        /\.pdf$/i.test(String(name || ''));
 
     const rawFiles = [
         ...prescriptions.map(p => ({ 
@@ -51,24 +68,6 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
     ];
 
     const allFiles = Array.from(new Map(rawFiles.map(f => [f.url || f.name, f])).values());
-
-    const handleGenerateSummary = async (fileUrl, mimeType, index) => {
-        setAiLoading(prev => ({ ...prev, [index]: true }));
-        setAiErrors(prev => ({ ...prev, [index]: null }));
-        try {
-            const res = await reportAPI.generateAISummary(fileUrl, mimeType);
-            if (res.success) {
-                setAiSummaries(prev => ({ ...prev, [index]: res.summary }));
-            } else {
-                setAiErrors(prev => ({ ...prev, [index]: res.message || 'Failed to generate summary.' }));
-            }
-        } catch (error) {
-            console.error("AI Summary error:", error);
-            setAiErrors(prev => ({ ...prev, [index]: 'An error occurred while generating summary.' }));
-        } finally {
-            setAiLoading(prev => ({ ...prev, [index]: false }));
-        }
-    };
 
     const handleUpload = async (e) => {
         e.preventDefault();
@@ -98,10 +97,17 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
         }
     };
 
+    const handleOpenPreview = (file) => {
+        const resolvedUrl = resolveDocumentUrl(file?.url);
+        if (!resolvedUrl) return;
+        setPreviewLoadError(false);
+        setPreviewFile({ ...file, resolvedUrl });
+    };
+
     return (
         <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h3 style={{ margin: 0, color: '#1e293b' }}>📁 Appointment Reports & Files</h3>
+                <h3 style={{ margin: 0, color: '#1e293b' }}>📁 Appointment Reports &amp; Files</h3>
             </div>
             
             <form onSubmit={handleUpload} style={{ display: 'flex', gap: '8px', marginBottom: '16px', alignItems: 'center', background: '#f8fafc', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
@@ -128,7 +134,7 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                     {allFiles.map((f, i) => (
                         <div key={i} style={{ display: 'flex', flexDirection: 'column', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', overflow: 'hidden' }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 14px' }}>
-                                <div style={{ fontSize: '1.4rem' }}>{isPDF(f.mimetype) ? '📄' : '🖼️'}</div>
+                                <div style={{ fontSize: '1.4rem' }}>{isPDF(f.mimetype, f.url, f.name) ? '📄' : '🖼️'}</div>
                                 <div style={{ flex: 1, minWidth: 0 }}>
                                     <div style={{ fontWeight: 600, color: '#1e293b', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                         {f.name || 'Unnamed file'}
@@ -141,144 +147,175 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                                 </div>
                                 
                                 <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                                    {isDoctor && f.source === 'report' && f.url && (
-                                        <button 
-                                            onClick={() => handleGenerateSummary(f.url, f.mimetype, i)}
-                                            disabled={aiLoading[i]}
-                                            style={{
-                                                background: '#8b5cf6', color: '#fff', padding: '6px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, border: 'none', cursor: aiLoading[i] ? 'not-allowed' : 'pointer', opacity: aiLoading[i] ? 0.7 : 1
-                                            }}
-                                        >
-                                            {aiLoading[i] ? '⏳ Processing...' : '🤖 AI Report Summary'}
-                                        </button>
-                                    )}
-
                                     {f.url ? (
-                                        <a href={f.url} target="_blank" rel="noreferrer"
-                                            style={{ background: '#3b82f6', color: '#fff', padding: '6px 14px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, textDecoration: 'none', whiteSpace: 'nowrap' }}>
-                                            {isPDF(f.mimetype) ? 'Open PDF' : 'View'}
-                                        </a>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleOpenPreview(f)}
+                                            style={{ background: '#3b82f6', color: '#fff', padding: '6px 14px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                                        >
+                                            View
+                                        </button>
                                     ) : (
                                         <span style={{ color: '#94a3b8', fontSize: '12px' }}>No URL</span>
                                     )}
                                 </div>
                             </div>
-                            
-                            {/* AI Summary Display */}
-                            {aiErrors[i] && (
-                                <div style={{ padding: '10px 14px', background: '#fee2e2', color: '#991b1b', fontSize: '12px', borderTop: '1px solid #fecaca' }}>
-                                    ❌ {aiErrors[i]}
-                                </div>
-                            )}
-                            {aiSummaries[i] && (
-                                <div style={{ padding: '16px', background: '#f5f3ff', borderTop: '1px solid #ede9fe' }}>
-                                    <h4 style={{ margin: '0 0 12px 0', color: '#5b21b6', fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                        🤖 AI Report Summary
-                                    </h4>
-                                    
-                                    <div style={{ marginBottom: '10px' }}>
-                                        <strong style={{ fontSize: '12px', color: '#4c1d95' }}>
-                                            {aiSummaries[i].ContentType ? 'Content Type:' : 'Report Type:'}
-                                        </strong>
-                                        <div style={{ fontSize: '13px', color: '#334155', marginTop: '2px' }}>
-                                            {aiSummaries[i].ContentType || aiSummaries[i].ReportType || 'Unknown'}
-                                        </div>
-                                        {aiSummaries[i].ImageType && (
-                                            <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>Type: {aiSummaries[i].ImageType}</div>
-                                        )}
-                                        {aiSummaries[i].ImageQuality && (
-                                            <div style={{ fontSize: '12px', color: aiSummaries[i].ImageQuality === 'Insufficient' ? '#dc2626' : '#64748b', marginTop: '2px' }}>Quality: {aiSummaries[i].ImageQuality}</div>
-                                        )}
-                                    </div>
-                                    
-                                    <div style={{ marginBottom: '10px' }}>
-                                        <strong style={{ fontSize: '12px', color: '#4c1d95' }}>Overall Summary:</strong>
-                                        <div style={{ fontSize: '13px', color: '#334155', marginTop: '2px', lineHeight: '1.5', whiteSpace: 'pre-wrap' }}>{aiSummaries[i].OverallSummary || 'No summary available.'}</div>
-                                    </div>
-
-                                    {/* Visible Observations (for image analysis) */}
-                                    {aiSummaries[i].VisibleObservations && aiSummaries[i].VisibleObservations.length > 0 && (
-                                        <div style={{ marginBottom: '10px' }}>
-                                            <strong style={{ fontSize: '12px', color: '#166534' }}>Visible Observations:</strong>
-                                            <ul style={{ margin: '4px 0 0 0', paddingLeft: '20px', fontSize: '13px', color: '#14532d' }}>
-                                                {aiSummaries[i].VisibleObservations.map((obs, idx) => (
-                                                    <li key={idx} style={{ marginBottom: '3px' }}>{obs}</li>
-                                                ))}
-                                            </ul>
-                                        </div>
-                                    )}
-                                    
-                                    {/* Important Findings (for text reports) */}
-                                    {aiSummaries[i].ImportantFindings && aiSummaries[i].ImportantFindings.length > 0 && (
-                                        <div style={{ marginBottom: '10px' }}>
-                                            <strong style={{ fontSize: '12px', color: '#4c1d95' }}>Important Findings:</strong>
-                                            <ul style={{ margin: '4px 0 0 0', paddingLeft: '20px', fontSize: '13px', color: '#334155' }}>
-                                                {aiSummaries[i].ImportantFindings.map((finding, idx) => (
-                                                    <li key={idx} style={{ marginBottom: '3px' }}>{finding}</li>
-                                                ))}
-                                            </ul>
-                                        </div>
-                                    )}
-
-                                    {/* Notable Findings (for image analysis) */}
-                                    {aiSummaries[i].NotableFindings && aiSummaries[i].NotableFindings.length > 0 && (
-                                        <div style={{ marginBottom: '10px' }}>
-                                            <strong style={{ fontSize: '12px', color: '#92400e' }}>Notable Findings:</strong>
-                                            <ul style={{ margin: '4px 0 0 0', paddingLeft: '20px', fontSize: '13px', color: '#78350f' }}>
-                                                {aiSummaries[i].NotableFindings.map((finding, idx) => (
-                                                    <li key={idx} style={{ marginBottom: '3px' }}>{finding}</li>
-                                                ))}
-                                            </ul>
-                                        </div>
-                                    )}
-                                    
-                                    {aiSummaries[i].AbnormalValues && aiSummaries[i].AbnormalValues.length > 0 && (
-                                        <div style={{ marginBottom: '10px' }}>
-                                            <strong style={{ fontSize: '12px', color: '#ef4444' }}>Abnormal Values:</strong>
-                                            <ul style={{ margin: '4px 0 0 0', paddingLeft: '20px', fontSize: '13px', color: '#b91c1c' }}>
-                                                {aiSummaries[i].AbnormalValues.map((val, idx) => (
-                                                    <li key={idx} style={{ marginBottom: '3px' }}>{val}</li>
-                                                ))}
-                                            </ul>
-                                        </div>
-                                    )}
-
-                                    {/* Report-Based Suggestions */}
-                                    {aiSummaries[i].ReportBasedSuggestions && aiSummaries[i].ReportBasedSuggestions.length > 0 && (
-                                        <div style={{ marginTop: '12px', borderTop: '1px solid #ede9fe', paddingTop: '10px' }}>
-                                            <strong style={{ fontSize: '13px', color: '#6366f1', display: 'flex', alignItems: 'center', gap: '5px', marginBottom: '8px' }}>
-                                                💡 Report-Based Suggestions:
-                                            </strong>
-                                            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                                                {aiSummaries[i].ReportBasedSuggestions.map((sug, sIdx) => (
-                                                    <div key={sIdx} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderLeft: '3px solid #6366f1', borderRadius: '6px', padding: '8px 10px', fontSize: '12px' }}>
-                                                        <div style={{ fontWeight: 700, color: '#1e293b', marginBottom: '3px' }}>
-                                                            {sIdx + 1}. {sug.finding}
-                                                        </div>
-                                                        <div style={{ color: '#4338ca', marginBottom: '3px', lineHeight: '1.4' }}>
-                                                            <strong>Suggested Next Step:</strong> {sug.suggestedStep}
-                                                        </div>
-                                                        <div style={{ color: '#64748b', fontSize: '11px', lineHeight: '1.4' }}>
-                                                            <strong>Based on:</strong> {sug.why}
-                                                        </div>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    {/* Medical Disclaimer */}
-                                    {aiSummaries[i].Disclaimer && (
-                                        <div style={{ marginTop: '10px', padding: '8px 12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', fontSize: '11px', color: '#92400e', display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
-                                            <span>⚕️</span>
-                                            <span>{aiSummaries[i].Disclaimer}</span>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
                         </div>
                     ))}
                 </div>
+            )}
+
+            {/* In-Page Document Preview Modal */}
+            {previewFile && typeof document !== 'undefined' && ReactDOM.createPortal(
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={previewFile.name || 'Document Preview'}
+                    onClick={() => setPreviewFile(null)}
+                    style={{
+                        position: 'fixed',
+                        inset: 0,
+                        zIndex: 99999,
+                        background: 'rgba(15, 23, 42, 0.72)',
+                        backdropFilter: 'blur(4px)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        padding: '16px'
+                    }}
+                >
+                    <div
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                            background: '#ffffff',
+                            borderRadius: '14px',
+                            width: 'min(94vw, 960px)',
+                            height: 'min(90vh, 820px)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            overflow: 'hidden',
+                            boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)'
+                        }}
+                    >
+                        <div
+                            style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '12px',
+                                padding: '14px 20px',
+                                borderBottom: '1px solid #e2e8f0',
+                                background: '#f8fafc'
+                            }}
+                        >
+                            <div style={{ minWidth: 0 }}>
+                                <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {isPDF(previewFile.mimetype, previewFile.resolvedUrl, previewFile.name) ? '📄' : '🖼️'} {previewFile.name || 'Document Preview'}
+                                </h4>
+                                <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                                    {previewFile.source === 'prescription' ? 'Prescription' : 'Report'}
+                                    {previewFile.uploadedByRole ? ` (via ${previewFile.uploadedByRole})` : ''}
+                                    {previewFile.uploadedAt ? ` · ${new Date(previewFile.uploadedAt).toLocaleDateString('en-IN')}` : ''}
+                                </div>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                                <a
+                                    href={previewFile.resolvedUrl}
+                                    download={previewFile.name || 'document'}
+                                    style={{
+                                        padding: '7px 14px',
+                                        borderRadius: '8px',
+                                        border: '1px solid #cbd5e1',
+                                        background: '#ffffff',
+                                        color: '#0f172a',
+                                        fontSize: '12.5px',
+                                        fontWeight: 600,
+                                        textDecoration: 'none'
+                                    }}
+                                >
+                                    Download
+                                </a>
+                                <button
+                                    type="button"
+                                    onClick={() => setPreviewFile(null)}
+                                    style={{
+                                        padding: '7px 14px',
+                                        borderRadius: '8px',
+                                        border: 'none',
+                                        background: '#ef4444',
+                                        color: '#ffffff',
+                                        fontSize: '12.5px',
+                                        fontWeight: 600,
+                                        cursor: 'pointer'
+                                    }}
+                                >
+                                    Close ✕
+                                </button>
+                            </div>
+                        </div>
+
+                        <div
+                            style={{
+                                flex: 1,
+                                minHeight: 0,
+                                background: '#f1f5f9',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                overflow: 'auto',
+                                padding: '16px'
+                            }}
+                        >
+                            {isPDF(previewFile.mimetype, previewFile.resolvedUrl, previewFile.name) ? (
+                                <iframe
+                                    src={previewFile.resolvedUrl}
+                                    title={previewFile.name || 'PDF Preview'}
+                                    style={{
+                                        width: '100%',
+                                        height: '100%',
+                                        border: 'none',
+                                        borderRadius: '8px',
+                                        background: '#ffffff'
+                                    }}
+                                />
+                            ) : previewLoadError ? (
+                                <div style={{ textAlign: 'center', color: '#475569', padding: '24px' }}>
+                                    <p style={{ margin: '0 0 12px', fontWeight: 600 }}>Unable to render inline preview for this file.</p>
+                                    <a
+                                        href={previewFile.resolvedUrl}
+                                        download={previewFile.name || 'document'}
+                                        style={{
+                                            display: 'inline-block',
+                                            padding: '8px 16px',
+                                            borderRadius: '8px',
+                                            background: '#2563eb',
+                                            color: '#ffffff',
+                                            fontWeight: 600,
+                                            textDecoration: 'none'
+                                        }}
+                                    >
+                                        Download File
+                                    </a>
+                                </div>
+                            ) : (
+                                <img
+                                    src={previewFile.resolvedUrl}
+                                    alt={previewFile.name || 'Uploaded Document'}
+                                    onError={() => setPreviewLoadError(true)}
+                                    style={{
+                                        maxWidth: '100%',
+                                        maxHeight: '100%',
+                                        objectFit: 'contain',
+                                        borderRadius: '8px',
+                                        boxShadow: '0 4px 16px rgba(15, 23, 42, 0.12)',
+                                        background: '#ffffff'
+                                    }}
+                                />
+                            )}
+                        </div>
+                    </div>
+                </div>,
+                document.body
             )}
         </div>
     );
