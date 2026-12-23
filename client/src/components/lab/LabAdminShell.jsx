@@ -190,25 +190,13 @@ const LAB_RECEPTION_NAV_ITEMS = [
     }
 ];
 
-// Dedicated Lab Accountant sidebar items
+// Dedicated Lab Accountant sidebar items (strictly Billing & Ledger only)
 const LAB_ACCOUNTANT_NAV_ITEMS = [
     {
         label: 'Billing & Ledger',
         path: '/lab/billing',
         icon: <FiCreditCard size={17} />,
         matchPaths: ['/lab/billing']
-    },
-    {
-        label: 'Clinical Orders',
-        path: '/lab/orders',
-        icon: <FiClipboard size={17} />,
-        matchPaths: ['/lab/orders']
-    },
-    {
-        label: 'Released Reports',
-        path: '/lab/reports/released',
-        icon: <FiFileText size={17} />,
-        matchPaths: ['/lab/reports/released']
     }
 ];
 
@@ -638,7 +626,7 @@ const LabAdminShell = ({ children }) => {
                                 <img
                                     className={`lms-brand-logo ${!customTenantLogo ? 'lms-brand-logo-default' : ''}`}
                                     src={resolvedLogoSrc}
-                                    alt={actualHospitalName}
+                                    alt={customTenantLogo ? actualHospitalName : 'Medical 365'}
                                     onError={() => setLogoFallbackStep((prev) => prev + 1)}
                                 />
                             ) : (
@@ -649,11 +637,6 @@ const LabAdminShell = ({ children }) => {
                                 >
                                     M365
                                 </span>
-                            )}
-                            {actualHospitalName && actualHospitalName !== 'Medical 365' && (
-                                <div className="lms-brand-meta">
-                                    <span className="lms-brand-name" title={actualHospitalName}>{actualHospitalName}</span>
-                                </div>
                             )}
                         </NavLink>
                         <button

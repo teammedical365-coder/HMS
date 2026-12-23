@@ -6,7 +6,12 @@ const Doctor = require('../models/doctor.model');
 const User = require('../models/user.model'); // Need User model to update profile
 const Lab = require('../models/lab.model');
 const LabReport = require('../models/labReport.model');
-const { syncPrescribedTestsToLmsOrder } = require('../services/lmsOrderSync.service');
+const {
+    syncPrescribedTestsToLmsOrder,
+    resolveHospitalTestPrice,
+    sortCatalogTestsForTenant,
+    matchCatalogTest
+} = require('../services/lmsOrderSync.service');
 const Inventory = require('../models/inventory.model');
 const PharmacyOrder = require('../models/pharmacyOrder.model');
 const Notification = require('../models/notification.model');
@@ -881,21 +886,19 @@ router.patch('/appointments/:id/prescription', verifyToken, requireClinicalStaff
 
                 let reportId;
 
-                // Dynamically calculate total amount for these lab tests
+                // Dynamically calculate total amount for these lab tests using tenant-prioritized catalog pricing
                 const LabTest = require('../models/labTest.model');
-                const allTests = await LabTest.find();
+                const hidStr = (req.hospitalId || req.user.hospitalId || appointment.hospitalId || '').toString();
+                const allTests = await LabTest.find({
+                    ...(hidStr ? { $or: [{ hospitalId: hidStr }, { hospitalId: null }, { hospitalId: { $exists: false } }] } : {}),
+                    isActive: { $ne: false }
+                }).lean();
+                const orderedCatalog = sortCatalogTestsForTenant(allTests, hidStr);
                 let totalAmount = 0;
-                const hidStr = (req.user.hospitalId || appointment.hospitalId || '').toString();
                 (appointment.labTests || []).forEach(testName => {
-                    const testObj = allTests.find(t => t.name.trim().toLowerCase() === testName.trim().toLowerCase());
+                    const testObj = matchCatalogTest({ rawName: testName }, orderedCatalog);
                     if (testObj) {
-                        if (hidStr && testObj.hospitalPrices && testObj.hospitalPrices.has && testObj.hospitalPrices.has(hidStr)) {
-                            totalAmount += testObj.hospitalPrices.get(hidStr) || 0;
-                        } else if (hidStr && testObj.hospitalPrices && typeof testObj.hospitalPrices === 'object' && testObj.hospitalPrices[hidStr]) {
-                            totalAmount += testObj.hospitalPrices[hidStr];
-                        } else {
-                            totalAmount += testObj.price || 0;
-                        }
+                        totalAmount += resolveHospitalTestPrice(testObj, hidStr);
                     }
                 });
 

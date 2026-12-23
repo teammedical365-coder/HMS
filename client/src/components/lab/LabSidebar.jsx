@@ -48,7 +48,8 @@ const LabSidebar = ({ isOpen, onClose }) => {
             primaryItems.push({ label: 'Critical Alerts', path: '/lab/results/critical-alerts', icon: <FiAlertOctagon /> });
             primaryItems.push({ label: 'Result Overview', path: '/lab/results', icon: <FiFileText /> });
         } else if (isAccountant) {
-            primaryItems.push({ label: 'Billing Dashboard', path: '/lab/billing', icon: <FiDollarSign /> });
+            primaryItems.push({ label: 'Billing & Ledger', path: '/lab/billing', icon: <FiDollarSign /> });
+            return [{ title: 'Workstation', items: primaryItems }];
         } else {
             primaryItems.push({ label: 'Lab Dashboard', path: '/lab/dashboard', icon: <FiHome /> });
         }
@@ -158,7 +159,7 @@ const LabSidebar = ({ isOpen, onClose }) => {
             <div className="lab-sidebar-brand">
                 <img
                     src={resolvedLogoUrl}
-                    alt={resolvedHospitalName}
+                    alt={customLogo ? resolvedHospitalName : 'Medical 365'}
                     onError={(e) => {
                         if (!e.target.dataset.triedAssets) {
                             e.target.dataset.triedAssets = '1';
@@ -168,13 +169,8 @@ const LabSidebar = ({ isOpen, onClose }) => {
                             e.target.src = '/logo.png';
                         }
                     }}
-                    style={{ height: '34px', maxWidth: customLogo ? '48px' : '150px', width: 'auto', objectFit: 'contain' }}
+                    style={{ height: '34px', maxWidth: '175px', width: 'auto', objectFit: 'contain' }}
                 />
-                {(customLogo || resolvedHospitalName !== 'Medical 365') && (
-                    <div className="lab-brand-text">
-                        <h2>{resolvedHospitalName}</h2>
-                    </div>
-                )}
             </div>
 
             <nav className="lab-sidebar-nav">

@@ -13,6 +13,7 @@ const TestPackage = require('../models/testPackage.model');
 const LabDoctor = require('../models/labDoctor.model');
 const LabCounter = require('../models/labCounter.model');
 const LabOrder = require('../models/labOrder.model');
+const { resolveHospitalTestPrice } = require('../services/lmsOrderSync.service');
 
 // =========================================================================
 // 1. FILE UPLOAD CONFIGURATION (Prescriptions)
@@ -58,12 +59,17 @@ const verifyReceptionAccess = (req, res, next) => {
         roleName.includes('admin') ||
         roleName.includes('reception') ||
         roleName.includes('manager') ||
+        roleName.includes('accountant') ||
+        roleName.includes('cashier') ||
         roleName.includes('lab') ||
         perms.includes('lab_view') ||
         perms.includes('orders:create') ||
         perms.includes('patients:create') ||
         perms.includes('orders:view') ||
-        perms.includes('patients:view')
+        perms.includes('patients:view') ||
+        perms.includes('billing:view') ||
+        perms.includes('billing:manage') ||
+        perms.includes('billing:invoice_create')
     );
 
     if (!isAuthorized) {
@@ -646,8 +652,9 @@ async function computeServerPricing(testIds = [], packageIds = [], hospitalId) {
             throw new Error('One or more selected tests are invalid, inactive, or not authorized for this laboratory.');
         }
 
+        const hidStr = hospitalId ? String(hospitalId) : '';
         dbTests.forEach(t => {
-            const price = Number(t.standardPrice ?? t.price) || 0;
+            const price = resolveHospitalTestPrice(t, hidStr);
             totalStandardTestsPrice += price;
             verifiedTests.push({
                 testId: t._id,
@@ -888,6 +895,7 @@ router.get('/orders', verifyToken, verifyReceptionAccess, async (req, res) => {
 
         res.json({
             success: true,
+            orders,
             data: orders,
             pagination: {
                 total,

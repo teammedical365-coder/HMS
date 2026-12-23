@@ -1139,6 +1139,10 @@ export const labAPI = {
 
     // Phase 5: Billing & Invoicing APIs
     billing: {
+        getOrdersToBill: async (params = {}) => {
+            const qs = new URLSearchParams(params).toString();
+            return (await apiClient.get(`/api/lab/billing/orders-to-bill${qs ? `?${qs}` : ''}`)).data;
+        },
         generateInvoice: async (data) => (await apiClient.post('/api/lab/billing/invoices', data)).data,
         getInvoices: async (params = {}) => {
             const qs = new URLSearchParams(params).toString();

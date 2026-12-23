@@ -53,7 +53,7 @@ const LabBillingDashboard = () => {
             const [metricsRes, invoicesRes, ordersRes, paymentsRes, regRes] = await Promise.allSettled([
                 labAPI.billing.getDashboardMetrics({ period }),
                 labAPI.billing.getInvoices({ period, search, paymentStatus: statusFilter, limit: 50 }),
-                labAPI.reception.getOrders({ limit: 100 }),
+                labAPI.billing.getOrdersToBill({ limit: 100 }),
                 labAPI.billing.getPayments({ period, limit: 50 }),
                 labAPI.billing.getCashRegister()
             ]);
@@ -61,8 +61,11 @@ const LabBillingDashboard = () => {
             if (metricsRes.status === 'fulfilled' && metricsRes.value?.success) {
                 setMetrics(metricsRes.value.metrics || {});
             }
+            const loadedInvoices = (invoicesRes.status === 'fulfilled' && invoicesRes.value?.success)
+                ? (invoicesRes.value.invoices || [])
+                : [];
             if (invoicesRes.status === 'fulfilled' && invoicesRes.value?.success) {
-                setInvoices(invoicesRes.value.invoices || []);
+                setInvoices(loadedInvoices);
             }
             if (paymentsRes.status === 'fulfilled' && paymentsRes.value?.success) {
                 setPayments(paymentsRes.value.payments || []);
@@ -71,14 +74,22 @@ const LabBillingDashboard = () => {
                 setCashRegister(regRes.value.register || null);
             }
 
-            // Filter unbilled orders (all active clinical lab orders that don't yet have an invoice)
-            if (ordersRes.status === 'fulfilled' && ordersRes.value?.success && ordersRes.value.orders) {
-                const invoicesList = (invoicesRes.status === 'fulfilled' && invoicesRes.value?.invoices) ? invoicesRes.value.invoices : [];
-                const billedOrderIds = new Set(invoicesList.map(inv => String(inv.orderId?._id || inv.orderId)));
-                const unbilled = ordersRes.value.orders.filter(
+            // Populate unbilled orders returned from /orders-to-bill (supports .orders or .data payload)
+            if (ordersRes.status === 'fulfilled' && ordersRes.value?.success) {
+                const rawOrders = ordersRes.value.orders || ordersRes.value.data || [];
+                const billedOrderIds = new Set(loadedInvoices.map(inv => String(inv.orderId?._id || inv.orderId)));
+                const unbilled = rawOrders.filter(
                     ord => ord.status !== 'Cancelled' && !billedOrderIds.has(String(ord._id))
                 );
                 setUnbilledOrders(unbilled);
+            } else {
+                // Graceful fallback to reception/orders if orders-to-bill failed
+                const fallbackRes = await labAPI.reception.getOrders({ limit: 100 }).catch(() => null);
+                if (fallbackRes?.success) {
+                    const rawOrders = fallbackRes.orders || fallbackRes.data || [];
+                    const billedOrderIds = new Set(loadedInvoices.map(inv => String(inv.orderId?._id || inv.orderId)));
+                    setUnbilledOrders(rawOrders.filter(ord => ord.status !== 'Cancelled' && !billedOrderIds.has(String(ord._id))));
+                }
             }
 
             // If reports tab, load analytics
@@ -249,6 +260,11 @@ const LabBillingDashboard = () => {
                         <div className="lbd-stat-sub">
                             <span>Gross: {fmt(metrics.totalBilledGross || 0)}</span>
                             <span>Disc: {fmt(metrics.totalDiscountGiven || 0)}</span>
+                            {((metrics.pendingToBillCount ?? unbilledOrders.length) > 0) && (
+                                <span style={{ color: '#b45309', fontWeight: 600 }}>
+                                    To Bill: {fmt(metrics.pendingToBillAmount ?? unbilledOrders.reduce((s, o) => s + (Number(o.pricing?.netAmount ?? o.totalAmount) || 0), 0))}
+                                </span>
+                            )}
                         </div>
                     </div>
 
@@ -286,6 +302,11 @@ const LabBillingDashboard = () => {
                         <div className="lbd-stat-sub">
                             <span>Unpaid Bills: {metrics.invoiceCounts?.unpaid || 0}</span>
                             <span>Paid Bills: {metrics.invoiceCounts?.paid || 0}</span>
+                            {((metrics.pendingToBillCount ?? unbilledOrders.length) > 0) && (
+                                <span style={{ color: '#b45309', fontWeight: 600 }}>
+                                    Pending Orders: {metrics.pendingToBillCount ?? unbilledOrders.length}
+                                </span>
+                            )}
                         </div>
                     </div>
 
@@ -325,7 +346,7 @@ const LabBillingDashboard = () => {
                             <FiInbox /> Orders to Bill
                             {unbilledOrders.length > 0 && (
                                 <span className="lbd-tab-badge" style={{ background: '#fef3c7', color: '#b45309' }}>
-                                    {unbilledOrders.length} New
+                                    {unbilledOrders.length} New ({fmt(unbilledOrders.reduce((s, o) => s + (Number(o.pricing?.netAmount ?? o.totalAmount) || 0), 0))})
                                 </span>
                             )}
                         </button>
@@ -520,13 +541,27 @@ const LabBillingDashboard = () => {
                                                             </div>
                                                         </td>
                                                         <td>
-                                                            <span style={{ fontSize: '12px' }}>
+                                                            <div style={{ fontSize: '12px', color: '#334155', fontWeight: 600 }}>
+                                                                {(ord.tests || []).map((t, idx) => (
+                                                                    <span key={t.testId || t.testCode || idx}>
+                                                                        {idx > 0 ? ', ' : ''}
+                                                                        {t.testName} ({fmt(t.price ?? t.unitPrice ?? t.testFee ?? t.standardPrice ?? 0)})
+                                                                    </span>
+                                                                ))}
+                                                                {(ord.packages || []).map((p, idx) => (
+                                                                    <span key={p.packageId || p.packageCode || idx}>
+                                                                        {((ord.tests?.length || 0) + idx) > 0 ? ', ' : ''}
+                                                                        {p.packageName} ({fmt(p.discountedPrice ?? p.standardPrice ?? 0)})
+                                                                    </span>
+                                                                ))}
+                                                            </div>
+                                                            <div style={{ fontSize: '11px', color: '#64748b' }}>
                                                                 {(ord.tests?.length || 0)} Tests, {(ord.packages?.length || 0)} Packages
-                                                            </span>
+                                                            </div>
                                                         </td>
                                                         <td>{ord.referringDoctorName || 'Self / Walk-in'}</td>
                                                         <td className="lbd-table-right font-mono">
-                                                            <strong>{fmt(ord.pricing?.netAmount)}</strong>
+                                                            <strong>{fmt(ord.pricing?.netAmount ?? ord.totalAmount ?? 0)}</strong>
                                                         </td>
                                                         <td className="lbd-table-right">
                                                             <button

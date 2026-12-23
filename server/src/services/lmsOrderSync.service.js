@@ -8,6 +8,7 @@ const LabCounter = require('../models/labCounter.model');
 const LabOrder = require('../models/labOrder.model');
 const LabSample = require('../models/labSample.model');
 const LabReport = require('../models/labReport.model');
+const Appointment = require('../models/appointment.model');
 
 /**
  * Infer sensible clinical specimen, container, and department when a doctor prescribes
@@ -142,13 +143,99 @@ function resolveHospitalTestPrice(testDoc, hospitalIdStr) {
     if (hospitalIdStr && testDoc.hospitalPrices) {
         if (typeof testDoc.hospitalPrices.has === 'function' && testDoc.hospitalPrices.has(hospitalIdStr)) {
             const val = Number(testDoc.hospitalPrices.get(hospitalIdStr));
-            if (!Number.isNaN(val)) return val;
+            if (!Number.isNaN(val) && val > 0) return val;
         } else if (typeof testDoc.hospitalPrices === 'object' && testDoc.hospitalPrices[hospitalIdStr] !== undefined) {
             const val = Number(testDoc.hospitalPrices[hospitalIdStr]);
-            if (!Number.isNaN(val)) return val;
+            if (!Number.isNaN(val) && val > 0) return val;
         }
     }
-    return Number(testDoc.standardPrice ?? testDoc.price ?? 0) || 0;
+    const std = Number(testDoc.standardPrice);
+    if (!Number.isNaN(std) && std > 0) return std;
+    const pr = Number(testDoc.price);
+    if (!Number.isNaN(pr) && pr > 0) return pr;
+    return 0;
+}
+
+/**
+ * Prioritize tenant-specific and priced catalog entries before fallback zero-price global entries.
+ */
+function sortCatalogTestsForTenant(catalogTests = [], hospitalIdStr = '') {
+    return [...catalogTests].sort((a, b) => {
+        const aTenant = hospitalIdStr && a.hospitalId && String(a.hospitalId) === hospitalIdStr ? 1 : 0;
+        const bTenant = hospitalIdStr && b.hospitalId && String(b.hospitalId) === hospitalIdStr ? 1 : 0;
+        if (aTenant !== bTenant) return bTenant - aTenant;
+
+        const aPriced = resolveHospitalTestPrice(a, hospitalIdStr) > 0 ? 1 : 0;
+        const bPriced = resolveHospitalTestPrice(b, hospitalIdStr) > 0 ? 1 : 0;
+        if (aPriced !== bPriced) return bPriced - aPriced;
+
+        const aRich = (a.parameters || []).length > 1 ? 1 : 0;
+        const bRich = (b.parameters || []).length > 1 ? 1 : 0;
+        return bRich - aRich;
+    });
+}
+
+function normalizeTestMatchText(value) {
+    return String(value || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\([^)]*\)/g, ' ')
+        .replace(/&/g, ' and ')
+        .replace(/\bmicroscopy\b/g, '')
+        .replace(/\bexamination\b/g, '')
+        .replace(/\btest\b/g, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+/**
+ * Match a prescribed item { rawName, testId, code } against ordered catalog LabTest entries.
+ */
+function matchCatalogTest(item, orderedCatalogTests = []) {
+    if (!item || orderedCatalogTests.length === 0) return null;
+    const rawName = String(item.rawName || item.testName || item.name || '').trim();
+    const lowerName = rawName.toLowerCase();
+    const lowerCode = item.code || item.testCode ? String(item.code || item.testCode).trim().toLowerCase() : lowerName;
+    const itemId = item.testId || item._id || null;
+
+    const exact = orderedCatalogTests.find((t) => {
+        if (itemId && String(t._id) === String(itemId)) return true;
+        const tName = String(t.testName || t.name || '').trim().toLowerCase();
+        const pName = String(t.name || '').trim().toLowerCase();
+        const tCode = String(t.testCode || t.code || '').trim().toLowerCase();
+        const sName = String(t.shortName || '').trim().toLowerCase();
+        return (
+            (tName && tName === lowerName) ||
+            (pName && pName === lowerName) ||
+            (tCode && (tCode === lowerCode || tCode === lowerName)) ||
+            (sName && sName === lowerName)
+        );
+    });
+    if (exact) return exact;
+
+    const parenMatch = rawName.match(/\(([a-zA-Z0-9\-\s]{2,20})\)/);
+    const parenCode = parenMatch ? parenMatch[1].trim().toLowerCase() : '';
+    const dashSegments = rawName
+        .split(/\s*[-–—:/|]\s*/)
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length >= 2);
+    const normBase = normalizeTestMatchText(rawName);
+
+    return orderedCatalogTests.find((t) => {
+        const tRaw = String(t.testName || t.name || '').trim().toLowerCase();
+        const tCode = String(t.testCode || t.code || '').trim().toLowerCase();
+        const sName = String(t.shortName || '').trim().toLowerCase();
+        const tParenMatch = tRaw.match(/\(([a-zA-Z0-9\-\s]{2,20})\)/);
+        const tParenCode = tParenMatch ? tParenMatch[1].trim().toLowerCase() : '';
+        const tBase = normalizeTestMatchText(tRaw);
+
+        return (
+            (parenCode && (tCode === parenCode || sName === parenCode || tRaw === parenCode || tParenCode === parenCode)) ||
+            (tParenCode && (lowerCode === tParenCode || lowerName === tParenCode)) ||
+            (normBase && tBase && normBase === tBase) ||
+            dashSegments.some((seg) => seg === tRaw || seg === tCode || seg === sName || (normBase && seg === tBase))
+        );
+    }) || null;
 }
 
 /**
@@ -411,12 +498,8 @@ async function syncPrescribedTestsToLmsOrder({
         }).lean()
     ]);
 
-    // Prefer tenant-specific test definition over global definition when names match
-    const sortedCatalogTests = [...catalogTests].sort((a, b) => {
-        const aTenant = a.hospitalId && String(a.hospitalId) === hidStr ? 1 : 0;
-        const bTenant = b.hospitalId && String(b.hospitalId) === hidStr ? 1 : 0;
-        return bTenant - aTenant;
-    });
+    // Prefer tenant-specific, priced, multi-parameter test definition over fallback entries
+    const sortedCatalogTests = sortCatalogTestsForTenant(catalogTests, hidStr);
 
     const verifiedTests = [];
     const verifiedPackages = [];
@@ -428,58 +511,8 @@ async function syncPrescribedTestsToLmsOrder({
     for (const item of normalizedItems) {
         const lowerName = item.rawName.toLowerCase();
         const lowerCode = item.code ? String(item.code).toLowerCase() : lowerName;
-        const parenMatch = String(item.rawName || '').match(/\(([a-zA-Z0-9\-\s]{2,15})\)/);
-        const parenCode = parenMatch ? parenMatch[1].trim().toLowerCase() : '';
-        const normBase = lowerName
-            .replace(/\([^)]*\)/g, ' ')
-            .replace(/&/g, ' and ')
-            .replace(/\bmicroscopy\b/g, '')
-            .replace(/\bexamination\b/g, '')
-            .replace(/\btest\b/g, '')
-            .replace(/[^a-z0-9]+/g, ' ')
-            .trim();
 
-        // Try exact match in LabTest catalog first (preferring multi-parameter configured catalog entries)
-        const richFirstCatalog = [...sortedCatalogTests].sort((a, b) => {
-            const aRich = (a.parameters || []).length > 1 ? 0 : 1;
-            const bRich = (b.parameters || []).length > 1 ? 0 : 1;
-            return aRich - bRich;
-        });
-
-        let matchedTest = richFirstCatalog.find((t) => {
-            if (item.testId && String(t._id) === String(item.testId)) return true;
-            const tName = String(t.testName || t.name || '').trim().toLowerCase();
-            const pName = String(t.name || '').trim().toLowerCase();
-            const tCode = String(t.testCode || t.code || '').trim().toLowerCase();
-            const sName = String(t.shortName || '').trim().toLowerCase();
-            return (
-                (tName && tName === lowerName) ||
-                (pName && pName === lowerName) ||
-                (tCode && (tCode === lowerCode || tCode === lowerName)) ||
-                (sName && sName === lowerName)
-            );
-        });
-
-        // Secondary normalized match (e.g. "Complete Blood Count (CBC)" -> CBC or "Urine Routine & Microscopy" -> Urine Routine)
-        if (!matchedTest) {
-            matchedTest = richFirstCatalog.find((t) => {
-                const tRaw = String(t.testName || t.name || '').trim().toLowerCase();
-                const tCode = String(t.testCode || t.code || '').trim().toLowerCase();
-                const sName = String(t.shortName || '').trim().toLowerCase();
-                const tBase = tRaw
-                    .replace(/\([^)]*\)/g, ' ')
-                    .replace(/&/g, ' and ')
-                    .replace(/\bmicroscopy\b/g, '')
-                    .replace(/\bexamination\b/g, '')
-                    .replace(/\btest\b/g, '')
-                    .replace(/[^a-z0-9]+/g, ' ')
-                    .trim();
-                return (
-                    (parenCode && (tCode === parenCode || sName === parenCode)) ||
-                    (normBase && tBase && normBase === tBase)
-                );
-            });
-        }
+        let matchedTest = matchCatalogTest(item, sortedCatalogTests);
 
         if (!matchedTest) {
             // Check if prescribed item matches a TestPackage
@@ -633,13 +666,36 @@ async function syncPrescribedTestsToLmsOrder({
             existingOrder.updatedBy = actorId || existingOrder.updatedBy;
             savedOrder = await existingOrder.save();
         } else {
-            // Samples already generated/collected: append ONLY newly added tests & uncollected specimen groups
+            // Samples already generated/collected: refresh zero-priced items & append newly added tests
+            let testsUpdated = false;
+            existingOrder.tests = (existingOrder.tests || []).map((existingTest) => {
+                const currentPrice = Number(existingTest.price || 0);
+                const currentStd = Number(existingTest.standardPrice || 0);
+                if (currentPrice > 0 && currentStd > 0) return existingTest;
+                const matched = matchCatalogTest(
+                    {
+                        rawName: existingTest.testName,
+                        testId: existingTest.testId,
+                        code: existingTest.testCode
+                    },
+                    sortedCatalogTests
+                );
+                const resolved = resolveHospitalTestPrice(matched, hidStr);
+                if (resolved > 0) {
+                    testsUpdated = true;
+                    existingTest.standardPrice = resolved;
+                    existingTest.price = resolved;
+                    if (matched?._id) existingTest.testId = matched._id;
+                }
+                return existingTest;
+            });
+
             const existingTestIds = new Set((existingOrder.tests || []).map((t) => String(t.testId)));
             const addedTests = verifiedTests.filter((vt) => !existingTestIds.has(String(vt.testId)));
 
             if (addedTests.length > 0) {
                 existingOrder.tests.push(...addedTests);
-                existingOrder.pricing = pricing;
+                testsUpdated = true;
 
                 const existingKeys = new Set(
                     (existingOrder.samplePlaceholders || []).map(
@@ -658,6 +714,21 @@ async function syncPrescribedTestsToLmsOrder({
                         existingKeys.add(key);
                     }
                 });
+            }
+
+            if (testsUpdated || Number(existingOrder.pricing?.netAmount || 0) === 0) {
+                const recalcTestsStd = (existingOrder.tests || []).reduce((sum, t) => sum + (Number(t.standardPrice || t.price) || 0), 0);
+                const recalcTestsNet = (existingOrder.tests || []).reduce((sum, t) => sum + (Number(t.price || t.standardPrice) || 0), 0);
+                const recalcPkgsStd = (existingOrder.packages || []).reduce((sum, p) => sum + (Number(p.standardPrice || p.discountedPrice) || 0), 0);
+                const recalcPkgsNet = (existingOrder.packages || []).reduce((sum, p) => sum + (Number(p.discountedPrice || p.standardPrice) || 0), 0);
+                const totalStd = recalcTestsStd + recalcPkgsStd;
+                const totalNet = recalcTestsNet + recalcPkgsNet;
+                existingOrder.pricing = {
+                    totalStandardPrice: totalStd,
+                    totalDiscount: Math.max(0, totalStd - totalNet),
+                    netAmount: totalNet,
+                    currency: existingOrder.pricing?.currency || 'INR'
+                };
             }
             if (legacyLabReportId && !existingOrder.legacyLabReportId) {
                 existingOrder.legacyLabReportId = legacyLabReportId;
@@ -721,7 +792,61 @@ async function syncPrescribedTestsToLmsOrder({
     return savedOrder;
 }
 
+/**
+ * Synchronize any unlinked HMS Doctor/Reception prescribed lab requests into Phase 4 LabOrders
+ * for this hospital so Collection, Bench, and Billing & Ledger see all assigned orders immediately.
+ */
+async function syncPendingHmsLabOrdersForHospital(hospitalId) {
+    if (!hospitalId || !mongoose.Types.ObjectId.isValid(hospitalId)) {
+        return;
+    }
+
+    const [unsyncedReports, unsyncedAppts] = await Promise.all([
+        LabReport.find({
+            hospitalId,
+            orderId: null,
+            'testNames.0': { $exists: true }
+        }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []),
+        Appointment.find({
+            hospitalId,
+            status: { $nin: ['cancelled', 'Cancelled'] },
+            'labTests.0': { $exists: true }
+        }).sort({ createdAt: -1 }).limit(30).lean().catch(() => [])
+    ]);
+
+    for (const rep of unsyncedReports) {
+        await syncPrescribedTestsToLmsOrder({
+            hospitalId,
+            appointmentId: rep.appointmentId || null,
+            legacyLabReportId: rep._id,
+            userId: rep.userId,
+            patientId: rep.patientId,
+            doctorId: rep.doctorId,
+            labTests: rep.testNames,
+            sourceModule: 'HMS_DOCTOR'
+        }).catch(() => {});
+    }
+
+    for (const appt of unsyncedAppts) {
+        await syncPrescribedTestsToLmsOrder({
+            hospitalId,
+            appointmentId: appt._id,
+            userId: appt.userId,
+            patientId: appt.patientId,
+            clinicPatientId: appt.clinicPatientId || null,
+            doctorId: appt.doctorId,
+            doctorName: appt.doctorName || '',
+            labTests: appt.labTests,
+            sourceModule: 'HMS_RECEPTION'
+        }).catch(() => {});
+    }
+}
+
 module.exports = {
     syncPrescribedTestsToLmsOrder,
-    normalizePrescribedTests
+    normalizePrescribedTests,
+    resolveHospitalTestPrice,
+    sortCatalogTestsForTenant,
+    matchCatalogTest,
+    syncPendingHmsLabOrdersForHospital
 };

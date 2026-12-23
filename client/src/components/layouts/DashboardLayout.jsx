@@ -66,6 +66,11 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
         const isLabRole = roleClean.includes('lab') || roleClean.includes('pathologist') || roleClean.includes('phlebotomist') || roleClean.includes('samplecollector') || roleClean.includes('samplecollection');
 
         if (isLabRole || (isLabRoute && (role === 'centraladmin' || role === 'superadmin' || role === 'doctor' || role === 'lab admin'))) {
+            if (roleClean.includes('accountant') && role !== 'hospitaladmin' && !isCentralAdmin) {
+                return [
+                    { label: 'Billing & Ledger', path: '/lab/billing', icon: <FiDollarSign />, prefetchKey: 'lab_bill', prefetchFn: () => import('../../pages/lab/LabBillingDashboard') }
+                ];
+            }
             const labNav = [];
             if (role === 'centraladmin' || role === 'superadmin') {
                 labNav.push({ label: 'System Overview', path: '/supremeadmin', icon: <FiHome />, prefetchKey: 'ca_dash', prefetchFn: () => import('../../pages/centraladmin/CentralAdminDashboard') });

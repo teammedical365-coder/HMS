@@ -15,6 +15,163 @@ const LabAdvanceLedger = require('../models/labAdvanceLedger.model');
 const LabCashRegister = require('../models/labCashRegister.model');
 const LabFinancialAudit = require('../models/labFinancialAudit.model');
 const LabLocation = require('../models/labLocation.model');
+const LabTest = require('../models/labTest.model');
+const TestPackage = require('../models/testPackage.model');
+const {
+    resolveHospitalTestPrice,
+    sortCatalogTestsForTenant,
+    matchCatalogTest,
+    syncPendingHmsLabOrdersForHospital
+} = require('../services/lmsOrderSync.service');
+
+/**
+ * Resolve and backfill catalog tariff rates onto active LabOrder documents whose
+ * test/package fees are currently 0 (or missing), ensuring billed/unbilled amounts
+ * immediately reflect rates configured in Lab Admin Test Catalogue.
+ */
+async function backfillAndEnrichOrdersWithCatalogRates(orders = [], hospitalId, { persist = true } = {}) {
+    if (!Array.isArray(orders) || orders.length === 0 || !hospitalId) return orders;
+
+    const hidStr = String(hospitalId);
+    const needsLookup = orders.some((ord) => {
+        const hasZeroTest = (ord.tests || []).some((t) => !(Number(t.price || t.standardPrice) > 0));
+        const hasZeroPkg = (ord.packages || []).some((p) => !(Number(p.discountedPrice || p.standardPrice) > 0));
+        return hasZeroTest || hasZeroPkg || !(Number(ord.pricing?.netAmount) > 0);
+    });
+
+    let orderedCatalog = [];
+    let catalogPackages = [];
+    if (needsLookup) {
+        const [catalogTests, pkgs] = await Promise.all([
+            LabTest.find({
+                $or: [{ hospitalId }, { hospitalId: null }, { hospitalId: { $exists: false } }],
+                isActive: { $ne: false }
+            }).lean(),
+            TestPackage.find({
+                $or: [{ hospitalId }, { hospitalId: null }, { hospitalId: { $exists: false } }],
+                isActive: { $ne: false }
+            }).lean()
+        ]);
+        orderedCatalog = sortCatalogTestsForTenant(catalogTests, hidStr);
+        catalogPackages = [...pkgs].sort((a, b) => {
+            const aTenant = a.hospitalId && String(a.hospitalId) === hidStr ? 1 : 0;
+            const bTenant = b.hospitalId && String(b.hospitalId) === hidStr ? 1 : 0;
+            return bTenant - aTenant;
+        });
+    }
+
+    const enriched = [];
+    for (const ord of orders) {
+        const plain = typeof ord.toObject === 'function' ? ord.toObject() : { ...ord };
+        let changed = false;
+
+        const updatedTests = (plain.tests || []).map((t) => {
+            let std = Number(t.standardPrice || 0);
+            let pr = Number(t.price || 0);
+            if (!(pr > 0 && std > 0) && orderedCatalog.length > 0) {
+                const matched = matchCatalogTest(
+                    { rawName: t.testName, testId: t.testId, code: t.testCode },
+                    orderedCatalog
+                );
+                const resolved = resolveHospitalTestPrice(matched, hidStr);
+                if (resolved > 0) {
+                    std = std > 0 ? std : resolved;
+                    pr = pr > 0 ? pr : resolved;
+                    changed = true;
+                    return {
+                        ...t,
+                        testId: matched?._id || t.testId,
+                        standardPrice: std,
+                        price: pr,
+                        unitPrice: std,
+                        testFee: pr
+                    };
+                }
+            }
+            const effStd = std > 0 ? std : pr;
+            const effPr = pr > 0 ? pr : std;
+            return {
+                ...t,
+                standardPrice: effStd,
+                price: effPr,
+                unitPrice: effStd,
+                testFee: effPr
+            };
+        });
+
+        const updatedPackages = (plain.packages || []).map((p) => {
+            let std = Number(p.standardPrice || 0);
+            let disc = Number(p.discountedPrice || 0);
+            if (!(disc > 0 && std > 0) && catalogPackages.length > 0) {
+                const pNameLower = String(p.packageName || '').trim().toLowerCase();
+                const pCodeLower = String(p.packageCode || '').trim().toLowerCase();
+                const matchedPkg = catalogPackages.find((cp) => {
+                    if (p.packageId && String(cp._id) === String(p.packageId)) return true;
+                    const cpName = String(cp.packageName || cp.name || '').trim().toLowerCase();
+                    const cpCode = String(cp.packageCode || cp.code || '').trim().toLowerCase();
+                    return (cpName && cpName === pNameLower) || (cpCode && cpCode === pCodeLower);
+                });
+                if (matchedPkg) {
+                    const resolvedStd = Number(matchedPkg.standardPrice || matchedPkg.price || 0);
+                    const resolvedDisc = Number(matchedPkg.discountedPrice || resolvedStd || 0);
+                    if (resolvedStd > 0 || resolvedDisc > 0) {
+                        std = std > 0 ? std : resolvedStd;
+                        disc = disc > 0 ? disc : resolvedDisc;
+                        changed = true;
+                    }
+                }
+            }
+            const effStd = std > 0 ? std : disc;
+            const effDisc = disc > 0 ? disc : std;
+            return {
+                ...p,
+                standardPrice: effStd,
+                discountedPrice: effDisc,
+                savings: Math.max(0, effStd - effDisc),
+                unitPrice: effStd,
+                testFee: effDisc
+            };
+        });
+
+        const totalStd = updatedTests.reduce((s, t) => s + (Number(t.standardPrice) || 0), 0)
+            + updatedPackages.reduce((s, p) => s + (Number(p.standardPrice) || 0), 0);
+        const totalNet = updatedTests.reduce((s, t) => s + (Number(t.price) || 0), 0)
+            + updatedPackages.reduce((s, p) => s + (Number(p.discountedPrice) || 0), 0);
+        const totalDisc = Math.max(0, totalStd - totalNet);
+
+        if (changed || Number(plain.pricing?.netAmount || 0) !== totalNet) {
+            changed = true;
+        }
+
+        const pricing = {
+            totalStandardPrice: totalStd,
+            totalDiscount: totalDisc,
+            netAmount: totalNet,
+            currency: plain.pricing?.currency || 'INR'
+        };
+
+        if (changed && persist && plain._id) {
+            await LabOrder.updateOne(
+                { _id: plain._id, hospitalId },
+                {
+                    $set: {
+                        tests: updatedTests.map(({ unitPrice: _u, testFee: _f, ...rest }) => rest),
+                        packages: updatedPackages.map(({ unitPrice: _u, testFee: _f, ...rest }) => rest),
+                        pricing
+                    }
+                }
+            ).catch(() => {});
+        }
+
+        plain.tests = updatedTests;
+        plain.packages = updatedPackages;
+        plain.pricing = pricing;
+        plain.totalAmount = totalNet;
+        enriched.push(plain);
+    }
+
+    return enriched;
+}
 
 // =========================================================================
 // 1. BILLING SECURITY & ROLE MIDDLEWARE
@@ -173,6 +330,9 @@ router.post('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot generate invoice for a cancelled order' });
         }
 
+        // Ensure configured catalog rates are resolved onto any zero-priced test items before invoicing
+        const [pricedOrder] = await backfillAndEnrichOrdersWithCatalogRates([order], hospitalId, { persist: true });
+
         const hospital = await Hospital.findById(hospitalId);
         const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
         const invoiceNumber = await generateAtomicInvoiceNumber(hospitalId, hospital, todayStr);
@@ -182,7 +342,7 @@ router.post('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
         let grossAmount = 0;
         let orderDiscount = 0;
 
-        (order.tests || []).forEach(t => {
+        (pricedOrder.tests || []).forEach(t => {
             const std = Number(t.standardPrice || t.price || 0);
             const pr = Number(t.price || std);
             const disc = Math.max(0, std - pr);
@@ -200,7 +360,7 @@ router.post('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
             });
         });
 
-        (order.packages || []).forEach(p => {
+        (pricedOrder.packages || []).forEach(p => {
             const std = Number(p.standardPrice || p.discountedPrice || 0);
             const pr = Number(p.discountedPrice || std);
             const disc = Math.max(0, std - pr);
@@ -323,6 +483,65 @@ router.post('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
 });
 
 /**
+ * GET /api/lab/billing/orders-to-bill
+ * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
+ * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
+ */
+router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId;
+        const { limit = 100, search = '' } = req.query;
+
+        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
+
+        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
+            hospitalId,
+            status: 'ACTIVE',
+            orderId: { $ne: null }
+        });
+
+        const orderQuery = {
+            hospitalId,
+            status: { $ne: 'Cancelled' },
+            'cancellation.isCancelled': { $ne: true },
+            _id: { $nin: activeInvoiceOrderIds }
+        };
+
+        if (search && search.trim()) {
+            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            orderQuery.$or = [
+                { orderNumber: regex },
+                { 'patientSnapshot.name': regex },
+                { 'patientSnapshot.uhid': regex },
+                { 'patientSnapshot.phone': regex },
+                { referringDoctorName: regex }
+            ];
+        }
+
+        const rawOrders = await LabOrder.find(orderQuery)
+            .sort({ createdAt: -1 })
+            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
+            .lean();
+
+        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
+        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
+
+        res.json({
+            success: true,
+            orders: enrichedOrders,
+            data: enrichedOrders,
+            unbilledSummary: {
+                count: enrichedOrders.length,
+                totalAmount
+            }
+        });
+    } catch (error) {
+        console.error('[lab billing] orders-to-bill error:', error);
+        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
+    }
+});
+
+/**
  * GET /api/lab/billing/invoices
  * Paginated list of invoices with filters.
  */
@@ -388,6 +607,65 @@ router.get('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
 });
 
 /**
+ * GET /api/lab/billing/orders-to-bill
+ * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
+ * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
+ */
+router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId;
+        const { limit = 100, search = '' } = req.query;
+
+        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
+
+        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
+            hospitalId,
+            status: 'ACTIVE',
+            orderId: { $ne: null }
+        });
+
+        const orderQuery = {
+            hospitalId,
+            status: { $ne: 'Cancelled' },
+            'cancellation.isCancelled': { $ne: true },
+            _id: { $nin: activeInvoiceOrderIds }
+        };
+
+        if (search && search.trim()) {
+            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            orderQuery.$or = [
+                { orderNumber: regex },
+                { 'patientSnapshot.name': regex },
+                { 'patientSnapshot.uhid': regex },
+                { 'patientSnapshot.phone': regex },
+                { referringDoctorName: regex }
+            ];
+        }
+
+        const rawOrders = await LabOrder.find(orderQuery)
+            .sort({ createdAt: -1 })
+            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
+            .lean();
+
+        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
+        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
+
+        res.json({
+            success: true,
+            orders: enrichedOrders,
+            data: enrichedOrders,
+            unbilledSummary: {
+                count: enrichedOrders.length,
+                totalAmount
+            }
+        });
+    } catch (error) {
+        console.error('[lab billing] orders-to-bill error:', error);
+        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
+    }
+});
+
+/**
  * GET /api/lab/billing/invoices/:id
  * Retrieve single invoice with payments and refunds.
  */
@@ -419,6 +697,65 @@ router.get('/invoices/:id', verifyToken, verifyBillingAccess, async (req, res) =
 });
 
 /**
+ * GET /api/lab/billing/orders-to-bill
+ * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
+ * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
+ */
+router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId;
+        const { limit = 100, search = '' } = req.query;
+
+        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
+
+        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
+            hospitalId,
+            status: 'ACTIVE',
+            orderId: { $ne: null }
+        });
+
+        const orderQuery = {
+            hospitalId,
+            status: { $ne: 'Cancelled' },
+            'cancellation.isCancelled': { $ne: true },
+            _id: { $nin: activeInvoiceOrderIds }
+        };
+
+        if (search && search.trim()) {
+            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            orderQuery.$or = [
+                { orderNumber: regex },
+                { 'patientSnapshot.name': regex },
+                { 'patientSnapshot.uhid': regex },
+                { 'patientSnapshot.phone': regex },
+                { referringDoctorName: regex }
+            ];
+        }
+
+        const rawOrders = await LabOrder.find(orderQuery)
+            .sort({ createdAt: -1 })
+            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
+            .lean();
+
+        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
+        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
+
+        res.json({
+            success: true,
+            orders: enrichedOrders,
+            data: enrichedOrders,
+            unbilledSummary: {
+                count: enrichedOrders.length,
+                totalAmount
+            }
+        });
+    } catch (error) {
+        console.error('[lab billing] orders-to-bill error:', error);
+        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
+    }
+});
+
+/**
  * GET /api/lab/billing/invoices/by-order/:orderId
  * Retrieve invoice by associated LabOrder ID.
  */
@@ -442,6 +779,65 @@ router.get('/invoices/by-order/:orderId', verifyToken, verifyBillingAccess, asyn
     } catch (error) {
         console.error('[lab billing] get invoice by order error:', error);
         res.status(500).json({ success: false, message: 'Failed to fetch invoice: ' + error.message });
+    }
+});
+
+/**
+ * GET /api/lab/billing/orders-to-bill
+ * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
+ * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
+ */
+router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId;
+        const { limit = 100, search = '' } = req.query;
+
+        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
+
+        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
+            hospitalId,
+            status: 'ACTIVE',
+            orderId: { $ne: null }
+        });
+
+        const orderQuery = {
+            hospitalId,
+            status: { $ne: 'Cancelled' },
+            'cancellation.isCancelled': { $ne: true },
+            _id: { $nin: activeInvoiceOrderIds }
+        };
+
+        if (search && search.trim()) {
+            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            orderQuery.$or = [
+                { orderNumber: regex },
+                { 'patientSnapshot.name': regex },
+                { 'patientSnapshot.uhid': regex },
+                { 'patientSnapshot.phone': regex },
+                { referringDoctorName: regex }
+            ];
+        }
+
+        const rawOrders = await LabOrder.find(orderQuery)
+            .sort({ createdAt: -1 })
+            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
+            .lean();
+
+        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
+        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
+
+        res.json({
+            success: true,
+            orders: enrichedOrders,
+            data: enrichedOrders,
+            unbilledSummary: {
+                count: enrichedOrders.length,
+                totalAmount
+            }
+        });
+    } catch (error) {
+        console.error('[lab billing] orders-to-bill error:', error);
+        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
     }
 });
 
@@ -1407,6 +1803,23 @@ router.get('/dashboard', verifyToken, verifyBillingAccess, async (req, res) => {
             unpaidCount: 0
         };
 
+        // Auto-sync any pending HMS doctor/reception lab orders and calculate unbilled totals
+        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
+        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
+            hospitalId,
+            status: 'ACTIVE',
+            orderId: { $ne: null }
+        });
+        const unbilledRaw = await LabOrder.find({
+            hospitalId,
+            status: { $ne: 'Cancelled' },
+            'cancellation.isCancelled': { $ne: true },
+            _id: { $nin: activeInvoiceOrderIds }
+        }).sort({ createdAt: -1 }).limit(200).lean();
+        const unbilledPriced = await backfillAndEnrichOrdersWithCatalogRates(unbilledRaw, hospitalId, { persist: true });
+        const pendingToBillCount = unbilledPriced.length;
+        const pendingToBillAmount = unbilledPriced.reduce((sum, o) => sum + (Number(o.pricing?.netAmount || o.totalAmount) || 0), 0);
+
         // Recent Invoices & Payments for feed
         const [recentInvoices, recentPayments] = await Promise.all([
             LabInvoice.find({ hospitalId, status: 'ACTIVE' }).sort({ createdAt: -1 }).limit(5).lean(),
@@ -1421,6 +1834,8 @@ router.get('/dashboard', verifyToken, verifyBillingAccess, async (req, res) => {
                 totalDiscountGiven: invStats.totalDiscount,
                 totalBilledNet: invStats.totalNet,
                 totalOutstandingDue: invStats.totalDue,
+                pendingToBillCount,
+                pendingToBillAmount,
                 totalCollection,
                 cashCollection,
                 upiCollection,
