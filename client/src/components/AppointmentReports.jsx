@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import ReactDOM from 'react-dom';
 import toast from 'react-hot-toast';
-import { reportAPI } from '../utils/api';
+import apiClient, { reportAPI } from '../utils/api';
 
 const resolveDocumentUrl = (rawUrl) => {
     const val = String(rawUrl || '').trim();
@@ -20,7 +20,27 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
     const [uploadFile, setUploadFile] = useState(null);
     const [uploading, setUploading] = useState(false);
     const [previewFile, setPreviewFile] = useState(null);
+    const [previewBlobUrl, setPreviewBlobUrl] = useState('');
+    const [previewMimeType, setPreviewMimeType] = useState('');
+    const [previewLoading, setPreviewLoading] = useState(false);
     const [previewLoadError, setPreviewLoadError] = useState(false);
+    const activeBlobUrlRef = useRef('');
+
+    const revokeActiveBlob = () => {
+        if (activeBlobUrlRef.current) {
+            try { URL.revokeObjectURL(activeBlobUrlRef.current); } catch (_) {}
+            activeBlobUrlRef.current = '';
+        }
+    };
+
+    const closePreview = () => {
+        revokeActiveBlob();
+        setPreviewBlobUrl('');
+        setPreviewMimeType('');
+        setPreviewLoading(false);
+        setPreviewLoadError(false);
+        setPreviewFile(null);
+    };
 
     useEffect(() => {
         if (!appointmentId) return;
@@ -37,9 +57,13 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
     }, [appointmentId]);
 
     useEffect(() => {
+        return () => revokeActiveBlob();
+    }, []);
+
+    useEffect(() => {
         if (!previewFile) return undefined;
         const onKeyDown = (e) => {
-            if (e.key === 'Escape') setPreviewFile(null);
+            if (e.key === 'Escape') closePreview();
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
@@ -97,11 +121,74 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
         }
     };
 
-    const handleOpenPreview = (file) => {
+    const isImageFile = (mimetype, url = '', name = '') =>
+        (typeof mimetype === 'string' && mimetype.toLowerCase().startsWith('image/')) ||
+        /\.(jpg|jpeg|png|webp|gif|bmp)(\?|#|$)/i.test(String(url || '')) ||
+        /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(String(name || ''));
+
+    const handleOpenPreview = async (file) => {
         const resolvedUrl = resolveDocumentUrl(file?.url);
         if (!resolvedUrl) return;
+        revokeActiveBlob();
+        setPreviewBlobUrl('');
+        setPreviewMimeType(file?.mimetype || '');
         setPreviewLoadError(false);
         setPreviewFile({ ...file, resolvedUrl });
+
+        // Fetch backend-hosted files (e.g. api.medical365.in /api/files/view or /api/patients/reports)
+        // as an authenticated Blob so inline img/iframe previews use same-origin blob: URLs and never trigger X-Frame-Options blocks.
+        const isBackendApiOrLocal =
+            resolvedUrl.startsWith('/') ||
+            /\/api\//i.test(resolvedUrl) ||
+            /\/uploads\//i.test(resolvedUrl) ||
+            isPDF(file?.mimetype, resolvedUrl, file?.name);
+
+        if (!isBackendApiOrLocal) {
+            return;
+        }
+
+        setPreviewLoading(true);
+        try {
+            let fetchTarget = resolvedUrl;
+            // For /api/files/view?key=..., request mode=stream when fetching blob directly
+            if (/\/api\/files\/view\?/i.test(fetchTarget) && !/[?&]mode=/i.test(fetchTarget)) {
+                fetchTarget += '&mode=stream';
+            }
+
+            const rawApi = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+            const apiOrigin = rawApi.endsWith('/api') ? rawApi.slice(0, -4) : rawApi;
+            const isAppBackendUrl =
+                fetchTarget.startsWith('/') ||
+                (apiOrigin && fetchTarget.startsWith(apiOrigin)) ||
+                (typeof window !== 'undefined' && fetchTarget.startsWith(window.location.origin));
+
+            let blob;
+            if (isAppBackendUrl) {
+                const res = await apiClient.get(fetchTarget, { responseType: 'blob' });
+                blob = res?.data;
+            } else {
+                const resp = await fetch(fetchTarget);
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                blob = await resp.blob();
+            }
+
+            if (blob && blob.size > 0) {
+                const objectUrl = URL.createObjectURL(blob);
+                activeBlobUrlRef.current = objectUrl;
+                setPreviewBlobUrl(objectUrl);
+                if (blob.type) setPreviewMimeType(blob.type);
+            } else {
+                setPreviewLoadError(true);
+            }
+        } catch (err) {
+            console.warn('[AppointmentReports] Blob preview fallback failed:', err?.message);
+            // Only fall back to direct URL for images on external hosts; iframes on api.medical365.in show download fallback if blocked
+            if (!isImageFile(file?.mimetype, resolvedUrl, file?.name)) {
+                setPreviewLoadError(true);
+            }
+        } finally {
+            setPreviewLoading(false);
+        }
     };
 
     return (
@@ -171,7 +258,7 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                     role="dialog"
                     aria-modal="true"
                     aria-label={previewFile.name || 'Document Preview'}
-                    onClick={() => setPreviewFile(null)}
+                    onClick={closePreview}
                     style={{
                         position: 'fixed',
                         inset: 0,
@@ -210,7 +297,7 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                         >
                             <div style={{ minWidth: 0 }}>
                                 <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                    {isPDF(previewFile.mimetype, previewFile.resolvedUrl, previewFile.name) ? '📄' : '🖼️'} {previewFile.name || 'Document Preview'}
+                                    {isPDF(previewMimeType || previewFile.mimetype, previewFile.resolvedUrl, previewFile.name) ? '📄' : '🖼️'} {previewFile.name || 'Document Preview'}
                                 </h4>
                                 <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
                                     {previewFile.source === 'prescription' ? 'Prescription' : 'Report'}
@@ -220,7 +307,7 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                             </div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
                                 <a
-                                    href={previewFile.resolvedUrl}
+                                    href={previewBlobUrl || previewFile.resolvedUrl}
                                     download={previewFile.name || 'document'}
                                     style={{
                                         padding: '7px 14px',
@@ -237,7 +324,7 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                                 </a>
                                 <button
                                     type="button"
-                                    onClick={() => setPreviewFile(null)}
+                                    onClick={closePreview}
                                     style={{
                                         padding: '7px 14px',
                                         borderRadius: '8px',
@@ -266,52 +353,72 @@ const AppointmentReports = ({ appointmentId, prescriptions = [] }) => {
                                 padding: '16px'
                             }}
                         >
-                            {isPDF(previewFile.mimetype, previewFile.resolvedUrl, previewFile.name) ? (
-                                <iframe
-                                    src={previewFile.resolvedUrl}
-                                    title={previewFile.name || 'PDF Preview'}
-                                    style={{
-                                        width: '100%',
-                                        height: '100%',
-                                        border: 'none',
-                                        borderRadius: '8px',
-                                        background: '#ffffff'
-                                    }}
-                                />
-                            ) : previewLoadError ? (
-                                <div style={{ textAlign: 'center', color: '#475569', padding: '24px' }}>
-                                    <p style={{ margin: '0 0 12px', fontWeight: 600 }}>Unable to render inline preview for this file.</p>
-                                    <a
-                                        href={previewFile.resolvedUrl}
-                                        download={previewFile.name || 'document'}
+                            {(() => {
+                                const effectiveSrc = previewBlobUrl || previewFile.resolvedUrl;
+                                const effectiveMime = previewMimeType || previewFile.mimetype;
+                                const treatAsImage = isImageFile(effectiveMime, previewFile.resolvedUrl, previewFile.name);
+                                const treatAsPdf = !treatAsImage && isPDF(effectiveMime, previewFile.resolvedUrl, previewFile.name);
+
+                                if (previewLoading) {
+                                    return (
+                                        <div style={{ color: '#475569', fontWeight: 600, fontSize: '14px' }}>
+                                            Loading report preview...
+                                        </div>
+                                    );
+                                }
+                                if (previewLoadError) {
+                                    return (
+                                        <div style={{ textAlign: 'center', color: '#475569', padding: '24px' }}>
+                                            <p style={{ margin: '0 0 12px', fontWeight: 600 }}>Unable to render inline preview for this file.</p>
+                                            <a
+                                                href={effectiveSrc}
+                                                download={previewFile.name || 'document'}
+                                                style={{
+                                                    display: 'inline-block',
+                                                    padding: '8px 16px',
+                                                    borderRadius: '8px',
+                                                    background: '#2563eb',
+                                                    color: '#ffffff',
+                                                    fontWeight: 600,
+                                                    textDecoration: 'none'
+                                                }}
+                                            >
+                                                Download File
+                                            </a>
+                                        </div>
+                                    );
+                                }
+                                if (treatAsImage || (!treatAsPdf && previewBlobUrl && !String(effectiveMime || '').includes('pdf'))) {
+                                    return (
+                                        <img
+                                            src={effectiveSrc}
+                                            alt={previewFile.name || 'Uploaded Document'}
+                                            onError={() => setPreviewLoadError(true)}
+                                            style={{
+                                                maxWidth: '100%',
+                                                maxHeight: '100%',
+                                                objectFit: 'contain',
+                                                borderRadius: '8px',
+                                                boxShadow: '0 4px 16px rgba(15, 23, 42, 0.12)',
+                                                background: '#ffffff'
+                                            }}
+                                        />
+                                    );
+                                }
+                                return (
+                                    <iframe
+                                        src={effectiveSrc}
+                                        title={previewFile.name || 'PDF Preview'}
                                         style={{
-                                            display: 'inline-block',
-                                            padding: '8px 16px',
+                                            width: '100%',
+                                            height: '100%',
+                                            border: 'none',
                                             borderRadius: '8px',
-                                            background: '#2563eb',
-                                            color: '#ffffff',
-                                            fontWeight: 600,
-                                            textDecoration: 'none'
+                                            background: '#ffffff'
                                         }}
-                                    >
-                                        Download File
-                                    </a>
-                                </div>
-                            ) : (
-                                <img
-                                    src={previewFile.resolvedUrl}
-                                    alt={previewFile.name || 'Uploaded Document'}
-                                    onError={() => setPreviewLoadError(true)}
-                                    style={{
-                                        maxWidth: '100%',
-                                        maxHeight: '100%',
-                                        objectFit: 'contain',
-                                        borderRadius: '8px',
-                                        boxShadow: '0 4px 16px rgba(15, 23, 42, 0.12)',
-                                        background: '#ffffff'
-                                    }}
-                                />
-                            )}
+                                    />
+                                );
+                            })()}
                         </div>
                     </div>
                 </div>,

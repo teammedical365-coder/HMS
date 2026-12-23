@@ -416,13 +416,25 @@ const PackageManagement = () => {
                     />
                 </div>
                 {activeTab === 'packages' && (
-                    <CustomSelect className="pkg-filter-select" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+                    <CustomSelect
+                        className="pkg-filter-select"
+                        maxVisibleItems={5}
+                        style={{ width: '210px', flex: '0 0 210px' }}
+                        value={categoryFilter}
+                        onChange={(e) => setCategoryFilter(e.target.value)}
+                    >
                         <option value="">All Categories</option>
                         {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
                     </CustomSelect>
                 )}
                 {activeTab === 'assignments' && (
-                    <CustomSelect className="pkg-filter-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                    <CustomSelect
+                        className="pkg-filter-select"
+                        maxVisibleItems={5}
+                        style={{ width: '210px', flex: '0 0 210px' }}
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value)}
+                    >
                         <option value="">All Status</option>
                         <option value="ACTIVE">Active</option>
                         <option value="COMPLETED">Completed</option>

@@ -560,7 +560,16 @@ router.get('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
 
         const query = { hospitalId, status: 'ACTIVE' };
 
-        if (paymentStatus) {
+        if (paymentStatus === 'REFUNDED') {
+            query.$and = query.$and || [];
+            query.$and.push({
+                $or: [
+                    { paymentStatus: { $in: ['REFUNDED', 'PARTIALLY_REFUNDED'] } },
+                    { refundStatus: { $in: ['PARTIALLY_REFUNDED', 'FULLY_REFUNDED'] } },
+                    { 'pricing.refundedAmount': { $gt: 0 } }
+                ]
+            });
+        } else if (paymentStatus) {
             query.paymentStatus = paymentStatus;
         }
 
@@ -571,17 +580,20 @@ router.get('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
 
         if (search) {
             const regex = new RegExp(search.trim(), 'i');
-            query.$or = [
-                { invoiceNumber: regex },
-                { orderNumber: regex },
-                { 'patientSnapshot.name': regex },
-                { 'patientSnapshot.phone': regex },
-                { 'patientSnapshot.uhid': regex }
-            ];
+            query.$and = query.$and || [];
+            query.$and.push({
+                $or: [
+                    { invoiceNumber: regex },
+                    { orderNumber: regex },
+                    { 'patientSnapshot.name': regex },
+                    { 'patientSnapshot.phone': regex },
+                    { 'patientSnapshot.uhid': regex }
+                ]
+            });
         }
 
         const skip = (parseInt(page) - 1) * parseInt(limit);
-        const [invoices, total] = await Promise.all([
+        const [rawInvoices, total] = await Promise.all([
             LabInvoice.find(query)
                 .sort({ createdAt: -1 })
                 .skip(skip)
@@ -589,6 +601,52 @@ router.get('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
                 .lean(),
             LabInvoice.countDocuments(query)
         ]);
+
+        const invoiceIds = rawInvoices.map(i => i._id);
+        const successfulPayments = invoiceIds.length > 0
+            ? await LabPayment.aggregate([
+                { $match: { hospitalId: new mongoose.Types.ObjectId(hospitalId), invoiceId: { $in: invoiceIds }, paymentStatus: 'SUCCESS' } },
+                { $group: { _id: '$invoiceId', totalPaid: { $sum: '$amount' } } }
+            ])
+            : [];
+        const paidSumByInvoice = new Map(successfulPayments.map(p => [String(p._id), Number(p.totalPaid) || 0]));
+
+        const invoices = rawInvoices.map((inv) => {
+            const pricing = { ...(inv.pricing || {}) };
+            const refundedAmt = Number(pricing.refundedAmount || 0);
+            const hasRefund = refundedAmt > 0 || (inv.refundStatus && inv.refundStatus !== 'NO_REFUND') || ['REFUNDED', 'PARTIALLY_REFUNDED'].includes(inv.paymentStatus);
+            const grossPaidFromLedger = paidSumByInvoice.get(String(inv._id));
+            const grossPaid = grossPaidFromLedger !== undefined
+                ? grossPaidFromLedger
+                : Number(pricing.paidAmount || 0) + (hasRefund ? 0 : 0);
+
+            if (hasRefund) {
+                const netPaid = Math.max(0, grossPaid - refundedAmt);
+                const isFullRefund = inv.refundStatus === 'FULLY_REFUNDED' || (grossPaid > 0 ? refundedAmt >= grossPaid : refundedAmt >= Number(pricing.netAmount || 0));
+                const normalizedRefundStatus = isFullRefund ? 'FULLY_REFUNDED' : 'PARTIALLY_REFUNDED';
+                const normalizedPaymentStatus = isFullRefund ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
+                return {
+                    ...inv,
+                    refundStatus: normalizedRefundStatus,
+                    paymentStatus: normalizedPaymentStatus,
+                    pricing: {
+                        ...pricing,
+                        paidAmount: grossPaid,
+                        refundedAmount: refundedAmt,
+                        netPaid,
+                        dueAmount: 0
+                    }
+                };
+            }
+
+            return {
+                ...inv,
+                pricing: {
+                    ...pricing,
+                    netPaid: Number(pricing.paidAmount || 0)
+                }
+            };
+        });
 
         res.json({
             success: true,
@@ -603,65 +661,6 @@ router.get('/invoices', verifyToken, verifyBillingAccess, async (req, res) => {
     } catch (error) {
         console.error('[lab billing] get invoices error:', error);
         res.status(500).json({ success: false, message: 'Failed to fetch invoices: ' + error.message });
-    }
-});
-
-/**
- * GET /api/lab/billing/orders-to-bill
- * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
- * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
- */
-router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
-    try {
-        const hospitalId = req.hospitalId;
-        const { limit = 100, search = '' } = req.query;
-
-        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
-
-        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
-            hospitalId,
-            status: 'ACTIVE',
-            orderId: { $ne: null }
-        });
-
-        const orderQuery = {
-            hospitalId,
-            status: { $ne: 'Cancelled' },
-            'cancellation.isCancelled': { $ne: true },
-            _id: { $nin: activeInvoiceOrderIds }
-        };
-
-        if (search && search.trim()) {
-            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-            orderQuery.$or = [
-                { orderNumber: regex },
-                { 'patientSnapshot.name': regex },
-                { 'patientSnapshot.uhid': regex },
-                { 'patientSnapshot.phone': regex },
-                { referringDoctorName: regex }
-            ];
-        }
-
-        const rawOrders = await LabOrder.find(orderQuery)
-            .sort({ createdAt: -1 })
-            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
-            .lean();
-
-        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
-        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
-
-        res.json({
-            success: true,
-            orders: enrichedOrders,
-            data: enrichedOrders,
-            unbilledSummary: {
-                count: enrichedOrders.length,
-                totalAmount
-            }
-        });
-    } catch (error) {
-        console.error('[lab billing] orders-to-bill error:', error);
-        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
     }
 });
 
@@ -697,65 +696,6 @@ router.get('/invoices/:id', verifyToken, verifyBillingAccess, async (req, res) =
 });
 
 /**
- * GET /api/lab/billing/orders-to-bill
- * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
- * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
- */
-router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
-    try {
-        const hospitalId = req.hospitalId;
-        const { limit = 100, search = '' } = req.query;
-
-        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
-
-        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
-            hospitalId,
-            status: 'ACTIVE',
-            orderId: { $ne: null }
-        });
-
-        const orderQuery = {
-            hospitalId,
-            status: { $ne: 'Cancelled' },
-            'cancellation.isCancelled': { $ne: true },
-            _id: { $nin: activeInvoiceOrderIds }
-        };
-
-        if (search && search.trim()) {
-            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-            orderQuery.$or = [
-                { orderNumber: regex },
-                { 'patientSnapshot.name': regex },
-                { 'patientSnapshot.uhid': regex },
-                { 'patientSnapshot.phone': regex },
-                { referringDoctorName: regex }
-            ];
-        }
-
-        const rawOrders = await LabOrder.find(orderQuery)
-            .sort({ createdAt: -1 })
-            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
-            .lean();
-
-        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
-        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
-
-        res.json({
-            success: true,
-            orders: enrichedOrders,
-            data: enrichedOrders,
-            unbilledSummary: {
-                count: enrichedOrders.length,
-                totalAmount
-            }
-        });
-    } catch (error) {
-        console.error('[lab billing] orders-to-bill error:', error);
-        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
-    }
-});
-
-/**
  * GET /api/lab/billing/invoices/by-order/:orderId
  * Retrieve invoice by associated LabOrder ID.
  */
@@ -779,65 +719,6 @@ router.get('/invoices/by-order/:orderId', verifyToken, verifyBillingAccess, asyn
     } catch (error) {
         console.error('[lab billing] get invoice by order error:', error);
         res.status(500).json({ success: false, message: 'Failed to fetch invoice: ' + error.message });
-    }
-});
-
-/**
- * GET /api/lab/billing/orders-to-bill
- * Returns active non-cancelled LabOrders that do not yet have an active LabInvoice,
- * automatically syncing pending HMS Doctor/Reception lab orders and resolving catalog fees.
- */
-router.get('/orders-to-bill', verifyToken, verifyBillingAccess, async (req, res) => {
-    try {
-        const hospitalId = req.hospitalId;
-        const { limit = 100, search = '' } = req.query;
-
-        await syncPendingHmsLabOrdersForHospital(hospitalId).catch(() => {});
-
-        const activeInvoiceOrderIds = await LabInvoice.distinct('orderId', {
-            hospitalId,
-            status: 'ACTIVE',
-            orderId: { $ne: null }
-        });
-
-        const orderQuery = {
-            hospitalId,
-            status: { $ne: 'Cancelled' },
-            'cancellation.isCancelled': { $ne: true },
-            _id: { $nin: activeInvoiceOrderIds }
-        };
-
-        if (search && search.trim()) {
-            const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-            orderQuery.$or = [
-                { orderNumber: regex },
-                { 'patientSnapshot.name': regex },
-                { 'patientSnapshot.uhid': regex },
-                { 'patientSnapshot.phone': regex },
-                { referringDoctorName: regex }
-            ];
-        }
-
-        const rawOrders = await LabOrder.find(orderQuery)
-            .sort({ createdAt: -1 })
-            .limit(Math.min(200, Math.max(1, parseInt(limit, 10) || 100)))
-            .lean();
-
-        const enrichedOrders = await backfillAndEnrichOrdersWithCatalogRates(rawOrders, hospitalId, { persist: true });
-        const totalAmount = enrichedOrders.reduce((sum, ord) => sum + (Number(ord.pricing?.netAmount || ord.totalAmount) || 0), 0);
-
-        res.json({
-            success: true,
-            orders: enrichedOrders,
-            data: enrichedOrders,
-            unbilledSummary: {
-                count: enrichedOrders.length,
-                totalAmount
-            }
-        });
-    } catch (error) {
-        console.error('[lab billing] orders-to-bill error:', error);
-        res.status(500).json({ success: false, message: 'Failed to load orders to bill: ' + error.message });
     }
 });
 
@@ -899,6 +780,9 @@ router.post('/invoices/:id/discount', verifyToken, verifyBillingAccess, async (r
         const invoice = await LabInvoice.findOne({ _id: id, hospitalId, status: 'ACTIVE' });
         if (!invoice) {
             return res.status(404).json({ success: false, message: 'Active invoice not found' });
+        }
+        if ((invoice.pricing?.refundedAmount || 0) > 0 || (invoice.refundStatus && invoice.refundStatus !== 'NO_REFUND') || ['REFUNDED', 'PARTIALLY_REFUNDED'].includes(invoice.paymentStatus)) {
+            return res.status(400).json({ success: false, message: 'Cannot apply discount to a refunded invoice' });
         }
 
         const numVal = Number(value);
@@ -1033,6 +917,9 @@ router.post('/payments', verifyToken, verifyBillingAccess, async (req, res) => {
         const invoice = await LabInvoice.findOne({ _id: invoiceId, hospitalId, status: 'ACTIVE' });
         if (!invoice) {
             return res.status(404).json({ success: false, message: 'Active invoice not found or does not belong to this tenant' });
+        }
+        if ((invoice.pricing?.refundedAmount || 0) > 0 || (invoice.refundStatus && invoice.refundStatus !== 'NO_REFUND') || ['REFUNDED', 'PARTIALLY_REFUNDED'].includes(invoice.paymentStatus)) {
+            return res.status(400).json({ success: false, message: 'Cannot collect payment on an invoice with a processed refund' });
         }
 
         if (invoice.pricing.dueAmount <= 0) {
@@ -1452,23 +1339,26 @@ router.post('/refunds', verifyToken, verifyBillingAccess, async (req, res) => {
         payment.refundedAmount = alreadyRefunded + refundAmt;
         await payment.save();
 
-        // Update invoice pricing and status
-        invoice.pricing.refundedAmount = (invoice.pricing.refundedAmount || 0) + refundAmt;
-        invoice.pricing.paidAmount = Math.max(0, invoice.pricing.paidAmount - refundAmt);
-        invoice.pricing.dueAmount = Math.max(0, invoice.pricing.netAmount - invoice.pricing.paidAmount);
+        // Update invoice pricing and status cleanly:
+        // Keep gross paidAmount accurate, track refundedAmount, and close dueAmount so no re-collection is prompted.
+        const paymentTotals = await LabPayment.aggregate([
+            { $match: { hospitalId: new mongoose.Types.ObjectId(hospitalId), invoiceId: invoice._id, paymentStatus: 'SUCCESS' } },
+            { $group: { _id: null, totalPaid: { $sum: '$amount' } } }
+        ]);
+        const grossPaid = Number(paymentTotals[0]?.totalPaid ?? invoice.pricing.paidAmount ?? 0);
+        const totalRefunded = (invoice.pricing.refundedAmount || 0) + refundAmt;
+        const netPaid = Math.max(0, grossPaid - totalRefunded);
 
-        if (invoice.pricing.refundedAmount >= invoice.pricing.netAmount) {
+        invoice.pricing.paidAmount = grossPaid;
+        invoice.pricing.refundedAmount = totalRefunded;
+        invoice.pricing.dueAmount = 0;
+
+        if (totalRefunded >= (grossPaid || invoice.pricing.netAmount)) {
             invoice.refundStatus = 'FULLY_REFUNDED';
+            invoice.paymentStatus = 'REFUNDED';
         } else {
             invoice.refundStatus = 'PARTIALLY_REFUNDED';
-        }
-
-        if (invoice.pricing.paidAmount === 0) {
-            invoice.paymentStatus = 'UNPAID';
-        } else if (invoice.pricing.dueAmount > 0) {
-            invoice.paymentStatus = 'PARTIALLY_PAID';
-        } else {
-            invoice.paymentStatus = 'PAID';
+            invoice.paymentStatus = 'PARTIALLY_REFUNDED';
         }
 
         invoice.updatedBy = req.user._id;
@@ -1737,7 +1627,20 @@ router.get('/dashboard', verifyToken, verifyBillingAccess, async (req, res) => {
                     totalGross: { $sum: '$pricing.grossAmount' },
                     totalDiscount: { $sum: '$pricing.totalDiscount' },
                     totalNet: { $sum: '$pricing.netAmount' },
-                    totalDue: { $sum: '$pricing.dueAmount' },
+                    totalDue: {
+                        $sum: {
+                            $cond: [
+                                {
+                                    $and: [
+                                        { $eq: ['$refundStatus', 'NO_REFUND'] },
+                                        { $eq: [{ $ifNull: ['$pricing.refundedAmount', 0] }, 0] }
+                                    ]
+                                },
+                                '$pricing.dueAmount',
+                                0
+                            ]
+                        }
+                    },
                     count: { $sum: 1 },
                     paidCount: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'PAID'] }, 1, 0] } },
                     partiallyPaidCount: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'PARTIALLY_PAID'] }, 1, 0] } },

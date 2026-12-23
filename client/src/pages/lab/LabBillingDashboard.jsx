@@ -391,6 +391,7 @@ const LabBillingDashboard = () => {
                                         <option value="UNPAID">Unpaid</option>
                                         <option value="PARTIALLY_PAID">Partially Paid</option>
                                         <option value="PAID">Fully Paid</option>
+                                        <option value="REFUNDED">Refunded / Partially Refunded</option>
                                     </select>
                                 </div>
 
@@ -417,7 +418,26 @@ const LabBillingDashboard = () => {
                                                 </tr>
                                             </thead>
                                             <tbody>
-                                                {invoices.map((inv) => (
+                                                {invoices.map((inv) => {
+                                                    const refundedAmt = Number(inv.pricing?.refundedAmount || 0);
+                                                    const hasRefund = refundedAmt > 0 || (inv.refundStatus && inv.refundStatus !== 'NO_REFUND') || ['REFUNDED', 'PARTIALLY_REFUNDED'].includes(inv.paymentStatus);
+                                                    const paidAmt = Number(inv.pricing?.paidAmount || 0);
+                                                    const netPaid = inv.pricing?.netPaid !== undefined ? Number(inv.pricing.netPaid) : Math.max(0, paidAmt - refundedAmt);
+                                                    const effectiveDue = hasRefund ? 0 : (Number(inv.pricing?.dueAmount) || 0);
+                                                    const displayStatus = hasRefund
+                                                        ? (inv.refundStatus === 'FULLY_REFUNDED' || inv.paymentStatus === 'REFUNDED' ? 'REFUNDED' : 'PARTIALLY_REFUNDED')
+                                                        : inv.paymentStatus;
+                                                    const badgeClass = displayStatus === 'REFUNDED'
+                                                        ? 'lbd-badge-refunded'
+                                                        : displayStatus === 'PARTIALLY_REFUNDED'
+                                                            ? 'lbd-badge-partially-refunded'
+                                                            : displayStatus === 'PAID'
+                                                                ? 'lbd-badge-paid'
+                                                                : displayStatus === 'PARTIALLY_PAID'
+                                                                    ? 'lbd-badge-partial'
+                                                                    : 'lbd-badge-unpaid';
+
+                                                    return (
                                                     <tr key={inv._id}>
                                                         <td>
                                                             <strong style={{ color: '#2563eb' }}>{inv.invoiceNumber}</strong>
@@ -436,14 +456,19 @@ const LabBillingDashboard = () => {
                                                             <strong>{fmt(inv.pricing?.netAmount)}</strong>
                                                         </td>
                                                         <td className="lbd-table-right font-mono" style={{ color: '#059669' }}>
-                                                            {fmt(inv.pricing?.paidAmount)}
+                                                            <div>{fmt(paidAmt)}</div>
+                                                            {hasRefund && (
+                                                                <div style={{ fontSize: '10.5px', color: '#dc2626', fontWeight: 600 }}>
+                                                                    Refunded: {fmt(refundedAmt)} • Net: {fmt(netPaid)}
+                                                                </div>
+                                                            )}
                                                         </td>
-                                                        <td className="lbd-table-right font-mono" style={{ color: inv.pricing?.dueAmount > 0 ? '#dc2626' : '#64748b', fontWeight: 700 }}>
-                                                            {fmt(inv.pricing?.dueAmount)}
+                                                        <td className="lbd-table-right font-mono" style={{ color: effectiveDue > 0 ? '#dc2626' : '#64748b', fontWeight: 700 }}>
+                                                            {fmt(effectiveDue)}
                                                         </td>
                                                         <td>
-                                                            <span className={`lbd-badge ${inv.paymentStatus === 'PAID' ? 'lbd-badge-paid' : inv.paymentStatus === 'PARTIALLY_PAID' ? 'lbd-badge-partial' : 'lbd-badge-unpaid'}`}>
-                                                                {inv.paymentStatus}
+                                                            <span className={`lbd-badge ${badgeClass}`}>
+                                                                {displayStatus}
                                                             </span>
                                                         </td>
                                                         <td className="lbd-table-right">
@@ -456,7 +481,7 @@ const LabBillingDashboard = () => {
                                                                     <FiPrinter /> Print
                                                                 </button>
 
-                                                                {inv.pricing?.dueAmount > 0 && (
+                                                                {!hasRefund && effectiveDue > 0 && (
                                                                     <button
                                                                         onClick={() => setModalState({
                                                                             open: true,
@@ -470,7 +495,7 @@ const LabBillingDashboard = () => {
                                                                     </button>
                                                                 )}
 
-                                                                {inv.pricing?.dueAmount > 0 && (
+                                                                {!hasRefund && effectiveDue > 0 && (
                                                                     <button
                                                                         onClick={() => setModalState({
                                                                             open: true,
@@ -486,7 +511,8 @@ const LabBillingDashboard = () => {
                                                             </div>
                                                         </td>
                                                     </tr>
-                                                ))}
+                                                    );
+                                                })}
                                             </tbody>
                                         </table>
                                     </div>

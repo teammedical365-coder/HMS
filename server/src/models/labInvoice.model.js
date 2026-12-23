@@ -162,7 +162,7 @@ const labInvoiceSchema = new mongoose.Schema({
     },
     paymentStatus: {
         type: String,
-        enum: ['UNPAID', 'PARTIALLY_PAID', 'PAID'],
+        enum: ['UNPAID', 'PARTIALLY_PAID', 'PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'],
         default: 'UNPAID',
         index: true
     },

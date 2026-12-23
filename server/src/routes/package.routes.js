@@ -433,20 +433,76 @@ router.get('/assignments/patient/:patientId', verifyToken, requireTenant, async 
         const hospitalId = req.user.hospitalId;
         if (!hospitalId) return res.status(400).json({ success: false, message: 'Hospital context required' });
 
-        let PatientPackageAssignment;
+        let PatientPackageAssignment, User;
         try {
             const models = getTenantModels(req.tenantDb);
             PatientPackageAssignment = models.PatientPackageAssignment;
+            User = models.User;
         } catch {
             PatientPackageAssignment = MasterPatientPackageAssignment;
+            User = MasterUser;
+        }
+
+        const requestedPatientId = String(req.params.patientId || '').trim();
+        const isObjId = mongoose.Types.ObjectId.isValid(requestedPatientId);
+        let matchedPatientIds = isObjId ? [new mongoose.Types.ObjectId(requestedPatientId)] : [];
+
+        // Also match sibling user records sharing MRN/patientId/phone within the same hospital
+        try {
+            const patQuery = isObjId
+                ? { hospitalId, _id: requestedPatientId }
+                : { hospitalId, $or: [{ mrn: requestedPatientId }, { patientId: requestedPatientId }, { phone: requestedPatientId }] };
+            let patDoc = await User.findOne(patQuery).select('_id mrn patientId phone').lean();
+            if (!patDoc && User !== MasterUser) {
+                patDoc = await MasterUser.findOne(patQuery).select('_id mrn patientId phone').lean();
+            }
+            if (patDoc) {
+                const siblingOr = [{ _id: patDoc._id }];
+                if (patDoc.phone) siblingOr.push({ phone: patDoc.phone });
+                if (patDoc.mrn) siblingOr.push({ mrn: patDoc.mrn });
+                if (patDoc.patientId) siblingOr.push({ patientId: patDoc.patientId });
+
+                const siblings = await User.find({ hospitalId, $or: siblingOr }).select('_id').lean();
+                const masterSiblings = User !== MasterUser
+                    ? await MasterUser.find({ hospitalId, $or: siblingOr }).select('_id').lean()
+                    : [];
+                const seenIds = new Set(matchedPatientIds.map(id => String(id)));
+                [...siblings, ...masterSiblings].forEach(s => {
+                    if (s?._id && !seenIds.has(String(s._id))) {
+                        seenIds.add(String(s._id));
+                        matchedPatientIds.push(new mongoose.Types.ObjectId(String(s._id)));
+                    }
+                });
+            }
+        } catch (_) {}
+
+        if (matchedPatientIds.length === 0) {
+            return res.json({ success: true, assignments: [] });
         }
 
         const assignments = await PatientPackageAssignment.find({
             hospitalId,
-            patientId: req.params.patientId
+            patientId: { $in: matchedPatientIds }
         }).sort({ createdAt: -1 }).lean();
 
-        return res.json({ success: true, assignments });
+        const normalizedAssignments = assignments.map(a => {
+            const basePrice = Number(a.effectivePrice) || 0;
+            const extraCharges = Number(a.totalExtraCharges) || 0;
+            const totalPayable = Math.max(0, Math.round((basePrice + extraCharges) * 100) / 100);
+            const paidAmt = a.paymentStatus === 'PAID'
+                ? totalPayable
+                : Math.min(totalPayable, Math.max(0, Number(a.paidAmount) || 0));
+            const dueAmount = Math.max(0, Math.round((totalPayable - paidAmt) * 100) / 100);
+            return {
+                ...a,
+                totalPayable,
+                paidAmount: paidAmt,
+                dueAmount,
+                paymentStatus: dueAmount <= 0 && totalPayable > 0 ? 'PAID' : (paidAmt > 0 ? 'PARTIALLY_PAID' : (a.paymentStatus || 'UNPAID'))
+            };
+        });
+
+        return res.json({ success: true, assignments: normalizedAssignments });
     } catch (err) {
         console.error('[Package] Patient assignments error:', err.message);
         return res.status(500).json({ success: false, message: 'Failed to load patient assignments' });

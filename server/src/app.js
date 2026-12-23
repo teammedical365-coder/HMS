@@ -264,6 +264,26 @@ app.use(helmet({
     referrerPolicy: { policy: 'strict-origin-when-cross-origin' }
 }));
 
+// Allow framing for authenticated document/report previews across Medical365 portals & verified custom domains
+app.use(['/api/files', '/api/reports', '/api/patients/reports', '/uploads'], (req, res, next) => {
+    res.removeHeader('X-Frame-Options');
+    const frameAncestors = ["'self'", 'https://*.medical365.in', 'https://medical365.in', 'http://localhost:*', 'https://localhost:*'];
+    const reqOrigin = String(req.headers.origin || '').trim();
+    if (reqOrigin && isAllowedOrigin(reqOrigin) && !frameAncestors.includes(reqOrigin)) {
+        frameAncestors.push(reqOrigin);
+    } else if (reqOrigin) {
+        try {
+            const parsedOrigin = new URL(reqOrigin);
+            const cachedDomain = verifiedDomainCache.get(parsedOrigin.hostname.toLowerCase());
+            if (cachedDomain?.allowed && !frameAncestors.includes(reqOrigin)) {
+                frameAncestors.push(reqOrigin);
+            }
+        } catch (_) {}
+    }
+    res.setHeader('Content-Security-Policy', `frame-ancestors ${frameAncestors.join(' ')}`);
+    next();
+});
+
 // ── CORS configuration moved to top of file ──
 
 // ── Body parsing (with route-scoped M3 encrypted FHIR payload limit) ──────────

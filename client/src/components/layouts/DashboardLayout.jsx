@@ -276,7 +276,11 @@ const DashboardSidebar = memo(({ isOpen, setOpen }) => {
         }
         if (itemPath === '/hospitaladmin' && currentPath === '/hospitaladmin' && location.search) {
             const sp = new URLSearchParams(location.search);
-            if (sp.get('tab') === 'abdm-hiu' || sp.get('mode') === 'abdm-hiu') return false;
+            if (sp.get('tab') === 'abdm-hiu' || sp.get('tab') === 'abdm' || sp.get('mode') === 'abdm-hiu') return false;
+        }
+        if (itemPath === '/hospitaladmin?tab=abdm-hiu' && currentPath === '/hospitaladmin') {
+            const sp = new URLSearchParams(location.search);
+            return sp.get('tab') === 'abdm-hiu' || sp.get('tab') === 'abdm';
         }
         return currentPath === itemPath;
     };

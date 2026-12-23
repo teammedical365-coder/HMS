@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
-import { patientAPI, receptionAPI, reportAPI, consentAPI, doctorAPI, patientPolicyAPI, abdmAPI } from '../../utils/api';
+import { patientAPI, receptionAPI, reportAPI, consentAPI, doctorAPI, patientPolicyAPI, abdmAPI, packageAPI } from '../../utils/api';
 import PatientPolicySection from '../../components/insurance/PatientPolicySection';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -33,10 +33,10 @@ import {
     FiMessageSquare,
     FiUser,
     FiHeart,
-    FiDroplet,
     FiBox,
     FiMail,
-    FiUsers
+    FiUsers,
+    FiPackage
 } from 'react-icons/fi';
 import { FaHeartbeat, FaRupeeSign } from 'react-icons/fa';
 import './UnifiedPatientProfile.css';
@@ -105,6 +105,8 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
     const [patientData, setPatientData] = useState(null);
     const [timeline, setTimeline] = useState([]);
     const [insurancePolicies, setInsurancePolicies] = useState([]);
+    const [assignedPackages, setAssignedPackages] = useState([]);
+    const [packagesLoading, setPackagesLoading] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [activeTab, setActiveTab] = useState(searchParams.get('tab') || 'timeline');
@@ -305,6 +307,19 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                 setPatientData(res.user);
                 setTimeline(res.timeline || []);
                 setInsurancePolicies(res.insurancePolicies || []);
+                if (res.user._id) {
+                    setPackagesLoading(true);
+                    packageAPI.getPatientAssignments(res.user._id)
+                        .then((pkgRes) => {
+                            if (pkgRes?.success && Array.isArray(pkgRes.assignments)) {
+                                setAssignedPackages(pkgRes.assignments);
+                            } else {
+                                setAssignedPackages([]);
+                            }
+                        })
+                        .catch(() => setAssignedPackages([]))
+                        .finally(() => setPackagesLoading(false));
+                }
                 if (res.user._id && canAccessAbha) {
                     fetchAbhaStatus(res.user._id);
                 }
@@ -790,12 +805,12 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
         { key: 'notes', label: 'Notes', icon: <FiMessageSquare /> },
         ...(canViewVials ? [{ key: 'vialManagement', label: 'Vial Location', icon: <FiBox /> }] : []),
         { key: 'insurance', label: 'Insurance & Policies', icon: <FiShield />, count: insurancePolicies?.length },
+        { key: 'packages', label: 'Packages', icon: <FiPackage />, count: assignedPackages?.length },
         { key: 'documents', label: 'Documents', icon: <FiFileText />, count: (displayDocuments?.length || 0) + (consentList?.length || 0) + (recentLabs?.length || 0) },
     ];
 
-    // Gender & Blood Group display
+    // Gender display
     const genderDisplay = patientData.gender || patientData.fertilityProfile?.gender || 'N/A';
-    const bloodGroupDisplay = patientData.bloodGroup || patientData.fertilityProfile?.bloodGroup || 'N/A';
 
     // Helper to sanitize clinical notes (remove legacy concatenated payment proof/UPI strings)
     const cleanClinicalNotes = (notes) => {
@@ -849,11 +864,6 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                             <span className="upp-header-tag">
                                 <FiUser /> {genderDisplay}
                             </span>
-                            {bloodGroupDisplay && bloodGroupDisplay !== 'N/A' && (
-                                <span className="upp-header-tag upp-tag-blood">
-                                    <FiDroplet /> {bloodGroupDisplay}
-                                </span>
-                            )}
                         </div>
 
                         {/* Row 2: Contact (Phone, Email - Strictly Below Demographics) */}
@@ -1132,6 +1142,128 @@ const HospitalPatientProfileContent = ({ onDetectedClinicPatient }) => {
                         canVerify={canVerifyInsurance}
                         canEdit={isReception || canVerifyInsurance}
                     />
+                </div>
+            ) : activeTab === 'packages' ? (
+                <div className="upp-tab-content-wrapper">
+                    <div className="upp-section-card">
+                        <div className="upp-section-header">
+                            <h2 className="upp-section-title">
+                                <FiPackage style={{ color: '#0d9488' }} /> Assigned Healthcare Packages
+                            </h2>
+                            <span className="upp-section-count">{assignedPackages.length} package(s)</span>
+                        </div>
+                        {packagesLoading ? (
+                            <div className="upp-empty-state">Loading assigned packages...</div>
+                        ) : assignedPackages.length === 0 ? (
+                            <div className="upp-empty-state">No healthcare packages have been assigned to this patient yet.</div>
+                        ) : (
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))', gap: '16px', width: '100%' }}>
+                                {assignedPackages.map((pkg) => {
+                                    const totalPayable = Number(pkg.totalPayable ?? ((Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0)));
+                                    const paidAmt = pkg.paymentStatus === 'PAID' ? totalPayable : Math.min(totalPayable, Number(pkg.paidAmount) || 0);
+                                    const dueAmt = Math.max(0, totalPayable - paidAmt);
+                                    const payStatusLabel = dueAmt <= 0 && totalPayable > 0 ? 'Paid' : (paidAmt > 0 ? 'Partial' : 'Pending');
+                                    const payBadgeStyle = payStatusLabel === 'Paid'
+                                        ? { background: '#dcfce7', color: '#15803d', border: '1px solid #bbf7d0' }
+                                        : payStatusLabel === 'Partial'
+                                            ? { background: '#fef3c7', color: '#b45309', border: '1px solid #fde68a' }
+                                            : { background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca' };
+                                    const statusColor = pkg.status === 'ACTIVE'
+                                        ? { background: '#f0fdfa', color: '#0d9488', border: '1px solid #99f6e4' }
+                                        : pkg.status === 'COMPLETED'
+                                            ? { background: '#dcfce7', color: '#15803d', border: '1px solid #bbf7d0' }
+                                            : { background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' };
+
+                                    return (
+                                        <div
+                                            key={pkg._id}
+                                            style={{
+                                                border: '1.5px solid #e2e8f0',
+                                                borderRadius: '14px',
+                                                padding: '16px 18px',
+                                                background: '#ffffff',
+                                                display: 'flex',
+                                                flexDirection: 'column',
+                                                gap: '12px',
+                                                width: '100%',
+                                                boxSizing: 'border-box'
+                                            }}
+                                        >
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                                                <div style={{ minWidth: 0 }}>
+                                                    <div style={{ fontSize: '16px', fontWeight: 700, color: '#0f172a', lineHeight: 1.3 }}>{pkg.packageName}</div>
+                                                    <div style={{ display: 'flex', gap: '6px', marginTop: '5px', flexWrap: 'wrap' }}>
+                                                        {pkg.packageCode && (
+                                                            <span style={{ fontSize: '11px', fontWeight: 700, background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: '6px' }}>
+                                                                {pkg.packageCode}
+                                                            </span>
+                                                        )}
+                                                        <span style={{ fontSize: '11px', fontWeight: 600, background: '#f0fdfa', color: '#0d9488', padding: '2px 8px', borderRadius: '6px' }}>
+                                                            {pkg.packageCategory || 'General'}
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                                                    <span style={{ ...statusColor, fontSize: '11px', fontWeight: 700, padding: '3px 9px', borderRadius: '999px', whiteSpace: 'nowrap' }}>
+                                                        {pkg.status || 'ACTIVE'}
+                                                    </span>
+                                                    <span style={{ ...payBadgeStyle, fontSize: '11px', fontWeight: 700, padding: '3px 9px', borderRadius: '999px', whiteSpace: 'nowrap' }}>
+                                                        {payStatusLabel}
+                                                    </span>
+                                                </div>
+                                            </div>
+
+                                            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(105px, auto) minmax(175px, 1fr) minmax(80px, auto)', gap: '12px', alignItems: 'center', background: '#f8fafc', padding: '11px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                                                <div>
+                                                    <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: 600, textTransform: 'uppercase', marginBottom: '2px' }}>Total Amount</div>
+                                                    <div style={{ fontSize: '14.5px', fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap' }}>₹{totalPayable.toLocaleString('en-IN')}</div>
+                                                </div>
+                                                <div>
+                                                    <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: 600, textTransform: 'uppercase', marginBottom: '2px' }}>Paid / Due</div>
+                                                    <div style={{ fontSize: '13px', fontWeight: 700, color: dueAmt > 0 ? '#dc2626' : '#15803d', whiteSpace: 'nowrap' }}>
+                                                        ₹{paidAmt.toLocaleString('en-IN')} / ₹{dueAmt.toLocaleString('en-IN')}
+                                                    </div>
+                                                </div>
+                                                <div style={{ textAlign: 'right' }}>
+                                                    <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: 600, textTransform: 'uppercase', marginBottom: '2px' }}>Validity</div>
+                                                    <div style={{ fontSize: '13px', fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>{pkg.validityDays || 365} days</div>
+                                                </div>
+                                            </div>
+
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#64748b', flexWrap: 'wrap', gap: '6px' }}>
+                                                <span>Assigned: <strong>{pkg.assignedDate ? new Date(pkg.assignedDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</strong></span>
+                                                <span>Valid Till: <strong>{pkg.expiryDate ? new Date(pkg.expiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</strong></span>
+                                            </div>
+
+                                            <div style={{ borderTop: '1px solid #f1f5f9', paddingTop: '8px' }}>
+                                                <div style={{ fontSize: '11px', fontWeight: 700, color: '#475569', textTransform: 'uppercase', marginBottom: '6px' }}>
+                                                    Included Services ({pkg.snapshotServices?.length || 0})
+                                                </div>
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                                                    {(pkg.snapshotServices || []).map((svc, idx) => (
+                                                        <span
+                                                            key={svc._id || idx}
+                                                            style={{
+                                                                fontSize: '11.5px',
+                                                                padding: '3px 8px',
+                                                                borderRadius: '6px',
+                                                                background: '#f8fafc',
+                                                                border: '1px solid #cbd5e1',
+                                                                color: '#334155',
+                                                                fontWeight: 500
+                                                            }}
+                                                        >
+                                                            {svc.serviceName} ({svc.usedQuantity || 0}/{svc.includedQuantity === -1 ? '∞' : (svc.includedQuantity ?? 1)})
+                                                        </span>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
                 </div>
             ) : (
                 <div className="upp-main-layout">

@@ -17,6 +17,7 @@ const MasterAdmission = require('../models/admission.model');
 const MasterPaymentTransaction = require('../models/paymentTransaction.model');
 const MasterSurgeryPlan = require('../models/surgeryPlan.model');
 const MasterOTRoom = require('../models/otRoom.model');
+const MasterPatientPackageAssignment = require('../models/patientPackageAssignment.model');
 
 // Helper: High-Performance Batch populate surgeon, assistants, and otRoom on surgery plans for billing
 const populateBillingSurgeryPlans = async (plans) => {
@@ -126,6 +127,7 @@ const getModels = (req) => {
         Admission: MasterAdmission,
         PaymentTransaction: MasterPaymentTransaction,
         SurgeryPlan: MasterSurgeryPlan,
+        PatientPackageAssignment: MasterPatientPackageAssignment,
     };
 };
 
@@ -133,7 +135,7 @@ const getModels = (req) => {
 router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
     try {
         const identifier = (req.params.identifier || '').trim();
-        const { User, Appointment, LabReport, PharmacyOrder, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan } = getModels(req);
+        const { User, Appointment, LabReport, PharmacyOrder, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan, PatientPackageAssignment } = getModels(req);
         const effHospitalId = req.hospitalId || req.user.hospitalId;
 
         const hospitalFilter = { hospitalId: effHospitalId };
@@ -240,7 +242,7 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTena
             ]
         };
 
-        const [appointments, labReports, pharmacyOrders, facilityCharges, admissions, paymentTransactions, rawSurgeryPlans] = await Promise.all([
+        const [appointments, labReports, pharmacyOrders, facilityCharges, admissions, paymentTransactions, rawSurgeryPlans, rawPackages] = await Promise.all([
             fetchWithMasterFallback(Appointment, MasterAppointment, {
                 $and: [
                     hFilter,
@@ -282,8 +284,38 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTena
                     hFilter,
                     { patientId: { $in: allPatientUserIds } }
                 ]
-            }, null, { surgeryDate: -1, createdAt: -1 })
+            }, null, { surgeryDate: -1, createdAt: -1 }),
+            fetchWithMasterFallback(PatientPackageAssignment, MasterPatientPackageAssignment, {
+                $and: [
+                    hFilter,
+                    {
+                        $or: [
+                            { patientId: { $in: allPatientUserIds } },
+                            ...(stringIdentifiers.length > 0 ? [{ patientMRN: { $in: stringIdentifiers } }] : [])
+                        ]
+                    },
+                    { status: { $ne: 'CANCELLED' } }
+                ]
+            }, null, { assignedDate: -1, createdAt: -1 })
         ]);
+
+        const packages = (rawPackages || []).map(p => {
+            const totalPayable = Math.max(0, Math.round(((Number(p.effectivePrice) || 0) + (Number(p.totalExtraCharges) || 0)) * 100) / 100);
+            const paidAmt = p.paymentStatus === 'PAID'
+                ? totalPayable
+                : Math.min(totalPayable, Math.max(0, Number(p.paidAmount) || 0));
+            const dueAmt = Math.max(0, Math.round((totalPayable - paidAmt) * 100) / 100);
+            const normStatus = (dueAmt <= 0 && totalPayable > 0)
+                ? 'PAID'
+                : (paidAmt > 0 ? 'PARTIALLY_PAID' : 'UNPAID');
+            return {
+                ...p,
+                totalPayable,
+                paidAmount: paidAmt,
+                dueAmount: dueAmt,
+                paymentStatus: normStatus
+            };
+        });
 
         const surgeryPlans = await populateBillingSurgeryPlans(rawSurgeryPlans);
 
@@ -325,7 +357,7 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTena
         const hospitalPaymentTransactions = (paymentTransactions || []).filter(pt => {
             if (pt.department === 'PHARMACY' || pt.department === 'LABORATORY') return false;
             const b = pt.billedItems || {};
-            const hasHospitalItems = (b.appointments?.length > 0) || (b.admissions?.length > 0) || (b.facilityCharges?.length > 0) || (b.surgeryPlans?.length > 0);
+            const hasHospitalItems = (b.appointments?.length > 0) || (b.admissions?.length > 0) || (b.facilityCharges?.length > 0) || (b.surgeryPlans?.length > 0) || (b.packages?.length > 0);
             const hasDeptOnlyItems = (b.pharmacyOrders?.length > 0 || b.labReports?.length > 0) && !hasHospitalItems;
             return !hasDeptOnlyItems;
         });
@@ -476,7 +508,7 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTena
                 gender: patient.gender,
                 dob: patient.dob,
             },
-            billing: { appointments, labReports, pharmacyOrders, facilityCharges, admissions, surgeryPlans, paymentTransactions, refundRequests },
+            billing: { appointments, labReports, pharmacyOrders, facilityCharges, admissions, surgeryPlans, packages, paymentTransactions, refundRequests },
             insurancePolicies
         });
 
@@ -526,6 +558,8 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             admissionPayments = {}, // optional map: { [admissionId]: amountToPay } for partial/full IPD settlement
             surgeryPlanIds = [],
             surgeryPayments = {}, // optional map: { [planId]: amountToPay }
+            packageAssignmentIds = [],
+            packagePayments = {}, // optional map: { [assignmentId]: amountToPay }
             paymentMode = 'Cash',
             patientId,
             amount,
@@ -548,7 +582,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             });
         }
 
-        const totalSelectedItems = (appointmentIds?.length || 0) + (facilityChargeIds?.length || 0) + (admissionIds?.length || 0) + (surgeryPlanIds?.length || 0);
+        const totalSelectedItems = (appointmentIds?.length || 0) + (facilityChargeIds?.length || 0) + (admissionIds?.length || 0) + (surgeryPlanIds?.length || 0) + (packageAssignmentIds?.length || 0);
         if (totalSelectedItems === 0) {
             return res.status(400).json({
                 success: false,
@@ -577,7 +611,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             return res.status(400).json({ success: false, message: 'Payment amount must be greater than zero.' });
         }
 
-        const { Appointment, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan } = getModels(req);
+        const { Appointment, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan, PatientPackageAssignment } = getModels(req);
 
         // Security Control (FINDING-05): Cross-tenant BOLA prevention
         const effectiveHospitalId = req.hospitalId || req.user?.hospitalId;
@@ -597,6 +631,10 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             if (surgeryPlanIds.length > 0) {
                 itemsToCheck.push(MasterSurgeryPlan.find({ _id: { $in: surgeryPlanIds } }).select('hospitalId').lean());
                 if (MasterSurgeryPlan !== SurgeryPlan) itemsToCheck.push(SurgeryPlan.find({ _id: { $in: surgeryPlanIds } }).select('hospitalId').lean());
+            }
+            if (packageAssignmentIds.length > 0) {
+                itemsToCheck.push(MasterPatientPackageAssignment.find({ _id: { $in: packageAssignmentIds } }).select('hospitalId').lean());
+                if (MasterPatientPackageAssignment !== PatientPackageAssignment) itemsToCheck.push(PatientPackageAssignment.find({ _id: { $in: packageAssignmentIds } }).select('hospitalId').lean());
             }
             if (facilityChargeIds.length > 0) {
                 itemsToCheck.push(MasterFacilityCharge.find({ _id: { $in: facilityChargeIds } }).select('hospitalId').lean());
@@ -631,7 +669,8 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
                     createdAt: { $gte: recentWindow },
                     'billedItems.admissions': admissionIds,
                     'billedItems.appointments': appointmentIds,
-                    'billedItems.facilityCharges': facilityChargeIds
+                    'billedItems.facilityCharges': facilityChargeIds,
+                    'billedItems.packages': packageAssignmentIds
                 };
             const existingDup = await PaymentTransaction.findOne(dupQuery).lean();
             if (existingDup) {
@@ -647,6 +686,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
         let expectedFacilitiesTotal = 0;
         let expectedAdmissionsTotal = 0;
         let expectedSurgeriesTotal = 0;
+        let expectedPackagesTotal = 0;
 
         if (appointmentIds.length > 0) {
             const appts = await Appointment.find({ _id: { $in: appointmentIds }, ...hospitalFilter }).lean();
@@ -767,7 +807,58 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             }
         }
 
-        const expectedServerTotal = Math.round((expectedAppointmentsTotal + expectedFacilitiesTotal + expectedAdmissionsTotal + expectedSurgeriesTotal) * 100) / 100;
+        // Validate Assigned Package payments (supports full & partial settlement)
+        let packagesToPay = [];
+        const resolvedPackagePayMap = {};
+        if (packageAssignmentIds.length > 0) {
+            packagesToPay = await PatientPackageAssignment.find({
+                _id: { $in: packageAssignmentIds },
+                status: { $ne: 'CANCELLED' },
+                ...hospitalFilter
+            });
+            if (packagesToPay.length === 0 && MasterPatientPackageAssignment !== PatientPackageAssignment) {
+                packagesToPay = await MasterPatientPackageAssignment.find({
+                    _id: { $in: packageAssignmentIds },
+                    status: { $ne: 'CANCELLED' },
+                    ...hospitalFilter
+                });
+            }
+            if (packagesToPay.length === 0) {
+                return res.status(404).json({ success: false, message: 'Selected assigned package bill not found.' });
+            }
+
+            for (const pkg of packagesToPay) {
+                if (pkg.paymentStatus === 'PAID') {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Package "${pkg.packageName}" is already fully paid.`
+                    });
+                }
+                const totalCost = Math.max(0, (Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0));
+                const currentPaid = Math.max(0, Number(pkg.paidAmount) || 0);
+                const remaining = Math.max(0, Math.round((totalCost - currentPaid) * 100) / 100);
+                if (remaining <= 0) {
+                    return res.status(400).json({ success: false, message: `Package "${pkg.packageName}" has zero remaining balance.` });
+                }
+                const pkgKey = String(pkg._id);
+                const requestedPkgPay = packagePayments && packagePayments[pkgKey] !== undefined
+                    ? Number(packagePayments[pkgKey])
+                    : (packageAssignmentIds.length === 1 && appointmentIds.length === 0 && facilityChargeIds.length === 0 && admissionIds.length === 0 && surgeryPlanIds.length === 0
+                        ? totalAmount
+                        : remaining);
+
+                if (!Number.isFinite(requestedPkgPay) || requestedPkgPay <= 0 || requestedPkgPay > remaining + 0.5) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Package payment amount (₹${requestedPkgPay}) must be between ₹1 and remaining balance (₹${remaining}).`
+                    });
+                }
+                resolvedPackagePayMap[pkgKey] = Math.min(remaining, Math.round(requestedPkgPay * 100) / 100);
+                expectedPackagesTotal += resolvedPackagePayMap[pkgKey];
+            }
+        }
+
+        const expectedServerTotal = Math.round((expectedAppointmentsTotal + expectedFacilitiesTotal + expectedAdmissionsTotal + expectedSurgeriesTotal + expectedPackagesTotal) * 100) / 100;
         if (Math.abs(totalAmount - expectedServerTotal) > 1) {
             return res.status(400).json({
                 success: false,
@@ -821,6 +912,23 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             }
         }
 
+        // Persist Assigned Package payments
+        for (const pkg of packagesToPay) {
+            const payAmt = resolvedPackagePayMap[String(pkg._id)];
+            const totalCost = Math.max(0, (Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0));
+            const newPaid = Math.min(totalCost, Math.round(((Number(pkg.paidAmount) || 0) + payAmt) * 100) / 100);
+            const newStatus = (newPaid >= totalCost - 0.01 && totalCost > 0) ? 'PAID' : (newPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID');
+            pkg.paidAmount = newPaid;
+            pkg.paymentStatus = newStatus;
+            await pkg.save();
+            if (MasterPatientPackageAssignment !== PatientPackageAssignment) {
+                await MasterPatientPackageAssignment.updateOne(
+                    { _id: pkg._id },
+                    { $set: { paidAmount: newPaid, paymentStatus: newStatus } }
+                ).catch(() => {});
+            }
+        }
+
         await Promise.all([
             appointmentIds.length > 0 && Appointment.updateMany(
                 { _id: { $in: appointmentIds }, ...hospitalFilter }, { $set: { paymentStatus: 'Paid', paymentMethod: actualPaymentMode, splitPayments, status: 'completed' } }),
@@ -864,6 +972,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             if (facilityChargeIds.length > 0) descParts.push(`${facilityChargeIds.length} Hospital Facility Charge(s)`);
             if (admissionIds.length > 0) descParts.push(`${admissionIds.length} IPD Admission Bill(s)`);
             if (surgeryPlanIds.length > 0) descParts.push(`${surgeryPlanIds.length} OT Surgery Bill(s)`);
+            if (packageAssignmentIds.length > 0) descParts.push(`${packageAssignmentIds.length} Patient Package(s)`);
 
             const description = descParts.length > 0 ? `Payment for: ${descParts.join(', ')}` : 'Hospital Service Payment';
 
@@ -873,19 +982,22 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             if (!finalMode) finalMode = 'Cash';
 
             // Classify payment department & non-appointment refundable portion accurately
-            const nonAppointmentAmount = Math.max(0, Math.round((expectedFacilitiesTotal + expectedAdmissionsTotal + expectedSurgeriesTotal) * 100) / 100);
+            const nonAppointmentAmount = Math.max(0, Math.round((expectedFacilitiesTotal + expectedAdmissionsTotal + expectedSurgeriesTotal + expectedPackagesTotal) * 100) / 100);
             let department = 'HOSPITAL_RECEPTION';
             let sourceCategory = 'HOSPITAL_SERVICES';
 
             if (appointmentIds.length > 0 && nonAppointmentAmount === 0) {
                 department = 'OPD_CONSULTATION';
                 sourceCategory = 'APPOINTMENT';
-            } else if (admissionIds.length > 0 && appointmentIds.length === 0 && facilityChargeIds.length === 0 && surgeryPlanIds.length === 0) {
+            } else if (admissionIds.length > 0 && appointmentIds.length === 0 && facilityChargeIds.length === 0 && surgeryPlanIds.length === 0 && packageAssignmentIds.length === 0) {
                 department = 'IPD';
                 sourceCategory = 'IPD_ADMISSION';
-            } else if (surgeryPlanIds.length > 0 && appointmentIds.length === 0 && admissionIds.length === 0) {
+            } else if (surgeryPlanIds.length > 0 && appointmentIds.length === 0 && admissionIds.length === 0 && packageAssignmentIds.length === 0) {
                 department = 'OT_SURGERY';
                 sourceCategory = 'SURGERY';
+            } else if (packageAssignmentIds.length > 0 && appointmentIds.length === 0 && admissionIds.length === 0 && surgeryPlanIds.length === 0) {
+                department = 'HOSPITAL_RECEPTION';
+                sourceCategory = 'PACKAGE';
             } else if (appointmentIds.length > 0 && nonAppointmentAmount > 0) {
                 department = 'HOSPITAL_RECEPTION';
                 sourceCategory = 'MIXED_WITH_APPOINTMENT';
@@ -916,7 +1028,8 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
                     pharmacyOrders: [],
                     facilityCharges: facilityChargeIds,
                     admissions: admissionIds,
-                    surgeryPlans: surgeryPlanIds
+                    surgeryPlans: surgeryPlanIds,
+                    packages: packageAssignmentIds
                 },
                 addedBy: req.user._id || req.user.userId
             };
@@ -927,6 +1040,19 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
                 try {
                     await MasterPaymentTransaction.create({ ...txnPayload, _id: pt._id });
                 } catch (_) {}
+            }
+            if (packagesToPay.length > 0) {
+                const pkgIdsPaid = packagesToPay.map(p => p._id);
+                await PatientPackageAssignment.updateMany(
+                    { _id: { $in: pkgIdsPaid } },
+                    { $addToSet: { paymentTransactionIds: pt._id } }
+                ).catch(() => {});
+                if (MasterPatientPackageAssignment !== PatientPackageAssignment) {
+                    await MasterPatientPackageAssignment.updateMany(
+                        { _id: { $in: pkgIdsPaid } },
+                        { $addToSet: { paymentTransactionIds: pt._id } }
+                    ).catch(() => {});
+                }
             }
         }
 
@@ -940,7 +1066,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
 // 4. Fetch All Patients with their Billing Metrics (pending + paid dues) — tenant-scoped
 router.get('/patients', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
     try {
-        const { User, Appointment, LabReport, PharmacyOrder, FacilityCharge, Admission } = getModels(req);
+        const { User, Appointment, LabReport, PharmacyOrder, FacilityCharge, Admission, PatientPackageAssignment } = getModels(req);
         
         // Scope patient lookup to the requesting user's hospital
         const hospitalFilter = req.user.hospitalId ? { hospitalId: req.user.hospitalId } : {};
@@ -957,12 +1083,17 @@ router.get('/patients', verifyToken, verifyBillingAccess, requireTenant, async (
         for (const patient of patients) {
             const hFilter = req.user.hospitalId ? { hospitalId: req.user.hospitalId } : {};
             
-            const [appointments, labReports, pharmacyOrders, facilityCharges, admissions] = await Promise.all([
+            const pkgOr = [{ patientId: patient._id }];
+            if (patient.mrn) pkgOr.push({ patientMRN: patient.mrn });
+            if (patient.patientId) pkgOr.push({ patientMRN: patient.patientId });
+
+            const [appointments, labReports, pharmacyOrders, facilityCharges, admissions, patientPackages] = await Promise.all([
                 Appointment.find({ userId: patient._id, ...hFilter }).lean(),
                 LabReport.find({ userId: patient._id, ...hFilter }).lean(),
                 PharmacyOrder.find({ userId: patient._id, ...hFilter }).lean(),
                 FacilityCharge.find({ patientId: patient._id, ...hFilter }).lean(),
                 Admission.find({ patientId: patient._id, ...hFilter }).lean(),
+                PatientPackageAssignment.find({ $or: pkgOr, status: { $ne: 'CANCELLED' }, ...hFilter }).lean(),
             ]);
 
             // Calculate ICU charges dynamically for active/past admissions
@@ -1016,6 +1147,22 @@ router.get('/patients', verifyToken, verifyBillingAccess, requireTenant, async (
                 pendingDues += Math.max(0, admTotal - admPaid);
             });
 
+            let pendingPackagesCount = 0;
+            let pendingPackagesAmount = 0;
+            patientPackages.forEach(pkg => {
+                const pkgTotal = Math.max(0, (Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0));
+                const pkgPaid = pkg.paymentStatus === 'PAID'
+                    ? pkgTotal
+                    : Math.min(pkgTotal, Math.max(0, Number(pkg.paidAmount) || 0));
+                const pkgDue = Math.max(0, pkgTotal - pkgPaid);
+                totalPaid += pkgPaid;
+                pendingDues += pkgDue;
+                if (pkgDue > 0) {
+                    pendingPackagesCount += 1;
+                    pendingPackagesAmount += pkgDue;
+                }
+            });
+
             resolvedPatients.push({
                 _id: patient._id,
                 name: patient.name,
@@ -1027,6 +1174,8 @@ router.get('/patients', verifyToken, verifyBillingAccess, requireTenant, async (
                 dob: patient.dob,
                 pendingDues,
                 totalPaid,
+                pendingPackagesCount,
+                pendingPackagesAmount,
                 billingStatus: pendingDues > 0 ? 'Pending' : 'Settled'
             });
         }

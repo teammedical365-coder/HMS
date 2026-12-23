@@ -202,11 +202,19 @@ const HospitalAdminDashboard = () => {
         const sp = new URLSearchParams(window.location.search);
         return sp.get('tab') || 'overview';
     });
+    const [abdmSubTab, setAbdmSubTab] = useState(() => {
+        const sp = new URLSearchParams(window.location.search);
+        return sp.get('tab') === 'abdm' ? 'readiness' : 'hiu';
+    });
 
     useEffect(() => {
         const sp = new URLSearchParams(location.search);
         const tabParam = sp.get('tab');
-        if (tabParam) setActiveTab(tabParam);
+        if (tabParam) {
+            setActiveTab(tabParam);
+            if (tabParam === 'abdm') setAbdmSubTab('readiness');
+            else if (tabParam === 'abdm-hiu') setAbdmSubTab('hiu');
+        }
     }, [location.search]);
 
     // My Profile state
@@ -1021,8 +1029,6 @@ const HospitalAdminDashboard = () => {
         { id: 'labpricing', label: 'Lab Pricing' },
         { id: 'aiwallet', label: 'AI Intelligence' },
         { id: 'accounts', label: 'Accounts' },
-        ...(canAccessM3HiuSummary(currentUser) ? [{ id: 'abdm-hiu', label: 'ABDM → HIU / Health Information' }] : []),
-        { id: 'abdm', label: 'ABDM Readiness & Scan' },
     ];
 
     const renderAIIntelligenceContent = (isModal = false) => {
@@ -3640,29 +3646,79 @@ const HospitalAdminDashboard = () => {
                     </div>
                 )}
 
-                {activeTab === 'abdm-hiu' && (
-                    <div className="tab-pane" data-testid="hospital-admin-hiu-section" style={{ display: 'grid', gap: '16px' }}>
-                        {canAccessM3HiuSummary(currentUser) ? (
-                            <AbdmHiuDashboard compact={false} portalContext="hospitaladmin" />
-                        ) : (
-                            <div style={{ padding: 20, borderRadius: 12, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontWeight: 600 }}>
-                                You are not authorized to access ABDM M3 HIU Health Information workflows.
-                            </div>
-                        )}
-                    </div>
-                )}
+                {(activeTab === 'abdm-hiu' || activeTab === 'abdm') && (
+                    <div className="tab-pane" data-testid="hospital-admin-abdm-workspace" style={{ display: 'grid', gap: '16px' }}>
+                        <div
+                            style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                background: '#f1f5f9',
+                                border: '1px solid #e2e8f0',
+                                borderRadius: '12px',
+                                padding: '4px',
+                                width: 'fit-content'
+                            }}
+                        >
+                            <button
+                                type="button"
+                                onClick={() => setAbdmSubTab('hiu')}
+                                style={{
+                                    padding: '8px 16px',
+                                    borderRadius: '9px',
+                                    border: 'none',
+                                    cursor: 'pointer',
+                                    fontSize: '0.88rem',
+                                    fontWeight: abdmSubTab === 'hiu' ? 700 : 600,
+                                    background: abdmSubTab === 'hiu' ? '#ffffff' : 'transparent',
+                                    color: abdmSubTab === 'hiu' ? '#0f172a' : '#64748b',
+                                    boxShadow: abdmSubTab === 'hiu' ? '0 1px 4px rgba(15, 23, 42, 0.08)' : 'none'
+                                }}
+                            >
+                                HIU / Health Information
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setAbdmSubTab('readiness')}
+                                style={{
+                                    padding: '8px 16px',
+                                    borderRadius: '9px',
+                                    border: 'none',
+                                    cursor: 'pointer',
+                                    fontSize: '0.88rem',
+                                    fontWeight: abdmSubTab === 'readiness' ? 700 : 600,
+                                    background: abdmSubTab === 'readiness' ? '#ffffff' : 'transparent',
+                                    color: abdmSubTab === 'readiness' ? '#0f172a' : '#64748b',
+                                    boxShadow: abdmSubTab === 'readiness' ? '0 1px 4px rgba(15, 23, 42, 0.08)' : 'none'
+                                }}
+                            >
+                                ABDM Readiness & Scan
+                            </button>
+                        </div>
 
-                {activeTab === 'abdm' && (
-                    <div className="tab-pane" style={{ display: 'grid', gap: '16px' }}>
-                        {canInspectM3Readiness(currentUser) && <AbdmReadinessPanel mode="hospital" />}
-                        {canAccessAbhaForUser(currentUser) && <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />}
-                        {canAccessHipForUser(currentUser) && <AbdmHipDashboard mode="hospital" />}
-                        {!canInspectM3Readiness(currentUser) &&
-                         !canAccessAbhaForUser(currentUser) &&
-                         !canAccessM3HiuSummary(currentUser) &&
-                         !canAccessHipForUser(currentUser) && (
-                            <div className="admin-card" style={{ padding: '24px', textAlign: 'center', color: '#b91c1c' }}>
-                                You are not authorized to access ABDM modules for this facility.
+                        {abdmSubTab === 'hiu' ? (
+                            <div data-testid="hospital-admin-hiu-section" style={{ display: 'grid', gap: '16px' }}>
+                                {canAccessM3HiuSummary(currentUser) ? (
+                                    <AbdmHiuDashboard compact={false} portalContext="hospitaladmin" />
+                                ) : (
+                                    <div style={{ padding: 20, borderRadius: 12, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontWeight: 600 }}>
+                                        You are not authorized to access ABDM M3 HIU Health Information workflows.
+                                    </div>
+                                )}
+                            </div>
+                        ) : (
+                            <div data-testid="hospital-admin-readiness-section" style={{ display: 'grid', gap: '16px' }}>
+                                {canInspectM3Readiness(currentUser) && <AbdmReadinessPanel mode="hospital" />}
+                                {canAccessAbhaForUser(currentUser) && <ScanShareDashboard title="Hospital ABDM Scan & Share & Identity Review" />}
+                                {canAccessHipForUser(currentUser) && <AbdmHipDashboard mode="hospital" />}
+                                {!canInspectM3Readiness(currentUser) &&
+                                 !canAccessAbhaForUser(currentUser) &&
+                                 !canAccessM3HiuSummary(currentUser) &&
+                                 !canAccessHipForUser(currentUser) && (
+                                    <div className="admin-card" style={{ padding: '24px', textAlign: 'center', color: '#b91c1c' }}>
+                                        You are not authorized to access ABDM modules for this facility.
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>

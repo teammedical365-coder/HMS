@@ -78,6 +78,7 @@ async function handleViewFile(req, res) {
       res.setHeader('Cache-Control', 'private, max-age=60');
       res.setHeader('Referrer-Policy', 'no-referrer');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.removeHeader('X-Frame-Options');
       if (fileData.stream && typeof fileData.stream.pipe === 'function') {
         fileData.stream.on('error', (streamErr) => {
           console.error('[Files View] Stream error:', streamErr.message);
@@ -108,6 +109,7 @@ async function handleViewFile(req, res) {
 
     res.setHeader('Cache-Control', 'private, max-age=60');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.removeHeader('X-Frame-Options');
     return res.redirect(302, presignedUrl);
   } catch (err) {
     const status = err?.$metadata?.httpStatusCode;

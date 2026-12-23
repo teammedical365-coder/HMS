@@ -287,7 +287,7 @@ const isDepartmentSeparatedTxn = (p) => {
     if (!p) return false;
     if (['PHARMACY', 'LABORATORY'].includes(p.department) || ['PHARMACY', 'LABORATORY'].includes(p.sourceCategory)) return true;
     const bi = p.billedItems || {};
-    const hasHosp = (bi.appointments?.length > 0) || (bi.admissions?.length > 0) || (bi.facilityCharges?.length > 0) || (bi.surgeryPlans?.length > 0);
+    const hasHosp = (bi.appointments?.length > 0) || (bi.admissions?.length > 0) || (bi.facilityCharges?.length > 0) || (bi.surgeryPlans?.length > 0) || (bi.packages?.length > 0);
     const hasOther = (bi.pharmacyOrders?.length > 0) || (bi.labReports?.length > 0);
     return hasOther && !hasHosp;
 };
@@ -299,6 +299,10 @@ const inspectPaidTotal = (b) => {
     b.facilityCharges?.filter(f => f.paymentStatus && f.paymentStatus.toLowerCase() === 'paid').forEach(f => t += (Number(f.totalAmount) || 0));
     b.admissions?.forEach(a => t += ((a.paymentStatus && a.paymentStatus.toLowerCase() === 'paid') ? (Number(a.totalAmount) || 0) : (Number(a.paidAmount) || 0)));
     b.surgeryPlans?.forEach(s => t += (Number(s.paidAmount) || (s.paymentStatus === 'PAID' ? Number(s.surgeryCost) : 0) || 0));
+    b.packages?.forEach(pkg => {
+        const total = Math.max(0, (Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0));
+        t += (pkg.paymentStatus === 'PAID' ? total : Math.min(total, Math.max(0, Number(pkg.paidAmount) || 0)));
+    });
 
     let historyPaid = 0;
     b.paymentTransactions?.filter(p => {
@@ -317,6 +321,7 @@ const inspectGrandTotal = (b) => {
     b.facilityCharges?.forEach(f => t += (Number(f.totalAmount) || 0));
     b.admissions?.forEach(a => t += (Number(a.totalAmount) || 0));
     b.surgeryPlans?.forEach(s => t += (Number(s.surgeryCost) || 0));
+    b.packages?.forEach(pkg => t += Math.max(0, (Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0)));
     const paid = inspectPaidTotal(b);
     return Math.max(t, paid);
 };
@@ -339,8 +344,9 @@ const PatientBillingProfile = () => {
     const [patient, setPatient] = useState(null);
     const [billing, setBilling] = useState(null);
     const [insurancePolicies, setInsurancePolicies] = useState([]);
-    const [selected, setSelected] = useState({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [] });
+    const [selected, setSelected] = useState({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [], packages: [] });
     const [admissionPayAmounts, setAdmissionPayAmounts] = useState({});
+    const [packagePayAmounts, setPackagePayAmounts] = useState({});
     const [wristbandModal, setWristbandModal] = useState({ open: false, admissionId: null, admission: null });
 
     // Hospital-wide payment history state & date range filters
@@ -891,6 +897,8 @@ const PatientBillingProfile = () => {
     const [dischargingId, setDischargingId] = useState(null);
     const [suggestions, setSuggestions] = useState([]);
     const [showSuggestions, setShowSuggestions] = useState(false);
+    const [pendingBillingPatients, setPendingBillingPatients] = useState([]);
+    const [pendingPatientsLoading, setPendingPatientsLoading] = useState(false);
     const [upiOptions, setUpiOptions] = useState([]);
     
     // Refund action states & handlers for Hospital Admin, Accountant & Reception
@@ -912,7 +920,7 @@ const PatientBillingProfile = () => {
             return Math.max(0, Number(t.nonAppointmentAmount) || 0);
         }
         const bi = t.billedItems || {};
-        const hasHospitalNonAppt = (bi.admissions?.length > 0) || (bi.facilityCharges?.length > 0) || (bi.surgeryPlans?.length > 0);
+        const hasHospitalNonAppt = (bi.admissions?.length > 0) || (bi.facilityCharges?.length > 0) || (bi.surgeryPlans?.length > 0) || (bi.packages?.length > 0);
         if ((bi.appointments?.length > 0) && !hasHospitalNonAppt) return 0;
         if (((bi.pharmacyOrders?.length > 0) || (bi.labReports?.length > 0)) && !hasHospitalNonAppt) return 0;
         const desc = String(t.description || '').toLowerCase();
@@ -1635,6 +1643,23 @@ const PatientBillingProfile = () => {
     }, [activeTab]);
 
     useEffect(() => {
+        if (activeTab !== 'patient' || isHospitalAdmin || patient) return;
+        let cancelled = false;
+        setPendingPatientsLoading(true);
+        billingAPI.getAllPatients()
+            .then((res) => {
+                if (cancelled || !res?.success) return;
+                const list = (res.patients || []).filter((p) => (Number(p.pendingDues) || 0) > 0);
+                setPendingBillingPatients(list);
+            })
+            .catch(() => {})
+            .finally(() => {
+                if (!cancelled) setPendingPatientsLoading(false);
+            });
+        return () => { cancelled = true; };
+    }, [activeTab, isHospitalAdmin, patient]);
+
+    useEffect(() => {
         const fetchUpiOptions = async () => {
             try {
                 // Try department-specific UPI for Billing first
@@ -1692,8 +1717,9 @@ const PatientBillingProfile = () => {
         setBilling(null);
         setInsurancePolicies([]);
 
-        setSelected({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [] });
+        setSelected({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [], packages: [] });
         setAdmissionPayAmounts({});
+        setPackagePayAmounts({});
         setSuccessMsg('');
         try {
             const res = await billingAPI.getPatientBills(identifier);
@@ -1793,9 +1819,49 @@ const PatientBillingProfile = () => {
         setAdmissionPayAmounts(prev => ({ ...prev, [adm._id]: String(clamped) }));
     };
 
+    const getPackageTotal = (pkg) => {
+        if (!pkg) return 0;
+        return Math.max(0, Math.round(((Number(pkg.effectivePrice) || 0) + (Number(pkg.totalExtraCharges) || 0)) * 100) / 100);
+    };
+
+    const getPackagePaid = (pkg) => {
+        if (!pkg) return 0;
+        const total = getPackageTotal(pkg);
+        if (isPaid(pkg.paymentStatus)) return total;
+        return Math.min(total, Math.max(0, Number(pkg.paidAmount) || 0));
+    };
+
+    const getPackageDue = (pkg) => {
+        if (!pkg) return 0;
+        return Math.max(0, Math.round((getPackageTotal(pkg) - getPackagePaid(pkg)) * 100) / 100);
+    };
+
+    const getSelectedPackagePay = (pkg) => {
+        const due = getPackageDue(pkg);
+        if (due <= 0) return 0;
+        const raw = packagePayAmounts[pkg._id];
+        if (raw === undefined) return due;
+        if (raw === '') return 0;
+        const parsed = Math.round((Number(raw) || 0) * 100) / 100;
+        return Math.max(0, Math.min(due, parsed));
+    };
+
+    const handlePackageAmountChange = (pkg, rawVal) => {
+        const due = getPackageDue(pkg);
+        if (rawVal === '') {
+            setPackagePayAmounts(prev => ({ ...prev, [pkg._id]: '' }));
+            return;
+        }
+        const num = Number(rawVal);
+        if (Number.isNaN(num) || num < 0) return;
+        const clamped = num > due ? due : num;
+        setPackagePayAmounts(prev => ({ ...prev, [pkg._id]: String(clamped) }));
+    };
+
     const toggle = (category, id) => {
         setSelected(prev => {
-            const exists = prev[category].includes(id);
+            const list = prev[category] || [];
+            const exists = list.includes(id);
             if (category === 'admissions') {
                 const targetAdm = billing?.admissions?.find(a => String(a._id) === String(id));
                 const due = getAdmissionDue(targetAdm);
@@ -1806,11 +1872,21 @@ const PatientBillingProfile = () => {
                     return next;
                 });
             }
+            if (category === 'packages') {
+                const targetPkg = billing?.packages?.find(p => String(p._id) === String(id));
+                const due = getPackageDue(targetPkg);
+                setPackagePayAmounts(curr => {
+                    const next = { ...curr };
+                    if (exists) delete next[id];
+                    else next[id] = String(due);
+                    return next;
+                });
+            }
             return {
                 ...prev,
                 [category]: exists
-                    ? prev[category].filter(x => x !== id)
-                    : [...prev[category], id]
+                    ? list.filter(x => x !== id)
+                    : [...list, id]
             };
         });
     };
@@ -1818,6 +1894,7 @@ const PatientBillingProfile = () => {
     const toggleAll = (category, items) => {
         const pendingItems = items.filter(x => {
             if (category === 'admissions') return getAdmissionDue(x) > 0;
+            if (category === 'packages') return getPackageDue(x) > 0;
             return x.paymentStatus !== 'Paid' && x.paymentStatus !== 'PAID';
         });
         const pendingIds = pendingItems.map(x => x._id);
@@ -1833,6 +1910,16 @@ const PatientBillingProfile = () => {
                     return next;
                 });
             }
+            if (category === 'packages') {
+                setPackagePayAmounts(curr => {
+                    if (allSelected) return {};
+                    const next = { ...curr };
+                    pendingItems.forEach(p => {
+                        next[p._id] = String(getPackageDue(p));
+                    });
+                    return next;
+                });
+            }
             return { ...prev, [category]: allSelected ? [] : pendingIds };
         });
     };
@@ -1843,6 +1930,7 @@ const PatientBillingProfile = () => {
         billing.appointments?.filter(a => selected.appointments?.includes(a._id)).forEach(a => total += (Number(a.amount) || 0));
         billing.facilityCharges?.filter(f => selected.facilityCharges?.includes(f._id)).forEach(f => total += (Number(f.totalAmount) || 0));
         billing.admissions?.filter(a => selected.admissions?.includes(a._id)).forEach(a => total += getSelectedAdmissionPay(a));
+        billing.packages?.filter(p => selected.packages?.includes(p._id)).forEach(p => total += getSelectedPackagePay(p));
         billing.surgeryPlans?.filter(s => selected.surgeryPlans?.includes(s._id)).forEach(s => {
             const cost = Number(s.surgeryCost) || 0;
             const paid = Number(s.paidAmount) || 0;
@@ -1882,6 +1970,7 @@ const PatientBillingProfile = () => {
         billing.appointments?.filter(a => !isPaid(a.paymentStatus)).forEach(a => total += (Number(a.amount) || 0));
         billing.facilityCharges?.filter(f => !isPaid(f.paymentStatus)).forEach(f => total += (Number(f.totalAmount) || 0));
         billing.admissions?.forEach(a => total += getAdmissionDue(a));
+        billing.packages?.forEach(p => total += getPackageDue(p));
         billing.surgeryPlans?.filter(s => s.paymentStatus !== 'PAID').forEach(s => {
             const cost = Number(s.surgeryCost) || 0;
             const paid = Number(s.paidAmount) || 0;
@@ -1892,11 +1981,12 @@ const PatientBillingProfile = () => {
     const totalPaidBill = () => {
         if (!billing) return 0;
         
-        // Sum strictly hospital-owned modules (Appointments, IPD Admissions, Facility Charges, OT Surgeries)
+        // Sum strictly hospital-owned modules (Appointments, IPD Admissions, Facility Charges, Packages, OT Surgeries)
         let modulePaid = 0;
         billing.appointments?.filter(a => isPaid(a.paymentStatus) || a.isPaid).forEach(a => modulePaid += (Number(a.amount) || 0));
         billing.facilityCharges?.filter(f => isPaid(f.paymentStatus)).forEach(f => modulePaid += (Number(f.totalAmount) || 0));
         billing.admissions?.forEach(a => modulePaid += getAdmissionPaid(a));
+        billing.packages?.forEach(p => modulePaid += getPackagePaid(p));
         billing.surgeryPlans?.forEach(s => modulePaid += (Number(s.paidAmount) || (s.paymentStatus === 'PAID' ? Number(s.surgeryCost) : 0) || 0));
 
         // Sum hospital-owned payment history
@@ -1916,6 +2006,7 @@ const PatientBillingProfile = () => {
         billing.appointments?.forEach(a => total += (Number(a.amount) || 0));
         billing.facilityCharges?.forEach(f => total += (Number(f.totalAmount) || 0));
         billing.admissions?.forEach(a => total += (Number(a.totalAmount) || 0));
+        billing.packages?.forEach(p => total += getPackageTotal(p));
         billing.surgeryPlans?.forEach(s => total += (Number(s.surgeryCost) || 0));
 
         const paid = totalPaidBill();
@@ -1991,6 +2082,18 @@ const PatientBillingProfile = () => {
             admissionPayments[admId] = payAmt;
         }
 
+        const packagePayments = {};
+        for (const pkgId of (selected.packages || [])) {
+            const pkgObj = billing?.packages?.find(p => String(p._id) === String(pkgId));
+            const payAmt = getSelectedPackagePay(pkgObj);
+            const dueAmt = getPackageDue(pkgObj);
+            if (payAmt <= 0 || payAmt > dueAmt) {
+                toast.error(`Please enter a valid payment amount between ₹1 and ${fmt(dueAmt)} for the selected package.`);
+                return;
+            }
+            packagePayments[pkgId] = payAmt;
+        }
+
         setPaying(true);
         try {
             const activeMode = splitPayments.length > 1 ? 'Mixed' : (splitPayments[0]?.method || paymentMode || 'Cash');
@@ -2000,6 +2103,8 @@ const PatientBillingProfile = () => {
                 admissionIds: selected.admissions,
                 admissionPayments,
                 surgeryPlanIds: selected.surgeryPlans,
+                packageAssignmentIds: selected.packages,
+                packagePayments,
                 splitPayments,
                 paymentMode: activeMode,
                 patientId: patient?._id,
@@ -2014,8 +2119,9 @@ const PatientBillingProfile = () => {
                 const res = await billingAPI.getPatientBills(refreshId);
                 if (res.success) setBilling(res.billing);
             }
-            setSelected({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [] });
+            setSelected({ appointments: [], labReports: [], pharmacyOrders: [], facilityCharges: [], admissions: [], surgeryPlans: [], packages: [] });
             setAdmissionPayAmounts({});
+            setPackagePayAmounts({});
         } catch (err) {
             toast.error(err.response?.data?.message || 'Payment failed');
         } finally {
@@ -2230,6 +2336,71 @@ const PatientBillingProfile = () => {
 
             {activeTab === 'patient' && (
                 <div className="billing-patient-view-wrap" style={{ padding: isHospitalAdmin ? '0' : '0 24px 30px 24px' }}>
+                    {!isHospitalAdmin && (
+                        <div style={{ marginBottom: '18px', position: 'relative', maxWidth: '640px' }} className="no-print">
+                            <form onSubmit={handleSearch} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                <div style={{ position: 'relative', flex: 1 }}>
+                                    <FaSearch style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8', fontSize: '13px' }} />
+                                    <input
+                                        type="text"
+                                        placeholder="Search patient by name, MRN, or phone number..."
+                                        value={searchQuery}
+                                        onChange={(e) => handleQueryChange(e.target.value)}
+                                        style={{
+                                            width: '100%',
+                                            padding: '10px 14px 10px 36px',
+                                            borderRadius: '10px',
+                                            border: '1.5px solid #cbd5e1',
+                                            fontSize: '0.9rem',
+                                            background: '#ffffff',
+                                            color: '#0f172a',
+                                            outline: 'none'
+                                        }}
+                                    />
+                                    {showSuggestions && suggestions.length > 0 && (
+                                        <div style={{ position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0, background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', boxShadow: '0 12px 24px rgba(15, 23, 42, 0.14)', zIndex: 80, maxHeight: '240px', overflowY: 'auto' }}>
+                                            {suggestions.map((sug) => (
+                                                <button
+                                                    key={sug._id}
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSearchQuery(sug.name || sug.mrn || sug.patientId || '');
+                                                        setShowSuggestions(false);
+                                                        loadPatientBilling(sug.mrn || sug.patientId || sug._id);
+                                                    }}
+                                                    style={{ width: '100%', textAlign: 'left', padding: '10px 14px', border: 'none', borderBottom: '1px solid #f1f5f9', background: '#ffffff', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                                                >
+                                                    <div>
+                                                        <div style={{ fontWeight: 700, color: '#0f172a', fontSize: '0.88rem' }}>{sug.name}</div>
+                                                        <div style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                                            MRN: {sug.mrn || sug.patientId || '—'} • {sug.phone || '—'}
+                                                        </div>
+                                                    </div>
+                                                    <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#0d9488' }}>Load Billing →</span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                                <button
+                                    type="submit"
+                                    style={{
+                                        padding: '10px 18px',
+                                        borderRadius: '10px',
+                                        border: 'none',
+                                        background: '#0d9488',
+                                        color: '#ffffff',
+                                        fontWeight: 700,
+                                        fontSize: '0.88rem',
+                                        cursor: 'pointer',
+                                        whiteSpace: 'nowrap'
+                                    }}
+                                >
+                                    Search Patient
+                                </button>
+                            </form>
+                        </div>
+                    )}
                     {loading && (
                         <div style={{ textAlign: 'center', padding: '60px 20px', background: '#ffffff', borderRadius: '14px', border: '1px solid #e2e8f0', boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.05)', marginBottom: '24px' }}>
                             <FaSyncAlt size={26} className="spin" style={{ color: '#0f766e', marginBottom: '12px' }} />
@@ -3023,6 +3194,166 @@ const PatientBillingProfile = () => {
                         </div>
                     )}
 
+                    {/* Assigned Patient Packages */}
+                    {(isHospitalAdmin ? (billing.packages || []).some(p => getPackageDue(p) > 0) : (billing.packages && billing.packages.length > 0)) && (
+                        <div className="billing-section" style={{ borderLeft: '4px solid #0d9488' }}>
+                            <div className="section-header">
+                                <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    <span>📦</span> Assigned Healthcare Packages {isHospitalAdmin
+                                        ? `(${(billing.packages || []).filter(p => getPackageDue(p) > 0).length} pending)`
+                                        : `(${getSectionBadge(billing.packages)})`}
+                                </h3>
+                                {!isHospitalAdmin && (billing.packages || []).some(p => getPackageDue(p) > 0) && (
+                                    <button className="btn-select-all" onClick={() => toggleAll('packages', billing.packages)}>
+                                        {(billing.packages || []).filter(p => getPackageDue(p) > 0).every(p => (selected.packages || []).includes(p._id))
+                                            ? 'Deselect All Packages'
+                                            : 'Select All Packages'}
+                                    </button>
+                                )}
+                            </div>
+                            <div className="billing-table-responsive">
+                                <table className="billing-table">
+                                    <thead>
+                                        <tr>
+                                            {!isHospitalAdmin && <th></th>}
+                                            <th>Assigned / Expiry</th>
+                                            <th>Package &amp; Included Services</th>
+                                            <th>Category / Validity</th>
+                                            <th style={{ textAlign: 'center' }}>Status</th>
+                                            <th style={{ textAlign: 'right' }}>Amount / Balance</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {(isHospitalAdmin ? (billing.packages || []).filter(p => getPackageDue(p) > 0) : (billing.packages || [])).map(pkg => {
+                                            const pkgTotal = getPackageTotal(pkg);
+                                            const pkgPaid = getPackagePaid(pkg);
+                                            const pkgDue = getPackageDue(pkg);
+                                            const isFullyPaid = pkgDue <= 0 && pkgTotal > 0;
+                                            const isSel = (selected.packages || []).includes(pkg._id);
+                                            const pkgStatusLabel = isFullyPaid ? 'Paid' : (pkgPaid > 0 ? 'Partial' : 'Pending');
+
+                                            return (
+                                                <React.Fragment key={pkg._id}>
+                                                    <tr className={!isHospitalAdmin && isSel ? 'selected-row' : ''}>
+                                                        {!isHospitalAdmin && (
+                                                            <td>
+                                                                {isFullyPaid ? (
+                                                                    <span className="paid-icon-check">✓</span>
+                                                                ) : (
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        checked={isSel}
+                                                                        onChange={() => toggle('packages', pkg._id)}
+                                                                    />
+                                                                )}
+                                                            </td>
+                                                        )}
+                                                        <td>
+                                                            <div style={{ fontWeight: 600, color: '#1e293b', fontSize: '0.86rem' }}>
+                                                                {pkg.assignedDate ? new Date(pkg.assignedDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                                                            </div>
+                                                            <div style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                                                Exp: {pkg.expiryDate ? new Date(pkg.expiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                                                            </div>
+                                                        </td>
+                                                        <td>
+                                                            <strong style={{ color: '#0f172a' }}>{pkg.packageName}</strong>
+                                                            {pkg.packageCode && (
+                                                                <span style={{ marginLeft: '6px', fontSize: '0.72rem', background: '#eff6ff', color: '#1d4ed8', padding: '1px 6px', borderRadius: '4px', fontWeight: 700 }}>
+                                                                    {pkg.packageCode}
+                                                                </span>
+                                                            )}
+                                                            <div style={{ fontSize: '0.8rem', color: '#64748b', marginTop: '3px' }}>
+                                                                {(pkg.snapshotServices || []).slice(0, 4).map(s => s.serviceName).join(', ')}
+                                                                {(pkg.snapshotServices?.length || 0) > 4 ? ` +${pkg.snapshotServices.length - 4} more` : ''}
+                                                            </div>
+                                                        </td>
+                                                        <td>
+                                                            <div style={{ fontSize: '0.84rem', fontWeight: 600, color: '#0d9488' }}>{pkg.packageCategory || 'General'}</div>
+                                                            <div style={{ fontSize: '0.76rem', color: '#64748b' }}>{pkg.validityDays || 365} days</div>
+                                                        </td>
+                                                        <td style={{ textAlign: 'center' }}>
+                                                            <span style={{
+                                                                display: 'inline-flex',
+                                                                alignItems: 'center',
+                                                                justifyContent: 'center',
+                                                                padding: '4px 12px',
+                                                                borderRadius: '20px',
+                                                                fontSize: '0.78rem',
+                                                                fontWeight: 600,
+                                                                background: isFullyPaid ? '#dcfce7' : (pkgPaid > 0 ? '#fef3c7' : '#fee2e2'),
+                                                                color: isFullyPaid ? '#15803d' : (pkgPaid > 0 ? '#b45309' : '#dc2626'),
+                                                                border: `1px solid ${isFullyPaid ? '#bbf7d0' : (pkgPaid > 0 ? '#fde68a' : '#fecaca')}`
+                                                            }}>
+                                                                {pkgStatusLabel}
+                                                            </span>
+                                                        </td>
+                                                        <td className="amount-cell" style={{ textAlign: 'right' }}>
+                                                            <div style={{ fontWeight: 700, color: '#0f172a' }}>{fmt(pkgTotal)}</div>
+                                                            {pkgPaid > 0 && pkgDue > 0 && (
+                                                                <div style={{ fontSize: '0.75rem', color: '#16a34a' }}>
+                                                                    Paid: {fmt(pkgPaid)} • Due: {fmt(pkgDue)}
+                                                                </div>
+                                                            )}
+                                                        </td>
+                                                    </tr>
+                                                    {!isHospitalAdmin && isSel && pkgDue > 0 && (
+                                                        <tr className="selected-row">
+                                                            <td colSpan={6} style={{ padding: '10px 14px', background: '#f0fdfa' }}>
+                                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                                                        <label style={{ fontSize: '0.84rem', fontWeight: 700, color: '#0f172a' }}>
+                                                                            Collect Package Fee (₹):
+                                                                        </label>
+                                                                        <input
+                                                                            type="number"
+                                                                            min="1"
+                                                                            max={pkgDue}
+                                                                            step="any"
+                                                                            value={packagePayAmounts[pkg._id] ?? String(pkgDue)}
+                                                                            onChange={(e) => handlePackageAmountChange(pkg, e.target.value)}
+                                                                            placeholder={`Max ${pkgDue}`}
+                                                                            style={{
+                                                                                width: '150px',
+                                                                                padding: '6px 10px',
+                                                                                borderRadius: '6px',
+                                                                                border: '1.5px solid #0d9488',
+                                                                                fontWeight: 800,
+                                                                                fontSize: '0.9rem',
+                                                                                color: '#0f172a',
+                                                                                outline: 'none'
+                                                                            }}
+                                                                        />
+                                                                    </div>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handlePackageAmountChange(pkg, String(pkgDue))}
+                                                                        style={{
+                                                                            padding: '5px 10px',
+                                                                            borderRadius: '6px',
+                                                                            border: '1px solid #0d9488',
+                                                                            background: '#ccfbf1',
+                                                                            color: '#0f766e',
+                                                                            fontSize: '0.78rem',
+                                                                            fontWeight: 700,
+                                                                            cursor: 'pointer'
+                                                                        }}
+                                                                    >
+                                                                        Pay Full Balance ({fmt(pkgDue)})
+                                                                    </button>
+                                                                </div>
+                                                            </td>
+                                                        </tr>
+                                                    )}
+                                                </React.Fragment>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
                     {/* Department Billing Separation Notice (Pharmacy & Laboratory collect their own bills) */}
                     {((billing.pharmacyOrders && billing.pharmacyOrders.length > 0) || (billing.labReports && billing.labReports.length > 0)) && (
                         <div style={{ margin: '12px 0 18px 0', padding: '12px 16px', background: '#f8fafc', border: '1px solid #cbd5e1', borderLeft: '4px solid #0284c7', borderRadius: '10px', fontSize: '0.84rem', color: '#334155', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
@@ -3037,6 +3368,7 @@ const PatientBillingProfile = () => {
                     {!isHospitalAdmin && (!billing.appointments || billing.appointments.length === 0) &&
                         (!billing.facilityCharges || billing.facilityCharges.length === 0) &&
                         (!billing.surgeryPlans || billing.surgeryPlans.length === 0) &&
+                        (!billing.packages || billing.packages.length === 0) &&
                         activeAdmissions.length === 0 && pastAdmissions.length === 0 && (
                             <div className="no-bills">No hospital billing items found for this patient.</div>
                         )}
@@ -3145,6 +3477,7 @@ const PatientBillingProfile = () => {
                                                                 {pt.billedItems.pharmacyOrders?.length > 0 && <span style={{ fontSize: '10px', background: '#dcfce7', color: '#16a34a', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold' }}>Medicine</span>}
                                                                 {pt.billedItems.facilityCharges?.length > 0 && <span style={{ fontSize: '10px', background: '#fef3c7', color: '#d97706', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold' }}>Facility</span>}
                                                                 {pt.billedItems.admissions?.length > 0 && <span style={{ fontSize: '10px', background: '#fee2e2', color: '#dc2626', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold' }}>ICU/Admission</span>}
+                                                                {pt.billedItems.packages?.length > 0 && <span style={{ fontSize: '10px', background: '#ccfbf1', color: '#0f766e', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold' }}>Package</span>}
                                                             </div>
                                                         )}
                                                     </div>
@@ -3461,10 +3794,64 @@ const PatientBillingProfile = () => {
             )}
 
                     {!patient && !loading && !error && (
-                        <div className="billing-empty-prompt" style={{ margin: '30px 0' }}>
-                            <div className="empty-prompt-icon">💳</div>
-                            <h3>No Patient Selected</h3>
-                            <p>Please select a patient from the <button type="button" onClick={() => setActiveTab('history')} style={{ background: 'none', border: 'none', color: '#0f766e', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}>Payment History</button> register to view and settle billing.</p>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px', margin: '16px 0' }}>
+                            {!isHospitalAdmin && (pendingPatientsLoading || pendingBillingPatients.length > 0) && (
+                                <div className="billing-section" style={{ borderLeft: '4px solid #0d9488', margin: 0 }}>
+                                    <div className="section-header">
+                                        <h3>Pending Hospital &amp; Package Dues ({pendingBillingPatients.length})</h3>
+                                    </div>
+                                    {pendingPatientsLoading ? (
+                                        <p style={{ color: '#64748b', fontSize: '0.88rem', margin: 0 }}>Loading pending patient bills &amp; assigned packages...</p>
+                                    ) : (
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
+                                            {pendingBillingPatients.slice(0, 12).map((p) => (
+                                                <button
+                                                    key={p._id}
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSearchQuery(p.name || p.mrn || p.patientId || '');
+                                                        loadPatientBilling(p.mrn || p.patientId || p._id);
+                                                    }}
+                                                    style={{
+                                                        textAlign: 'left',
+                                                        padding: '12px 14px',
+                                                        borderRadius: '10px',
+                                                        border: '1.5px solid #e2e8f0',
+                                                        background: '#ffffff',
+                                                        cursor: 'pointer',
+                                                        display: 'flex',
+                                                        justifyContent: 'space-between',
+                                                        alignItems: 'center',
+                                                        gap: '10px'
+                                                    }}
+                                                >
+                                                    <div style={{ minWidth: 0 }}>
+                                                        <div style={{ fontWeight: 700, color: '#0f172a', fontSize: '0.9rem' }}>{p.name}</div>
+                                                        <div style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                                            {p.mrn || p.patientId || '—'} • {p.phone || '—'}
+                                                        </div>
+                                                        {(p.pendingPackagesCount || 0) > 0 && (
+                                                            <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#0d9488', marginTop: '3px' }}>
+                                                                📦 {p.pendingPackagesCount} Package ({fmt(p.pendingPackagesAmount)})
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                                                        <div style={{ fontWeight: 800, color: '#dc2626', fontSize: '0.92rem' }}>{fmt(p.pendingDues)}</div>
+                                                        <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#0284c7' }}>Collect →</div>
+                                                    </div>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            <div className="billing-empty-prompt" style={{ margin: 0 }}>
+                                <div className="empty-prompt-icon">💳</div>
+                                <h3>No Patient Selected</h3>
+                                <p>Search a patient above or select one from the pending list or <button type="button" onClick={() => setActiveTab('history')} style={{ background: 'none', border: 'none', color: '#0f766e', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}>Payment History</button> register to view and settle billing.</p>
+                            </div>
                         </div>
                     )}
                 </div>

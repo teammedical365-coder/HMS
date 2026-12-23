@@ -315,7 +315,8 @@ const paymentTransactionSchema = new mongoose.Schema({
         pharmacyOrders: [{ type: mongoose.Schema.Types.ObjectId, ref: 'PharmacyOrder' }],
         facilityCharges: [{ type: mongoose.Schema.Types.ObjectId, ref: 'FacilityCharge' }],
         admissions: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Admission' }],
-        surgeryPlans: [{ type: mongoose.Schema.Types.ObjectId, ref: 'SurgeryPlan' }]
+        surgeryPlans: [{ type: mongoose.Schema.Types.ObjectId, ref: 'SurgeryPlan' }],
+        packages: [{ type: mongoose.Schema.Types.ObjectId, ref: 'PatientPackageAssignment' }]
     },
     addedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
 }, { timestamps: true });

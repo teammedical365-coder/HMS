@@ -305,6 +305,18 @@
     color: #dc2626;
 }
 
+.lbd-badge-refunded {
+    background: #fef2f2;
+    color: #b91c1c;
+    border: 1px solid #fecaca;
+}
+
+.lbd-badge-partially-refunded {
+    background: #fff1f2;
+    color: #be123c;
+    border: 1px solid #fecdd3;
+}
+
 .lbd-badge-method {
     background: #eff6ff;
     color: #1d4ed8;
