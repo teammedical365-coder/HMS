@@ -6,6 +6,7 @@ import {
     FiPlus, FiTrash2, FiEdit2, FiSearch, FiX,
     FiRefreshCw, FiTool, FiPower, FiArrowLeft, FiCheckCircle
 } from 'react-icons/fi';
+import './HospitalAdminDashboard.css';
 
 const OT_ROOM_TYPES = [
     'General OT',
