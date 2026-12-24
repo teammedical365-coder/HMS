@@ -100,9 +100,10 @@ router.get('/', async (req, res) => {
             query.services = serviceId;
         }
 
-        // If department filter is provided
-        if (department) {
-            query.departments = department;
+        // If department filter is provided (case-insensitive trimmed match)
+        if (department && String(department).trim()) {
+            const escapedDept = String(department).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            query.departments = { $regex: new RegExp(`^\\s*${escapedDept}\\s*$`, 'i') };
         }
 
         let hospitalIdFilter = req.query.hospitalId || null;
@@ -120,6 +121,11 @@ router.get('/', async (req, res) => {
             } catch (err) {
                 // Ignore gracefully for public guests
             }
+        }
+
+        // Fall back to middleware-resolved custom domain / subdomain tenant if still unset
+        if (!hospitalIdFilter && req.tenant?._id) {
+            hospitalIdFilter = req.tenant._id;
         }
 
         // Apply absolute hospital isolation filter if requested or inferred

@@ -196,9 +196,48 @@ router.get('/', verifyCentralAdmin, async (req, res) => {
 // ==========================================
 router.get('/resolve/:slug', async (req, res) => {
     try {
+        const rawParam = decodeURIComponent(String(req.params.slug || '')).trim();
+        let cleanIdentifier = rawParam
+            .replace(/^https?:\/\//i, '')
+            .split('/')[0]
+            .split('?')[0]
+            .split(':')[0]
+            .trim()
+            .toLowerCase();
+
+        // Fallback to Origin / Referer host if caller passed empty/'null'/'undefined'
+        if (!cleanIdentifier || cleanIdentifier === 'null' || cleanIdentifier === 'undefined') {
+            const originOrRef = req.get('origin') || req.get('referer') || '';
+            if (originOrRef) {
+                try {
+                    cleanIdentifier = new URL(originOrRef).hostname.toLowerCase();
+                } catch { /* ignore malformed header */ }
+            }
+        }
+
+        if (!cleanIdentifier || cleanIdentifier === 'null' || cleanIdentifier === 'undefined') {
+            return res.status(400).json({ success: false, message: 'Hospital identifier or domain is required.' });
+        }
+
+        const BASE_DOMAIN = (process.env.BASE_DOMAIN || 'medical365.in').toLowerCase();
+        const withoutWww = cleanIdentifier.replace(/^www\./, '');
+        const candidates = new Set([cleanIdentifier, withoutWww, `www.${withoutWww}`]);
+        if (withoutWww.endsWith(`.${BASE_DOMAIN}`)) {
+            candidates.add(withoutWww.slice(0, -(`.${BASE_DOMAIN}`.length)));
+        } else if (withoutWww.endsWith('.localhost')) {
+            candidates.add(withoutWww.slice(0, -'.localhost'.length));
+        }
+
+        const candidateList = Array.from(candidates).filter(Boolean);
         const hospital = await Hospital.findOne(
-            { slug: req.params.slug.toLowerCase(), isActive: true },
-            'name slug city logo departments departmentFees appointmentMode facilities isActive _id'
+            {
+                $or: [
+                    { slug: { $in: candidateList } },
+                    { customDomain: { $in: candidateList } }
+                ],
+                isActive: true
+            },
+            'name slug customDomain city logo departments departmentFees departmentValidity appointmentMode facilities isActive _id'
         );
         if (!hospital) {
             return res.status(404).json({ success: false, message: 'Hospital not found. Check the URL and try again.' });
@@ -722,8 +761,9 @@ router.get('/my-hospital', verifyToken, async (req, res) => {
             return res.json({ success: true, hospital: null, message: 'Central admin manages all hospitals' });
         }
 
-        const hospital = req.user.hospitalId
-            ? await Hospital.findById(req.user.hospitalId)
+        const hospitalId = req.user.hospitalId?._id || req.user.hospitalId || null;
+        const hospital = hospitalId
+            ? await Hospital.findById(hospitalId)
             : null;
 
         if (!hospital) return res.status(404).json({ success: false, message: 'Hospital not found' });

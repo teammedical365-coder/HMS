@@ -166,12 +166,16 @@ const CustomSelect = ({
         const nonPlaceholder = items.filter(item => {
             const hasValidValue = item.value !== '' && item.value !== undefined && item.value !== null;
             if (hasValidValue) return true;
-            const lbl = String(item.label || '').trim().toLowerCase();
+            const lbl = typeof item.label === 'string'
+                ? item.label.trim().toLowerCase()
+                : String(item.label ?? '').trim().toLowerCase();
             const isPrompt = lbl.startsWith('--') || lbl.startsWith('select ') || lbl.startsWith('choose ') || lbl === 'select' || lbl === 'none';
             return !isPrompt;
         });
-        return nonPlaceholder.length > 0 ? nonPlaceholder : items;
-    }, [items]);
+        if (nonPlaceholder.length > 0) return nonPlaceholder;
+        if (items.length > 0) return items;
+        return [{ value: '', label: placeholder || 'No options available', disabled: true }];
+    }, [items, placeholder]);
 
     const handleSelect = (item) => {
         if (item.disabled || disabled) return;

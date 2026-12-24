@@ -851,12 +851,19 @@ router.post('/users', verifyAdminOrSuperAdmin, async (req, res) => {
             }
         }
 
-        let finalDepartments = departments || [];
+        const rawDepartments = Array.isArray(departments)
+            ? departments
+            : (departments !== undefined
+                ? [departments]
+                : (req.body.department !== undefined ? [req.body.department] : []));
+        let finalDepartments = rawDepartments
+            .map((d) => String(d || '').trim())
+            .filter(Boolean);
         if (Array.isArray(assignedDoctors) && assignedDoctors.length > 0) {
             const assignedDocs = await Doctor.find({ _id: { $in: assignedDoctors }, hospitalId: assignedHospitalId }).lean();
             const derivedDepts = new Set(finalDepartments);
-            assignedDocs.forEach(d => (d.departments || []).forEach(dept => dept && derivedDepts.add(dept)));
-            finalDepartments = Array.from(derivedDepts);
+            assignedDocs.forEach(d => (d.departments || []).forEach(dept => dept && derivedDepts.add(String(dept).trim())));
+            finalDepartments = Array.from(derivedDepts).filter(Boolean);
         }
 
         let assignedLocationId = null;
@@ -895,7 +902,8 @@ router.post('/users', verifyAdminOrSuperAdmin, async (req, res) => {
         // Auto-create linked entity profiles with hospitalId
         const roleName = (roleDoc.name || '').toLowerCase();
         try {
-            if (roleName === 'doctor') {
+            const isDoctorRole = roleName === 'doctor' || (roleName.includes('doctor') && !roleName.includes('assistant'));
+            if (isDoctorRole) {
                 let doctorId = nanoid(10);
                 while (await Doctor.findOne({ doctorId })) doctorId = nanoid(10);
                 const defaultAvailability = {

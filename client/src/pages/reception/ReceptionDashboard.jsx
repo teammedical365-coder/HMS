@@ -285,6 +285,56 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
     const [otpSent, setOtpSent] = useState(false);
     const [aadhaarOtp, setAadhaarOtp] = useState('');
     const [hospitalContext, setHospitalContext] = useState(null);
+    const [hospitalLoadError, setHospitalLoadError] = useState('');
+    const [doctorsLoadError, setDoctorsLoadError] = useState('');
+    const [loadingHospitalData, setLoadingHospitalData] = useState(false);
+
+    const availableDepartments = useMemo(() => {
+        const seen = new Set();
+        const result = [];
+        const addDept = (raw) => {
+            const clean = String(raw || '').trim();
+            if (!clean) return;
+            const key = clean.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                result.push(clean);
+            }
+        };
+
+        if (Array.isArray(hospitalContext?.departments)) {
+            hospitalContext.departments.forEach(addDept);
+        }
+        if (hospitalContext?.departmentFees && typeof hospitalContext.departmentFees === 'object') {
+            Object.keys(hospitalContext.departmentFees).forEach(addDept);
+        }
+        if (Array.isArray(doctorsList)) {
+            doctorsList.forEach(doc => {
+                if (Array.isArray(doc?.departments)) {
+                    doc.departments.forEach(addDept);
+                }
+            });
+        }
+        return result;
+    }, [hospitalContext, doctorsList]);
+
+    const doctorMatchesDepartment = useCallback((doc, deptName) => {
+        const target = String(deptName || '').trim().toLowerCase();
+        if (!target || !Array.isArray(doc?.departments)) return false;
+        return doc.departments.some(d => String(d || '').trim().toLowerCase() === target);
+    }, []);
+
+    const resolveDepartmentFee = useCallback((hospitalObj, deptName) => {
+        const fallbackFee = hospitalObj?.defaultFee ?? hospitalObj?.appointmentFee ?? 500;
+        const feesObj = hospitalObj?.departmentFees;
+        if (!feesObj || typeof feesObj !== 'object' || !deptName) return fallbackFee;
+        if (feesObj[deptName] !== undefined && feesObj[deptName] !== null) return feesObj[deptName];
+        const target = String(deptName).trim().toLowerCase();
+        const matchedKey = Object.keys(feesObj).find(k => String(k || '').trim().toLowerCase() === target);
+        return matchedKey !== undefined && feesObj[matchedKey] !== undefined && feesObj[matchedKey] !== null
+            ? feesObj[matchedKey]
+            : fallbackFee;
+    }, []);
     const [pendingDownload, setPendingDownload] = useState(null);
     const [followupStatus, setFollowupStatus] = useState(null);    const [showCameraModal, setShowCameraModal] = useState(false);
     const [policyDraft, setPolicyDraft] = useState({ ...EMPTY_POLICY_DRAFT });
@@ -887,68 +937,143 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
         return '✓ Confirm & Register Patient';
     };
 
-    useEffect(() => {
-        const fetchHospital = async () => {
-            try {
-                const sub = getSubdomain();
-                const res = await hospitalAPI.resolveHospital(sub);
-                if (res.success) {
-                    setHospitalContext(res.hospital);
-                    fetchDoctors(res.hospital._id);
+    const loadHospitalContext = useCallback(async () => {
+        setLoadingHospitalData(true);
+        setHospitalLoadError('');
+        let resolvedHospital = null;
+        let lastErrorMsg = '';
 
-                    let options = [];
-                    // 1. Fetch active department-specific UPIs created in Hospital Admin
+        try {
+            // 1. Authenticated staff (Reception / Admin): resolve directly from JWT hospitalId first
+            //    so custom domains (e.g. hms.vatsalyavns.co.in) or base domains always load full hospital metadata.
+            if (!isPatientPortal) {
+                try {
+                    const myRes = await hospitalAPI.getMyHospital();
+                    if (myRes?.success && myRes.hospital) {
+                        resolvedHospital = myRes.hospital;
+                    }
+                } catch (err) {
+                    lastErrorMsg = err?.response?.data?.message || err?.message || 'Failed to load hospital profile';
+                }
+            }
+
+            // 2. Subdomain / Custom-domain fallback (used for Patient Portal or if getMyHospital was unavailable)
+            if (!resolvedHospital) {
+                const sub = getSubdomain();
+                const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+                const identifier = sub || hostname;
+                if (identifier) {
                     try {
-                        const deptUpisRes = await hospitalAPI.getDepartmentUpis();
-                        if (deptUpisRes?.success && Array.isArray(deptUpisRes.departmentUpis) && deptUpisRes.departmentUpis.length > 0) {
-                            options = deptUpisRes.departmentUpis
-                                .filter(d => d.isActive !== false)
-                                .map(d => ({
-                                    label: d.label || d.staffRoleName || 'Department UPI',
-                                    upiId: d.upiId
-                                }));
+                        const res = await hospitalAPI.resolveHospital(identifier);
+                        if (res?.success && res.hospital) {
+                            resolvedHospital = res.hospital;
+                            lastErrorMsg = '';
                         }
                     } catch (err) {
-                        console.error('Error fetching department UPIs:', err);
-                    }
-
-                    // 2. Fallback: by role 'Reception'
-                    if (options.length === 0) {
-                        try {
-                            const deptUpiRes = await hospitalAPI.getDepartmentUpiByRole('Reception');
-                            if (deptUpiRes?.success && deptUpiRes.departmentUpi) {
-                                const du = deptUpiRes.departmentUpi;
-                                options = [{ label: du.label || 'Reception', upiId: du.upiId }];
-                            }
-                        } catch { /* fallback */ }
-                    }
-
-                    // 3. Fallback: hospital-wide legacy UPI list
-                    if (options.length === 0) {
-                        try {
-                            const upiRes = await hospitalAPI.getUpiIds();
-                            if (upiRes?.success && upiRes.upiIds?.length > 0) {
-                                options = upiRes.upiIds;
-                            }
-                        } catch { /* fallback */ }
-                    }
-
-                    setUpiOptions(options);
-                    if (options.length > 0) {
-                        setIntakePaymentData(prev => ({
-                            ...prev,
-                            upiId: prev.upiId || options[0].upiId
-                        }));
+                        lastErrorMsg = err?.response?.data?.message || err?.message || 'Failed to resolve hospital domain';
                     }
                 }
-            } catch (err) { console.error('Error fetching hospital context:', err); }
-        };
-        fetchHospital();
+            }
+
+            // 3. Public tenant-config fallback for custom domains
+            if (!resolvedHospital && typeof window !== 'undefined' && window.location.hostname) {
+                try {
+                    const cfgRes = await publicAPI.getTenantConfig(window.location.hostname);
+                    if (cfgRes?.success && cfgRes.tenant?.id) {
+                        resolvedHospital = {
+                            _id: cfgRes.tenant.id,
+                            name: cfgRes.tenant.name,
+                            slug: cfgRes.tenant.slug,
+                            customDomain: cfgRes.tenant.customDomain,
+                            departments: [],
+                            departmentFees: {},
+                        };
+                        lastErrorMsg = '';
+                    }
+                } catch (err) {
+                    lastErrorMsg = lastErrorMsg || err?.response?.data?.message || err?.message || 'Failed to load tenant configuration';
+                }
+            }
+
+            const patientFallbackHid = isPatientPortal
+                ? (safeReadStorageJson('patientUser', {})?.hospitalId || '')
+                : (currentUser?.hospitalId || '');
+            const targetHid = resolvedHospital?._id || patientFallbackHid || '';
+
+            if (resolvedHospital) {
+                setHospitalContext(resolvedHospital);
+                setHospitalLoadError('');
+            } else if (!targetHid) {
+                setHospitalLoadError(lastErrorMsg || 'Unable to load hospital departments for this domain.');
+            }
+
+            if (targetHid) {
+                await fetchDoctors(targetHid);
+            } else {
+                setDoctorsLoadError(lastErrorMsg || 'Unable to identify hospital for doctor list.');
+            }
+
+            if (resolvedHospital && !isPatientPortal) {
+                let options = [];
+                // 1. Fetch active department-specific UPIs created in Hospital Admin
+                try {
+                    const deptUpisRes = await hospitalAPI.getDepartmentUpis();
+                    if (deptUpisRes?.success && Array.isArray(deptUpisRes.departmentUpis) && deptUpisRes.departmentUpis.length > 0) {
+                        options = deptUpisRes.departmentUpis
+                            .filter(d => d.isActive !== false)
+                            .map(d => ({
+                                label: d.label || d.staffRoleName || 'Department UPI',
+                                upiId: d.upiId
+                            }));
+                    }
+                } catch (err) {
+                    console.error('Error fetching department UPIs:', err);
+                }
+
+                // 2. Fallback: by role 'Reception'
+                if (options.length === 0) {
+                    try {
+                        const deptUpiRes = await hospitalAPI.getDepartmentUpiByRole('Reception');
+                        if (deptUpiRes?.success && deptUpiRes.departmentUpi) {
+                            const du = deptUpiRes.departmentUpi;
+                            options = [{ label: du.label || 'Reception', upiId: du.upiId }];
+                        }
+                    } catch { /* fallback */ }
+                }
+
+                // 3. Fallback: hospital-wide legacy UPI list
+                if (options.length === 0) {
+                    try {
+                        const upiRes = await hospitalAPI.getUpiIds();
+                        if (upiRes?.success && upiRes.upiIds?.length > 0) {
+                            options = upiRes.upiIds;
+                        }
+                    } catch { /* fallback */ }
+                }
+
+                setUpiOptions(options);
+                if (options.length > 0) {
+                    setIntakePaymentData(prev => ({
+                        ...prev,
+                        upiId: prev.upiId || options[0].upiId
+                    }));
+                }
+            }
+        } catch (err) {
+            console.error('Error fetching hospital context:', err);
+            setHospitalLoadError(err?.response?.data?.message || err?.message || 'Error loading hospital departments.');
+        } finally {
+            setLoadingHospitalData(false);
+        }
+    }, [isPatientPortal, currentUser?.hospitalId]);
+
+    useEffect(() => {
+        loadHospitalContext();
 
         if (!isPatientPortal) {
             // Initial fetch handled by another useEffect below
         }
-    }, [isPatientPortal]);
+    }, [loadHospitalContext, isPatientPortal]);
 
     // Real-time socket synchronization for admissions and clinical orders
     useEffect(() => {
@@ -1194,11 +1319,25 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
 
     const fetchDoctors = async (hospitalId = '') => {
         try {
-            const hid = hospitalId || hospitalContext?._id || '';
+            const patientFallbackHid = isPatientPortal
+                ? (safeReadStorageJson('patientUser', {})?.hospitalId || '')
+                : (currentUser?.hospitalId || '');
+            const hid = hospitalId || hospitalContext?._id || patientFallbackHid || '';
             if (!hid) return;
+            setDoctorsLoadError('');
             const response = await publicAPI.getDoctors(null, hid);
-            if (response.success && Array.isArray(response.doctors)) setDoctorsList(response.doctors);
-        } catch (err) { console.error(err); }
+            const docs = Array.isArray(response?.doctors)
+                ? response.doctors
+                : (Array.isArray(response?.data?.doctors) ? response.data.doctors : null);
+            if (response?.success && docs) {
+                setDoctorsList(docs);
+            } else {
+                setDoctorsLoadError(response?.message || 'Unable to load hospital doctors.');
+            }
+        } catch (err) {
+            console.error('Error fetching doctors:', err);
+            setDoctorsLoadError(err?.response?.data?.message || err?.message || 'Unable to load hospital doctors.');
+        }
     };
 
     const fetchBookedSlots = async (doctorId, date) => {
@@ -1219,9 +1358,7 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
         }
         handleNewWalkIn();
         const docDept = docObj?.departments?.[0] || '';
-        const defaultFee = docDept
-            ? (hospitalContext?.departmentFees?.[docDept] ?? hospitalContext?.defaultFee ?? hospitalContext?.appointmentFee ?? 500)
-            : (hospitalContext?.defaultFee ?? hospitalContext?.appointmentFee ?? 500);
+        const defaultFee = resolveDepartmentFee(hospitalContext, docDept);
         setIntakeForm(prev => ({
             ...prev,
             ...(docDept ? { department: docDept, consultationFee: String(defaultFee), splitPayments: [{ method: prev.splitPayments?.[0]?.method || 'Cash', amount: String(defaultFee) }] } : {}),
@@ -1836,7 +1973,7 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                 setAvailabilityCheck(prev => ({ ...prev, doctorId: '', bookedSlots: [] }));
                 return;
             }
-            const defaultFee = hospitalContext?.departmentFees?.[value] ?? hospitalContext?.defaultFee ?? hospitalContext?.appointmentFee ?? 500;
+            const defaultFee = resolveDepartmentFee(hospitalContext, value);
             setIntakeForm(prev => ({
                 ...prev,
                 [name]: value,
@@ -2455,10 +2592,16 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                                                 style={followupStatus?.active ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : {}}
                                             >
                                                 <option value="">-- Choose Department --</option>
-                                                {[...new Set([...(hospitalContext?.departments || []), ...doctorsList.flatMap(d => d.departments || [])])].filter(Boolean).map(dept => (
+                                                {availableDepartments.map(dept => (
                                                     <option key={dept} value={dept}>{dept}</option>
                                                 ))}
                                             </CustomSelect>
+                                            {!loadingHospitalData && availableDepartments.length === 0 && (hospitalLoadError || doctorsLoadError) && (
+                                                <div style={{ marginTop: '6px', padding: '8px 10px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', color: '#991b1b', fontSize: '0.78rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                                    <span>{hospitalLoadError || doctorsLoadError}</span>
+                                                    <button type="button" onClick={loadHospitalContext} style={{ padding: '3px 8px', borderRadius: '6px', border: '1px solid #fca5a5', background: '#fff', color: '#991b1b', fontWeight: 600, cursor: 'pointer', flexShrink: 0 }}>Retry</button>
+                                                </div>
+                                            )}
                                         </div>
                                         <div className="field">
                                             <label>Appointment Date</label>
@@ -2481,7 +2624,7 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                                                 ) : (
                                                     <>
                                                         <option value="">-- Choose Specialist --</option>
-                                                        {doctorsList.filter(doc => (doc.departments || []).includes(intakeForm.department)).map(doc => {
+                                                        {doctorsList.filter(doc => doctorMatchesDepartment(doc, intakeForm.department)).map(doc => {
                                                             const docAvail = getDoctorAvailabilityForDate(doc, intakeForm.visitDate);
                                                             return (
                                                                 <option key={doc._id} value={doc._id}>
@@ -3169,10 +3312,16 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                                                         style={followupStatus?.active ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed' } : {}}
                                                     >
                                                         <option value="">-- Choose Department --</option>
-                                                        {[...new Set([...(hospitalContext?.departments || []), ...doctorsList.flatMap(d => d.departments || [])])].filter(Boolean).map(dept => (
+                                                        {availableDepartments.map(dept => (
                                                             <option key={dept} value={dept}>{dept}</option>
                                                         ))}
                                                     </CustomSelect>
+                                                    {!loadingHospitalData && availableDepartments.length === 0 && (hospitalLoadError || doctorsLoadError) && (
+                                                        <div style={{ marginTop: '6px', padding: '8px 10px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', color: '#991b1b', fontSize: '0.78rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                                                            <span>{hospitalLoadError || doctorsLoadError}</span>
+                                                            <button type="button" onClick={loadHospitalContext} style={{ padding: '3px 8px', borderRadius: '6px', border: '1px solid #fca5a5', background: '#fff', color: '#991b1b', fontWeight: 600, cursor: 'pointer', flexShrink: 0 }}>Retry</button>
+                                                        </div>
+                                                    )}
                                                 </div>
 
                                                 <div className="reg-field">
@@ -3203,7 +3352,7 @@ const ReceptionDashboard = ({ isPatientPortal = false, initialView = null }) => 
                                                         ) : (
                                                             <>
                                                                 <option value="">-- Select Specialist --</option>
-                                                                {doctorsList.filter(doc => (doc.departments || []).includes(intakeForm.department)).map(doc => {
+                                                                {doctorsList.filter(doc => doctorMatchesDepartment(doc, intakeForm.department)).map(doc => {
                                                                     const docAvail = getDoctorAvailabilityForDate(doc, intakeForm.visitDate);
                                                                     return (
                                                                         <option key={doc._id} value={doc._id}>
