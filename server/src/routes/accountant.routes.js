@@ -77,15 +77,15 @@ router.get('/dashboard', verifyToken, verifyAccountantAccess, requireTenant, asy
         const todayEnd = new Date(todayStart); todayEnd.setDate(todayEnd.getDate() + 1);
         const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
-        // Today's collection
+        // Today's collection (exclude internal Advance Adjustments to avoid double-counting prior deposits)
         const todayPayments = await MasterPaymentTransaction.aggregate([
-            { $match: { ...getStrictHospitalFilter(req), paymentStatus: { $in: ['Paid', 'paid', 'PAID'] }, paymentDate: { $gte: todayStart, $lt: todayEnd } } },
+            { $match: { ...getStrictHospitalFilter(req), paymentStatus: { $in: ['Paid', 'paid', 'PAID'] }, sourceCategory: { $ne: 'ADVANCE_ADJUSTMENT' }, paymentDate: { $gte: todayStart, $lt: todayEnd } } },
             { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } }
         ]);
 
         // Month's collection
         const monthPayments = await MasterPaymentTransaction.aggregate([
-            { $match: { ...getStrictHospitalFilter(req), paymentStatus: { $in: ['Paid', 'paid', 'PAID'] }, paymentDate: { $gte: monthStart, $lt: todayEnd } } },
+            { $match: { ...getStrictHospitalFilter(req), paymentStatus: { $in: ['Paid', 'paid', 'PAID'] }, sourceCategory: { $ne: 'ADVANCE_ADJUSTMENT' }, paymentDate: { $gte: monthStart, $lt: todayEnd } } },
             { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } }
         ]);
 
@@ -95,9 +95,9 @@ router.get('/dashboard', verifyToken, verifyAccountantAccess, requireTenant, asy
             { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } }
         ]);
 
-        // Advance / Extra payments (total paid minus total billed)
+        // Advance / Extra payments (exclude internal Advance Adjustments)
         const allPaidTransactions = await MasterPaymentTransaction.aggregate([
-            { $match: { ...getStrictHospitalFilter(req), paymentStatus: { $in: ['Paid', 'paid', 'PAID'] } } },
+            { $match: { ...getStrictHospitalFilter(req), paymentStatus: { $in: ['Paid', 'paid', 'PAID'] }, sourceCategory: { $ne: 'ADVANCE_ADJUSTMENT' } } },
             { $group: { _id: null, total: { $sum: '$amount' } } }
         ]);
 

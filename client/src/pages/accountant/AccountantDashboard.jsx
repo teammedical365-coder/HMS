@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { accountantAPI, billingAPI } from '../../utils/api';
-import { FiDollarSign, FiCalendar, FiClock, FiTrendingUp, FiArrowDownCircle, FiSearch, FiRefreshCw, FiUser, FiHash } from 'react-icons/fi';
+import { FiDollarSign, FiCalendar, FiClock, FiTrendingUp, FiArrowDownCircle, FiSearch, FiRefreshCw, FiUser, FiHash, FiPlus } from 'react-icons/fi';
 import socket from '../../utils/socket';
+import AdvanceBookingModal from '../../components/billing/AdvanceBookingModal';
 import './AccountantDashboard.css';
 
 const formatCurrency = (amount) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(amount || 0);
@@ -17,6 +18,7 @@ const AccountantDashboard = () => {
     const [billingSearch, setBillingSearch] = useState('');
     const [billingSearching, setBillingSearching] = useState(false);
     const [billingError, setBillingError] = useState('');
+    const [advanceModalOpen, setAdvanceModalOpen] = useState(false);
 
     const loadDashboard = useCallback(async () => {
         try {
@@ -43,11 +45,13 @@ const AccountantDashboard = () => {
         socket.on('refund_approved', handleRefundUpdate);
         socket.on('refund_completed', handleRefundUpdate);
         socket.on('refund_rejected', handleRefundUpdate);
+        socket.on('advance_deposited', handleRefundUpdate);
         return () => {
             socket.off('refund_requested', handleRefundUpdate);
             socket.off('refund_approved', handleRefundUpdate);
             socket.off('refund_completed', handleRefundUpdate);
             socket.off('refund_rejected', handleRefundUpdate);
+            socket.off('advance_deposited', handleRefundUpdate);
         };
     }, [loadDashboard]);
 
@@ -97,9 +101,19 @@ const AccountantDashboard = () => {
                     </h1>
                     <p>Hospital financial overview &amp; real-time collections</p>
                 </div>
-                <button className="acc-refresh-btn" onClick={loadDashboard} title="Refresh Data">
-                    <FiRefreshCw size={15} className={loading ? 'acc-spinning' : ''} /> Refresh
-                </button>
+                <div className="acc-header-actions">
+                    <button
+                        type="button"
+                        className="acc-advance-btn"
+                        onClick={() => setAdvanceModalOpen(true)}
+                        title="Collect Patient Advance Deposit"
+                    >
+                        <FiPlus size={15} /> Advance Booking
+                    </button>
+                    <button className="acc-refresh-btn" onClick={loadDashboard} title="Refresh Data">
+                        <FiRefreshCw size={15} className={loading ? 'acc-spinning' : ''} /> Refresh
+                    </button>
+                </div>
             </div>
 
             {error && <div className="acc-error-banner">{error}</div>}
@@ -214,6 +228,13 @@ const AccountantDashboard = () => {
                     </div>
                 </div>
             )}
+
+            <AdvanceBookingModal
+                open={advanceModalOpen}
+                onClose={() => setAdvanceModalOpen(false)}
+                onSuccess={() => loadDashboard()}
+                onViewPatientBilling={(patId) => navigate(`/billing/patient?q=${encodeURIComponent(patId)}`)}
+            />
         </div>
     );
 };

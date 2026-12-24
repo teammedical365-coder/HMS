@@ -1522,9 +1522,12 @@ export const financeAPI = {
 
 export const billingAPI = {
     getPatients: async () => (await apiClient.get('/api/billing/patients')).data,
+    getAllPatients: async () => (await apiClient.get('/api/billing/patients')).data,
     getPatientBills: async (identifier) => (await apiClient.get(`/api/billing/patient/${encodeURIComponent(String(identifier || '').trim())}`)).data,
     addFacilityCharge: async (data) => (await apiClient.post('/api/billing/facility-charge', data)).data,
     processPayment: async (data) => (await apiClient.put('/api/billing/pay', data)).data,
+    collectAdvance: async (data) => (await apiClient.post('/api/billing/advance', data)).data,
+    getPatientAdvances: async (patientId) => (await apiClient.get(`/api/billing/advance/${encodeURIComponent(String(patientId || '').trim())}`)).data,
     searchPatients: async (query) => (await apiClient.get(`/api/reception/search-patients?query=${query}`)).data,
     searchPatient: async (query) => (await apiClient.get(`/api/reception/search-patients?query=${query}`)).data,
     getPaymentHistory: async (params) => (await apiClient.get('/api/billing/history', { params })).data,

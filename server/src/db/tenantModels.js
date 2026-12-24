@@ -448,6 +448,7 @@ function getTenantModels(tenantDb) {
     const { inpatientDrugChartSchema } = require('../models/inpatientDrugChart.model');
     const { ipdWristbandSchema } = require('../models/ipdWristband.model');
     const { vaccinationRecordSchema } = require('../models/vaccinationRecord.model');
+    const { hospitalAdvanceLedgerSchema } = require('../models/hospitalAdvanceLedger.model');
 
     const models = {
         User: model('User', userSchema),
@@ -487,6 +488,7 @@ function getTenantModels(tenantDb) {
         InpatientProgressNote: model('InpatientProgressNote', inpatientProgressNoteSchema),
         InpatientDrugChart: model('InpatientDrugChart', inpatientDrugChartSchema),
         VaccinationRecord: model('VaccinationRecord', vaccinationRecordSchema),
+        HospitalAdvanceLedger: model('HospitalAdvanceLedger', hospitalAdvanceLedgerSchema),
         SyncEvent: require('../models/syncEvent.model'),
         LocalInstallation: require('../models/localInstallation.model'),
         SyncConflict: require('../models/syncConflict.model'),

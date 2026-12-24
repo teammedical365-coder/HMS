@@ -18,6 +18,7 @@ const MasterPaymentTransaction = require('../models/paymentTransaction.model');
 const MasterSurgeryPlan = require('../models/surgeryPlan.model');
 const MasterOTRoom = require('../models/otRoom.model');
 const MasterPatientPackageAssignment = require('../models/patientPackageAssignment.model');
+const MasterHospitalAdvanceLedger = require('../models/hospitalAdvanceLedger.model');
 
 // Helper: High-Performance Batch populate surgeon, assistants, and otRoom on surgery plans for billing
 const populateBillingSurgeryPlans = async (plans) => {
@@ -128,8 +129,92 @@ const getModels = (req) => {
         PaymentTransaction: MasterPaymentTransaction,
         SurgeryPlan: MasterSurgeryPlan,
         PatientPackageAssignment: MasterPatientPackageAssignment,
+        HospitalAdvanceLedger: MasterHospitalAdvanceLedger,
     };
 };
+
+// Helper: Resolve linked patient record(s) and IDs for a hospital patient (handles duplicate profiles by phone/MRN)
+async function resolveHospitalPatientGroup(req, hospitalId, patientIdOrIdentifier) {
+    const { User } = getModels(req);
+    const hFilter = hospitalId ? { hospitalId } : {};
+    const rawId = String(patientIdOrIdentifier || '').trim();
+    if (!rawId) return { patient: null, patientIds: [] };
+
+    const isObjectId = rawId.length === 24 && /^[0-9a-fA-F]{24}$/.test(rawId);
+    const query = isObjectId
+        ? { _id: rawId, ...hFilter }
+        : {
+            $and: [
+                hFilter,
+                {
+                    $or: [
+                        { mrn: rawId },
+                        { patientId: rawId },
+                        { phone: rawId }
+                    ]
+                }
+            ]
+        };
+
+    let patient = await User.findOne(query).lean();
+    if (!patient && User !== MasterUser) {
+        patient = await MasterUser.findOne(query).lean();
+    }
+    if (!patient) return { patient: null, patientIds: [] };
+
+    const matchOr = [{ _id: patient._id }];
+    if (patient.phone && String(patient.phone).trim()) matchOr.push({ phone: patient.phone });
+    if (patient.mrn && String(patient.mrn).trim()) matchOr.push({ mrn: patient.mrn });
+    if (patient.patientId && String(patient.patientId).trim()) matchOr.push({ patientId: patient.patientId });
+
+    let linkedUsers = [patient];
+    try {
+        const foundTenant = await User.find({ $and: [hFilter, { $or: matchOr }] }).select('_id').lean();
+        const foundMaster = User !== MasterUser
+            ? await MasterUser.find({ $and: [hFilter, { $or: matchOr }] }).select('_id').lean()
+            : [];
+        linkedUsers = [patient, ...(foundTenant || []), ...(foundMaster || [])];
+    } catch (_) {}
+
+    const patientIds = Array.from(new Set(
+        linkedUsers.map(u => String(u._id)).filter(id => mongoose.Types.ObjectId.isValid(id))
+    )).map(id => new mongoose.Types.ObjectId(id));
+
+    return { patient, patientIds };
+}
+
+// Helper: Compute patient's current available advance balance and full advance ledger
+async function computeHospitalAdvanceSummary(req, hospitalId, patientIds) {
+    if (!hospitalId || !Array.isArray(patientIds) || patientIds.length === 0) {
+        return { availableAdvanceBalance: 0, advanceLedger: [] };
+    }
+    const { HospitalAdvanceLedger } = getModels(req);
+    const LedgerModel = HospitalAdvanceLedger || MasterHospitalAdvanceLedger;
+
+    const query = { hospitalId, patientId: { $in: patientIds } };
+    let entries = await LedgerModel.find(query).sort({ createdAt: -1 }).lean();
+
+    if (MasterHospitalAdvanceLedger && LedgerModel !== MasterHospitalAdvanceLedger) {
+        const masterEntries = await MasterHospitalAdvanceLedger.find(query).sort({ createdAt: -1 }).lean();
+        const seen = new Set(entries.map(e => String(e._id)));
+        for (const me of masterEntries) {
+            if (!seen.has(String(me._id))) entries.push(me);
+        }
+        entries.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+    }
+
+    let balance = 0;
+    for (const entry of entries) {
+        const amt = Number(entry.amount) || 0;
+        if (entry.type === 'DEPOSIT') balance += amt;
+        else if (entry.type === 'ADJUSTMENT' || entry.type === 'REFUND') balance -= amt;
+    }
+
+    return {
+        availableAdvanceBalance: Math.max(0, Math.round(balance * 100) / 100),
+        advanceLedger: entries
+    };
+}
 
 // 1. Search Patient & Fetch All Bills (pending + paid summary) — tenant-scoped
 router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
@@ -497,6 +582,10 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTena
             console.warn('[billing-policies-fetch-error]', pErr.message);
         }
 
+        // Fetch patient's hospital Advance Booking / Deposit balance & ledger
+        const effHospIdForAdv = req.hospitalId || req.user?.hospitalId || patient.hospitalId;
+        const advanceSummary = await computeHospitalAdvanceSummary(req, effHospIdForAdv, allPatientUserIds);
+
         res.json({
             success: true,
             patient: {
@@ -507,8 +596,22 @@ router.get('/patient/:identifier', verifyToken, verifyBillingAccess, requireTena
                 phone: patient.phone,
                 gender: patient.gender,
                 dob: patient.dob,
+                advanceBalance: advanceSummary.availableAdvanceBalance,
             },
-            billing: { appointments, labReports, pharmacyOrders, facilityCharges, admissions, surgeryPlans, packages, paymentTransactions, refundRequests },
+            availableAdvanceBalance: advanceSummary.availableAdvanceBalance,
+            billing: {
+                appointments,
+                labReports,
+                pharmacyOrders,
+                facilityCharges,
+                admissions,
+                surgeryPlans,
+                packages,
+                paymentTransactions,
+                refundRequests,
+                advanceBalance: advanceSummary.availableAdvanceBalance,
+                advanceLedger: advanceSummary.advanceLedger,
+            },
             insurancePolicies
         });
 
@@ -611,7 +714,40 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             return res.status(400).json({ success: false, message: 'Payment amount must be greater than zero.' });
         }
 
-        const { Appointment, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan, PatientPackageAssignment } = getModels(req);
+        const { Appointment, FacilityCharge, Admission, PaymentTransaction, SurgeryPlan, PatientPackageAssignment, HospitalAdvanceLedger } = getModels(req);
+        const LedgerModel = HospitalAdvanceLedger || MasterHospitalAdvanceLedger;
+
+        // Calculate any Advance Adjustment portion from paymentMode or splitPayments
+        let advanceAdjustmentAmount = 0;
+        if (Array.isArray(splitPayments) && splitPayments.length > 0) {
+            for (const sp of splitPayments) {
+                if (String(sp?.method || '').trim().toLowerCase() === 'advance adjustment') {
+                    advanceAdjustmentAmount += Math.max(0, Number(sp.amount) || 0);
+                }
+            }
+        } else if (String(actualPaymentMode || '').trim().toLowerCase() === 'advance adjustment') {
+            advanceAdjustmentAmount = totalAmount;
+        }
+        advanceAdjustmentAmount = Math.round(advanceAdjustmentAmount * 100) / 100;
+
+        let advancePatientGroup = null;
+        let currentAdvanceBalance = 0;
+        if (advanceAdjustmentAmount > 0) {
+            if (!patientId) {
+                return res.status(400).json({ success: false, message: 'Patient ID is required to adjust advance balance.' });
+            }
+            const effHosp = req.hospitalId || req.user?.hospitalId;
+            advancePatientGroup = await resolveHospitalPatientGroup(req, effHosp, patientId);
+            const targetIds = advancePatientGroup.patientIds.length > 0 ? advancePatientGroup.patientIds : [patientId];
+            const advSum = await computeHospitalAdvanceSummary(req, effHosp, targetIds);
+            currentAdvanceBalance = advSum.availableAdvanceBalance;
+            if (advanceAdjustmentAmount > currentAdvanceBalance + 0.01) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Insufficient advance balance: available ₹${currentAdvanceBalance}, requested ₹${advanceAdjustmentAmount}.`
+                });
+            }
+        }
 
         // Security Control (FINDING-05): Cross-tenant BOLA prevention
         const effectiveHospitalId = req.hospitalId || req.user?.hospitalId;
@@ -986,7 +1122,10 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
             let department = 'HOSPITAL_RECEPTION';
             let sourceCategory = 'HOSPITAL_SERVICES';
 
-            if (appointmentIds.length > 0 && nonAppointmentAmount === 0) {
+            if (advanceAdjustmentAmount >= totalAmount - 0.01 && advanceAdjustmentAmount > 0) {
+                department = 'HOSPITAL_RECEPTION';
+                sourceCategory = 'ADVANCE_ADJUSTMENT';
+            } else if (appointmentIds.length > 0 && nonAppointmentAmount === 0) {
                 department = 'OPD_CONSULTATION';
                 sourceCategory = 'APPOINTMENT';
             } else if (admissionIds.length > 0 && appointmentIds.length === 0 && facilityChargeIds.length === 0 && surgeryPlanIds.length === 0 && packageAssignmentIds.length === 0) {
@@ -1012,7 +1151,7 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
                 amount: Number(totalAmount) || 0,
                 department,
                 sourceCategory,
-                nonAppointmentAmount,
+                nonAppointmentAmount: advanceAdjustmentAmount > 0 ? Math.max(0, nonAppointmentAmount - advanceAdjustmentAmount) : nonAppointmentAmount,
                 ...(idempotencyKey ? { idempotencyKey } : {}),
                 transactionId,
                 upiId,
@@ -1041,6 +1180,33 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
                     await MasterPaymentTransaction.create({ ...txnPayload, _id: pt._id });
                 } catch (_) {}
             }
+
+            // Deduct adjusted amount from patient's Advance Ledger
+            if (advanceAdjustmentAmount > 0) {
+                const effHosp = req.hospitalId || req.user.hospitalId;
+                const newBalanceAfter = Math.max(0, Math.round((currentAdvanceBalance - advanceAdjustmentAmount) * 100) / 100);
+                const adjPayload = {
+                    hospitalId: effHosp,
+                    patientId: advancePatientGroup?.patient?._id || patientId,
+                    receiptNumber: `ADV-ADJ-${Date.now().toString().slice(-6)}`,
+                    type: 'ADJUSTMENT',
+                    amount: advanceAdjustmentAmount,
+                    balanceAfter: newBalanceAfter,
+                    paymentMode: 'Advance Adjustment',
+                    purpose: 'Invoice Settlement',
+                    referenceNumber: transactionId || '',
+                    remarks: description,
+                    paymentTransactionId: pt._id,
+                    collectedByName: req.user?.name || '',
+                    createdBy: req.user._id || req.user.userId
+                };
+                const adjEntry = await LedgerModel.create(adjPayload);
+                if (MasterHospitalAdvanceLedger && LedgerModel !== MasterHospitalAdvanceLedger) {
+                    try {
+                        await MasterHospitalAdvanceLedger.create({ ...adjPayload, _id: adjEntry._id });
+                    } catch (_) {}
+                }
+            }
             if (packagesToPay.length > 0) {
                 const pkgIdsPaid = packagesToPay.map(p => p._id);
                 await PatientPackageAssignment.updateMany(
@@ -1060,6 +1226,194 @@ router.put('/pay', verifyToken, verifyBillingAccess, requireTenant, auditLog('CO
     } catch (error) {
         console.error('[confirm-payment-error]', error);
         res.status(500).json({ success: false, message: 'An internal error occurred' });
+    }
+});
+
+// 3b. Get Patient's Available Advance Balance & Deposit Ledger
+router.get('/advance/:patientId', verifyToken, verifyBillingAccess, requireTenant, async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId || req.user?.hospitalId;
+        if (!hospitalId) {
+            return res.status(400).json({ success: false, message: 'Hospital context required' });
+        }
+        const { patient, patientIds } = await resolveHospitalPatientGroup(req, hospitalId, req.params.patientId);
+        if (!patient) {
+            return res.status(404).json({ success: false, message: 'Patient not found in this hospital' });
+        }
+
+        const summary = await computeHospitalAdvanceSummary(req, hospitalId, patientIds);
+        res.json({
+            success: true,
+            patientId: patient._id,
+            patient: {
+                _id: patient._id,
+                name: patient.name,
+                mrn: patient.mrn,
+                patientId: patient.patientId,
+                phone: patient.phone
+            },
+            availableAdvanceBalance: summary.availableAdvanceBalance,
+            ledger: summary.advanceLedger
+        });
+    } catch (error) {
+        console.error('[billing-advance-get-error]', error);
+        res.status(500).json({ success: false, message: 'Failed to load patient advance balance' });
+    }
+});
+
+// 3c. Collect Patient Advance Booking / Advance Deposit
+router.post('/advance', verifyToken, verifyBillingAccess, requireTenant, auditLog('ADVANCE_BOOKING_DEPOSIT'), async (req, res) => {
+    try {
+        const hospitalId = req.hospitalId || req.user?.hospitalId;
+        if (!hospitalId) {
+            return res.status(400).json({ success: false, message: 'Hospital context required' });
+        }
+
+        const {
+            patientId,
+            amount,
+            paymentMode = 'Cash',
+            purpose = 'General Advance',
+            referenceNumber = '',
+            remarks = ''
+        } = req.body;
+
+        if (!patientId) {
+            return res.status(400).json({ success: false, message: 'Please select a patient.' });
+        }
+
+        const depositAmt = Math.round((Number(amount) || 0) * 100) / 100;
+        if (!Number.isFinite(depositAmt) || depositAmt <= 0) {
+            return res.status(400).json({ success: false, message: 'Advance amount must be a positive number greater than 0.' });
+        }
+
+        const allowedModes = ['Cash', 'UPI', 'Card', 'Bank Transfer'];
+        const cleanMode = allowedModes.includes(String(paymentMode || '').trim())
+            ? String(paymentMode).trim()
+            : 'Cash';
+        const cleanPurpose = String(purpose || 'General Advance').trim() || 'General Advance';
+        const cleanRef = String(referenceNumber || '').trim();
+        const cleanRemarks = String(remarks || '').trim();
+
+        const { patient, patientIds } = await resolveHospitalPatientGroup(req, hospitalId, patientId);
+        if (!patient) {
+            return res.status(404).json({ success: false, message: 'Patient not found in this hospital.' });
+        }
+
+        const { PaymentTransaction, HospitalAdvanceLedger } = getModels(req);
+        const LedgerModel = HospitalAdvanceLedger || MasterHospitalAdvanceLedger;
+
+        const { availableAdvanceBalance } = await computeHospitalAdvanceSummary(req, hospitalId, patientIds);
+        const newBalance = Math.round((availableAdvanceBalance + depositAmt) * 100) / 100;
+
+        const now = new Date();
+        const dateStamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+        const receiptNumber = `ADV-${dateStamp}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+        const description = `Advance Booking (${cleanPurpose})${cleanRemarks ? ` — ${cleanRemarks}` : ''}`;
+        const txnPayload = {
+            hospitalId,
+            patientId: patient._id,
+            paymentMode: cleanMode,
+            splitPayments: [{ method: cleanMode, amount: depositAmt }],
+            paymentStatus: 'Paid',
+            amount: depositAmt,
+            department: 'HOSPITAL_RECEPTION',
+            sourceCategory: 'ADVANCE_BOOKING',
+            nonAppointmentAmount: depositAmt,
+            transactionId: cleanRef,
+            bankReference: cleanMode === 'Bank Transfer' ? cleanRef : '',
+            paymentDate: now,
+            description,
+            billedItems: {
+                appointments: [],
+                labReports: [],
+                pharmacyOrders: [],
+                facilityCharges: [],
+                admissions: [],
+                surgeryPlans: [],
+                packages: []
+            },
+            addedBy: req.user._id || req.user.userId
+        };
+
+        const pt = new PaymentTransaction(txnPayload);
+        await pt.save();
+        if (MasterPaymentTransaction !== PaymentTransaction) {
+            try {
+                await MasterPaymentTransaction.create({ ...txnPayload, _id: pt._id });
+            } catch (_) {}
+        }
+
+        const ledgerPayload = {
+            hospitalId,
+            patientId: patient._id,
+            receiptNumber,
+            type: 'DEPOSIT',
+            amount: depositAmt,
+            balanceAfter: newBalance,
+            paymentMode: cleanMode,
+            purpose: cleanPurpose,
+            referenceNumber: cleanRef,
+            remarks: cleanRemarks,
+            paymentTransactionId: pt._id,
+            collectedByName: req.user?.name || '',
+            createdBy: req.user._id || req.user.userId
+        };
+
+        const ledgerEntry = new LedgerModel(ledgerPayload);
+        await ledgerEntry.save();
+        if (MasterHospitalAdvanceLedger && LedgerModel !== MasterHospitalAdvanceLedger) {
+            try {
+                await MasterHospitalAdvanceLedger.create({ ...ledgerPayload, _id: ledgerEntry._id });
+            } catch (_) {}
+        }
+
+        const Hospital = require('../models/hospital.model');
+        const hospitalDoc = await Hospital.findById(hospitalId).select('name address city state phone email').lean().catch(() => null);
+
+        const io = req.app?.get('io');
+        if (io) {
+            io.to(`hospital_${hospitalId}`).emit('advance_deposited', {
+                hospitalId,
+                patientId: patient._id,
+                amount: depositAmt,
+                paymentMode: cleanMode,
+                balanceAfter: newBalance
+            });
+        }
+
+        res.status(201).json({
+            success: true,
+            message: `Advance deposit of ₹${depositAmt} collected successfully.`,
+            availableAdvanceBalance: newBalance,
+            ledgerEntry,
+            paymentTransaction: pt,
+            receipt: {
+                receiptNumber,
+                date: now,
+                hospitalName: hospitalDoc?.name || 'Medical365 Hospital',
+                hospitalAddress: [hospitalDoc?.address, hospitalDoc?.city, hospitalDoc?.state].filter(Boolean).join(', '),
+                hospitalPhone: hospitalDoc?.phone || '',
+                patient: {
+                    _id: patient._id,
+                    name: patient.name,
+                    mrn: patient.mrn || patient.patientId || '—',
+                    phone: patient.phone || '—'
+                },
+                amount: depositAmt,
+                paymentMode: cleanMode,
+                purpose: cleanPurpose,
+                referenceNumber: cleanRef,
+                remarks: cleanRemarks,
+                previousBalance: availableAdvanceBalance,
+                balanceAfter: newBalance,
+                collectedBy: req.user?.name || 'Accountant / Billing Desk'
+            }
+        });
+    } catch (error) {
+        console.error('[billing-advance-post-error]', error);
+        res.status(500).json({ success: false, message: 'Failed to record advance booking deposit' });
     }
 });
 
@@ -1176,8 +1530,31 @@ router.get('/patients', verifyToken, verifyBillingAccess, requireTenant, async (
                 totalPaid,
                 pendingPackagesCount,
                 pendingPackagesAmount,
+                advanceBalance: 0,
                 billingStatus: pendingDues > 0 ? 'Pending' : 'Settled'
             });
+        }
+
+        // Batch-enrich patients with current hospital Advance Balance
+        try {
+            const effHospId = req.hospitalId || req.user.hospitalId;
+            if (effHospId && resolvedPatients.length > 0) {
+                const { HospitalAdvanceLedger } = getModels(req);
+                const LedgerModel = HospitalAdvanceLedger || MasterHospitalAdvanceLedger;
+                const advDocs = await LedgerModel.find({ hospitalId: effHospId }).select('patientId type amount').lean();
+                const advMap = new Map();
+                advDocs.forEach((doc) => {
+                    const key = String(doc.patientId || '');
+                    const amt = Number(doc.amount) || 0;
+                    const prev = advMap.get(key) || 0;
+                    advMap.set(key, doc.type === 'DEPOSIT' ? prev + amt : prev - amt);
+                });
+                resolvedPatients.forEach((rp) => {
+                    rp.advanceBalance = Math.max(0, Math.round((advMap.get(String(rp._id)) || 0) * 100) / 100);
+                });
+            }
+        } catch (advErr) {
+            console.warn('[billing-patients-advance-error]', advErr.message);
         }
 
         res.json({ success: true, patients: resolvedPatients });

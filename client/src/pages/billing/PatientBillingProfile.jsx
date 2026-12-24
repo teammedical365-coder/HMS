@@ -12,6 +12,7 @@ import {
 import PaymentSection from '../../components/PaymentSection';
 import IPDWristbandModal from '../../components/ipd/IPDWristbandModal';
 import { PatientPolicySummaryBanner } from '../../components/insurance/PatientPolicySection';
+import AdvanceBookingModal, { printAdvanceReceipt } from '../../components/billing/AdvanceBookingModal';
 import './PatientBillingProfile.css';
 
 const fmt = (n) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n || 0);
@@ -307,6 +308,7 @@ const inspectPaidTotal = (b) => {
     let historyPaid = 0;
     b.paymentTransactions?.filter(p => {
         if (isDepartmentSeparatedTxn(p)) return false;
+        if (p.sourceCategory === 'ADVANCE_BOOKING') return false;
         const st = (p.paymentStatus || p.status || 'Paid').toLowerCase();
         return st === 'paid';
     }).forEach(p => historyPaid += (Number(p.amount) || 0));
@@ -900,6 +902,7 @@ const PatientBillingProfile = () => {
     const [pendingBillingPatients, setPendingBillingPatients] = useState([]);
     const [pendingPatientsLoading, setPendingPatientsLoading] = useState(false);
     const [upiOptions, setUpiOptions] = useState([]);
+    const [advanceModalOpen, setAdvanceModalOpen] = useState(false);
     
     // Refund action states & handlers for Hospital Admin, Accountant & Reception
     const [showPatientRefundModal, setShowPatientRefundModal] = useState(false);
@@ -1646,7 +1649,7 @@ const PatientBillingProfile = () => {
         if (activeTab !== 'patient' || isHospitalAdmin || patient) return;
         let cancelled = false;
         setPendingPatientsLoading(true);
-        billingAPI.getAllPatients()
+        billingAPI.getPatients()
             .then((res) => {
                 if (cancelled || !res?.success) return;
                 const list = (res.patients || []).filter((p) => (Number(p.pendingDues) || 0) > 0);
@@ -1989,10 +1992,11 @@ const PatientBillingProfile = () => {
         billing.packages?.forEach(p => modulePaid += getPackagePaid(p));
         billing.surgeryPlans?.forEach(s => modulePaid += (Number(s.paidAmount) || (s.paymentStatus === 'PAID' ? Number(s.surgeryCost) : 0) || 0));
 
-        // Sum hospital-owned payment history
+        // Sum hospital-owned payment history (exclude unapplied ADVANCE_BOOKING deposits)
         let historyPaid = 0;
         billing.paymentTransactions?.filter(p => {
             if (isDepartmentSeparatedTxn(p)) return false;
+            if (p.sourceCategory === 'ADVANCE_BOOKING') return false;
             const st = (p.paymentStatus || p.status || 'Paid').toLowerCase();
             return st === 'paid';
         }).forEach(p => historyPaid += (Number(p.amount) || 0));
@@ -2014,6 +2018,7 @@ const PatientBillingProfile = () => {
     };
 
     const balanceBill = () => Math.max(0, grandTotalBill() - totalPaidBill());
+    const availableAdvanceBalance = Number(billing?.advanceBalance ?? patient?.advanceBalance ?? 0);
 
     const getSectionBadge = (items) => {
         const total = items.length;
@@ -2096,7 +2101,7 @@ const PatientBillingProfile = () => {
 
         setPaying(true);
         try {
-            const activeMode = splitPayments.length > 1 ? 'Mixed' : (splitPayments[0]?.method || paymentMode || 'Cash');
+            const activeMode = extraData.paymentMode || (splitPayments.length > 1 ? 'Mixed' : (splitPayments[0]?.method || paymentMode || 'Cash'));
             await billingAPI.processPayment({
                 appointmentIds: selected.appointments,
                 facilityChargeIds: selected.facilityCharges,
@@ -2290,22 +2295,44 @@ const PatientBillingProfile = () => {
                             {isHospitalAdmin ? 'View hospital billing history, outstanding dues, and settlement details.' : 'Search patient, calculate outstanding hospital dues across OPD, IPD Admissions, Ward/Bed & OT, and record collections.'}
                         </p>
                     </div>
-                    <button className="btn-back" onClick={() => setActiveTab('history')} style={{
-                        padding: '7px 16px',
-                        background: 'rgba(255, 255, 255, 0.2)',
-                        backdropFilter: 'blur(8px)',
-                        border: '1px solid rgba(255, 255, 255, 0.4)',
-                        color: 'white',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        fontWeight: 700,
-                        fontSize: '0.85rem',
-                        transition: 'all 0.2s',
-                        boxShadow: '0 2px 8px rgba(0,0,0,0.1)'
-                    }}
-                        onMouseOver={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.32)'}
-                        onMouseOut={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.2)'}
-                    >← Back to Payment Register</button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            onClick={() => setAdvanceModalOpen(true)}
+                            style={{
+                                padding: '8px 16px',
+                                background: '#ffffff',
+                                border: '1px solid rgba(255, 255, 255, 0.7)',
+                                color: '#0f766e',
+                                borderRadius: '8px',
+                                cursor: 'pointer',
+                                fontWeight: 800,
+                                fontSize: '0.85rem',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                boxShadow: '0 2px 8px rgba(0,0,0,0.12)'
+                            }}
+                        >
+                            <FaPlus size={12} /> Advance Booking
+                        </button>
+                        <button className="btn-back" onClick={() => setActiveTab('history')} style={{
+                            padding: '7px 16px',
+                            background: 'rgba(255, 255, 255, 0.2)',
+                            backdropFilter: 'blur(8px)',
+                            border: '1px solid rgba(255, 255, 255, 0.4)',
+                            color: 'white',
+                            borderRadius: '8px',
+                            cursor: 'pointer',
+                            fontWeight: 700,
+                            fontSize: '0.85rem',
+                            transition: 'all 0.2s',
+                            boxShadow: '0 2px 8px rgba(0,0,0,0.1)'
+                        }}
+                            onMouseOver={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.32)'}
+                            onMouseOut={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.2)'}
+                        >← Back to Payment Register</button>
+                    </div>
                 </div>
             )}
 
@@ -2398,6 +2425,26 @@ const PatientBillingProfile = () => {
                                 >
                                     Search Patient
                                 </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setAdvanceModalOpen(true)}
+                                    style={{
+                                        padding: '10px 16px',
+                                        borderRadius: '10px',
+                                        border: '1.5px solid #0f766e',
+                                        background: '#f0fdfa',
+                                        color: '#0f766e',
+                                        fontWeight: 700,
+                                        fontSize: '0.86rem',
+                                        cursor: 'pointer',
+                                        whiteSpace: 'nowrap',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px'
+                                    }}
+                                >
+                                    <FaPlus size={11} /> Advance Booking
+                                </button>
                             </form>
                         </div>
                     )}
@@ -2467,6 +2514,10 @@ const PatientBillingProfile = () => {
                                         <span className="ha-metric-lbl">Balance Due</span>
                                         <span className="ha-metric-val">{fmt(balanceBill())}</span>
                                     </div>
+                                    <div className="ha-pat-metric-pill" style={{ background: '#f0fdfa', borderColor: '#99f6e4' }}>
+                                        <span className="ha-metric-lbl" style={{ color: '#0f766e' }}>Advance Balance</span>
+                                        <span className="ha-metric-val" style={{ color: '#0f766e' }}>{fmt(availableAdvanceBalance)}</span>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -2481,6 +2532,22 @@ const PatientBillingProfile = () => {
                                     {patient.gender && <span>Gender: {patient.gender}</span>}
                                     {patient.dob && <span>DOB: {fmtDate(patient.dob)}</span>}
                                 </div>
+                                <div style={{
+                                    marginTop: '10px',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    padding: '5px 12px',
+                                    borderRadius: '999px',
+                                    background: availableAdvanceBalance > 0 ? '#ccfbf1' : '#f1f5f9',
+                                    border: availableAdvanceBalance > 0 ? '1px solid #5eead4' : '1px solid #cbd5e1',
+                                    color: availableAdvanceBalance > 0 ? '#0f766e' : '#475569',
+                                    fontSize: '0.82rem',
+                                    fontWeight: 700
+                                }}>
+                                    <span>Available Advance Balance:</span>
+                                    <strong style={{ fontSize: '0.92rem' }}>{fmt(availableAdvanceBalance)}</strong>
+                                </div>
                             </div>
                             <div className="patient-outstanding">
                                 <div className="outstanding-label">Grand Total Bill</div>
@@ -2489,26 +2556,47 @@ const PatientBillingProfile = () => {
                                     <span className="meta-paid">Paid: {fmt(totalPaidBill())}</span>
                                     <span className="meta-balance">Balance: {fmt(balanceBill())}</span>
                                 </div>
-                                <button 
-                                    onClick={() => window.print()} 
-                                    style={{
-                                        marginTop: '12px',
-                                        padding: '8px 12px',
-                                        backgroundColor: '#3b82f6',
-                                        color: 'white',
-                                        border: 'none',
-                                        borderRadius: '6px',
-                                        cursor: 'pointer',
-                                        fontWeight: '500',
-                                        width: '100%',
-                                        display: 'flex',
-                                        justifyContent: 'center',
-                                        alignItems: 'center',
-                                        gap: '6px'
-                                    }}
-                                >
-                                    🖨️ Print Consolidated Bill
-                                </button>
+                                <div style={{ display: 'flex', gap: '8px', marginTop: '12px', flexWrap: 'wrap' }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setAdvanceModalOpen(true)}
+                                        style={{
+                                            padding: '8px 12px',
+                                            backgroundColor: '#0f766e',
+                                            color: 'white',
+                                            border: 'none',
+                                            borderRadius: '6px',
+                                            cursor: 'pointer',
+                                            fontWeight: '600',
+                                            flex: '1 1 auto',
+                                            display: 'flex',
+                                            justifyContent: 'center',
+                                            alignItems: 'center',
+                                            gap: '6px'
+                                        }}
+                                    >
+                                        <FaPlus size={11} /> Advance Booking
+                                    </button>
+                                    <button
+                                        onClick={() => window.print()}
+                                        style={{
+                                            padding: '8px 12px',
+                                            backgroundColor: '#3b82f6',
+                                            color: 'white',
+                                            border: 'none',
+                                            borderRadius: '6px',
+                                            cursor: 'pointer',
+                                            fontWeight: '500',
+                                            flex: '1 1 auto',
+                                            display: 'flex',
+                                            justifyContent: 'center',
+                                            alignItems: 'center',
+                                            gap: '6px'
+                                        }}
+                                    >
+                                        🖨️ Print Consolidated Bill
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     )}
@@ -3385,6 +3473,38 @@ const PatientBillingProfile = () => {
                                     <span>Total Balance Due:</span>
                                     <strong>{fmt(pendingTotal())}</strong>
                                 </div>
+                                {availableAdvanceBalance > 0 && (
+                                    <div className="payment-row" style={{ background: '#f0fdfa', padding: '8px 12px', borderRadius: '8px', border: '1px solid #99f6e4', marginTop: '6px' }}>
+                                        <span style={{ color: '#0f766e', fontWeight: 700 }}>
+                                            Available Advance: {fmt(availableAdvanceBalance)}
+                                        </span>
+                                        {totalSelected() > 0 && availableAdvanceBalance >= totalSelected() && (
+                                            <button
+                                                type="button"
+                                                disabled={paying}
+                                                onClick={async () => {
+                                                    if (!(await confirmToast(`Settle ${fmt(totalSelected())} from patient's Available Advance Balance (${fmt(availableAdvanceBalance)})?`, { title: 'Adjust From Advance Balance', danger: false, confirmText: 'Adjust & Settle' }))) return;
+                                                    executePayment({
+                                                        paymentMode: 'Advance Adjustment',
+                                                        splitPayments: [{ method: 'Advance Adjustment', amount: totalSelected() }]
+                                                    });
+                                                }}
+                                                style={{
+                                                    padding: '6px 12px',
+                                                    borderRadius: '7px',
+                                                    border: 'none',
+                                                    background: '#0f766e',
+                                                    color: '#ffffff',
+                                                    fontWeight: 700,
+                                                    fontSize: '0.8rem',
+                                                    cursor: 'pointer'
+                                                }}
+                                            >
+                                                Use Advance Balance ({fmt(totalSelected())})
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                             <form className="payment-controls" onSubmit={async (e) => {
                                 e.preventDefault();
@@ -3423,6 +3543,117 @@ const PatientBillingProfile = () => {
                             </form>
                         </div>
                     )}
+                    {/* Advance Deposits & Balance Ledger */}
+                    {(availableAdvanceBalance > 0 || (billing.advanceLedger && billing.advanceLedger.length > 0)) && (
+                        <div className="billing-section no-print" style={{ borderLeft: '4px solid #0f766e' }}>
+                            <div className="section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                                <div>
+                                    <h3 style={{ margin: 0 }}>Advance Bookings &amp; Deposit Balance</h3>
+                                    <div style={{ fontSize: '0.82rem', color: '#0f766e', fontWeight: 700, marginTop: '2px' }}>
+                                        Available Advance Balance: {fmt(availableAdvanceBalance)}
+                                    </div>
+                                </div>
+                                {!isHospitalAdmin && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setAdvanceModalOpen(true)}
+                                        style={{
+                                            padding: '7px 14px',
+                                            borderRadius: '8px',
+                                            border: 'none',
+                                            background: '#0f766e',
+                                            color: '#ffffff',
+                                            fontWeight: 700,
+                                            fontSize: '0.82rem',
+                                            cursor: 'pointer',
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '6px'
+                                        }}
+                                    >
+                                        <FaPlus size={11} /> Add Advance Deposit
+                                    </button>
+                                )}
+                            </div>
+                            {billing.advanceLedger && billing.advanceLedger.length > 0 && (
+                                <div className="billing-table-responsive">
+                                    <table className="billing-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Date</th>
+                                                <th>Receipt #</th>
+                                                <th>Type</th>
+                                                <th>Purpose</th>
+                                                <th>Mode / Ref</th>
+                                                <th>Amount</th>
+                                                <th>Balance After</th>
+                                                <th>Receipt</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {billing.advanceLedger.map((entry) => (
+                                                <tr key={entry._id}>
+                                                    <td>{fmtDate(entry.createdAt)}</td>
+                                                    <td><code>{entry.receiptNumber || '—'}</code></td>
+                                                    <td>
+                                                        <span style={{
+                                                            padding: '2px 8px',
+                                                            borderRadius: '999px',
+                                                            fontSize: '0.72rem',
+                                                            fontWeight: 700,
+                                                            background: entry.type === 'DEPOSIT' ? '#dcfce7' : '#fef3c7',
+                                                            color: entry.type === 'DEPOSIT' ? '#166534' : '#92400e'
+                                                        }}>
+                                                            {entry.type}
+                                                        </span>
+                                                    </td>
+                                                    <td>{entry.purpose || 'General Advance'}{entry.remarks ? ` (${entry.remarks})` : ''}</td>
+                                                    <td>{entry.paymentMode}{entry.referenceNumber ? ` • ${entry.referenceNumber}` : ''}</td>
+                                                    <td style={{ fontWeight: 700, color: entry.type === 'DEPOSIT' ? '#15803d' : '#b45309' }}>
+                                                        {entry.type === 'DEPOSIT' ? '+' : '-'}{fmt(entry.amount)}
+                                                    </td>
+                                                    <td style={{ fontWeight: 700 }}>{fmt(entry.balanceAfter)}</td>
+                                                    <td>
+                                                        {entry.type === 'DEPOSIT' ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => printAdvanceReceipt({
+                                                                    receiptNumber: entry.receiptNumber,
+                                                                    date: entry.createdAt,
+                                                                    hospitalName: currentUser?.hospitalId?.name || currentUser?.hospitalName || localStorage.getItem('hospitalName') || 'Medical365 Hospital',
+                                                                    patient,
+                                                                    amount: entry.amount,
+                                                                    paymentMode: entry.paymentMode,
+                                                                    purpose: entry.purpose,
+                                                                    referenceNumber: entry.referenceNumber,
+                                                                    remarks: entry.remarks,
+                                                                    balanceAfter: entry.balanceAfter,
+                                                                    collectedBy: entry.collectedByName || 'Billing Desk'
+                                                                })}
+                                                                style={{
+                                                                    padding: '4px 10px',
+                                                                    borderRadius: '6px',
+                                                                    border: '1px solid #cbd5e1',
+                                                                    background: '#ffffff',
+                                                                    color: '#0f172a',
+                                                                    fontSize: '0.76rem',
+                                                                    fontWeight: 600,
+                                                                    cursor: 'pointer'
+                                                                }}
+                                                            >
+                                                                🖨️ Print
+                                                            </button>
+                                                        ) : '—'}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
                     {/* Payment History */}
                     <div className="billing-section payment-history">
                         <div className="section-header">
@@ -3873,6 +4104,27 @@ const PatientBillingProfile = () => {
                 </div>
 
                 <div className="ha-header-right">
+                    {!isHospitalAdmin && (
+                        <button
+                            type="button"
+                            onClick={() => setAdvanceModalOpen(true)}
+                            style={{
+                                padding: '8px 14px',
+                                borderRadius: '8px',
+                                border: 'none',
+                                background: '#0f766e',
+                                color: '#ffffff',
+                                fontWeight: 700,
+                                fontSize: '0.82rem',
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px'
+                            }}
+                        >
+                            <FaPlus size={11} /> Advance Booking
+                        </button>
+                    )}
                     {/* Refresh Button */}
                     <button
                         type="button"
@@ -4950,6 +5202,34 @@ const PatientBillingProfile = () => {
         onClose={() => setWristbandModal({ open: false, admissionId: null, admission: null })}
         admissionId={wristbandModal.admissionId}
         admission={wristbandModal.admission}
+    />
+
+    <AdvanceBookingModal
+        open={advanceModalOpen}
+        onClose={() => setAdvanceModalOpen(false)}
+        initialPatient={activeTab === 'patient' && patient?._id ? { ...patient, advanceBalance: availableAdvanceBalance } : null}
+        onSuccess={async (res) => {
+            const patId = res?.receipt?.patient?.mrn || res?.receipt?.patient?._id || patient?.mrn || patient?.patientId || patient?._id;
+            if (activeTab === 'history') {
+                fetchHospitalHistory(historySearch, historyMode, datePreset, customStartDate, customEndDate);
+            } else if (patId && (!patient?._id || String(patient._id) === String(res?.receipt?.patient?._id))) {
+                await loadPatientBilling(patId);
+            }
+            if (!isHospitalAdmin && !patient) {
+                billingAPI.getPatients()
+                    .then((pRes) => {
+                        if (pRes?.success) {
+                            setPendingBillingPatients((pRes.patients || []).filter((p) => (Number(p.pendingDues) || 0) > 0));
+                        }
+                    })
+                    .catch(() => {});
+            }
+        }}
+        onViewPatientBilling={(patId) => {
+            setActiveTab('patient');
+            setSearchQuery(patId);
+            loadPatientBilling(patId);
+        }}
     />
         </div>
     );
